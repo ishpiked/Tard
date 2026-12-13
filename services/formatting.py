@@ -1,0 +1,255 @@
+import re
+from html import escape
+from urllib.parse import urlsplit
+
+
+_INLINE_PATTERN = re.compile(
+    r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
+    r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
+    r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
+    r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
+    r"|(?P<mark>==(?P<mark_text>.+?)==)"
+    r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
+    r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
+    r"|(?P<math>\$(?P<math_text>[^$\n]*[=^_{}\\][^$\n]*)\$)"
+    r"|(?P<plain_emphasis>"
+    r"(?<!\*)\*(?P<plain_star>[^*\n]+?)\*(?!\*)"
+    r"|(?<!_)_(?P<plain_under>[^_\n]+?)_(?!_))"
+)
+_HTML_TAG_PATTERN = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s|/?>)")
+_HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
+_LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
+_RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+_TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
+
+
+def _safe_link(url):
+    if url.startswith(("https://", "http://")):
+        parsed = urlsplit(url)
+        return bool(parsed.netloc)
+    if url.startswith(("mailto:", "tel:")):
+        return bool(url.split(":", 1)[1])
+    return bool(re.fullmatch(r"tg://user\?id=\d+", url))
+
+
+def _inline(text):
+    output = []
+    position = 0
+    for match in _INLINE_PATTERN.finditer(text):
+        output.append(escape(text[position:match.start()]))
+        groups = match.groupdict()
+
+        if groups["code"] is not None:
+            output.append(f"<code>{escape(groups['code_text'])}</code>")
+        elif groups["bold"] is not None:
+            content = groups["bold_text"] or groups["bold_under"]
+            output.append(f"<b>{_inline(content)}</b>")
+        elif groups["strike"] is not None:
+            output.append(f"<s>{_inline(groups['strike_text'])}</s>")
+        elif groups["spoiler"] is not None:
+            output.append(
+                f"<tg-spoiler>{_inline(groups['spoiler_text'])}</tg-spoiler>"
+            )
+        elif groups["mark"] is not None:
+            output.append(f"<mark>{_inline(groups['mark_text'])}</mark>")
+        elif groups["image"] is not None:
+            output.append(escape(groups["image_text"]))
+        elif groups["link"] is not None:
+            label = _inline(groups["link_text"])
+            url = groups["link_url"]
+            if _safe_link(url):
+                output.append(
+                    f'<a href="{escape(url, quote=True)}">{label}</a>'
+                )
+            else:
+                output.append(f"{label} ({escape(url)})")
+        elif groups["math"] is not None:
+            output.append(f"<tg-math>{escape(groups['math_text'])}</tg-math>")
+        else:
+            content = groups["plain_star"] or groups["plain_under"]
+            output.append(escape(content))
+
+        position = match.end()
+
+    output.append(escape(text[position:]))
+    return "".join(output)
+
+
+def _table_cells(line):
+    cells = line.strip().strip("|").split("|")
+    return [cell.strip() for cell in cells]
+
+
+def _is_table(lines, index):
+    if index + 1 >= len(lines) or "|" not in lines[index]:
+        return False
+    headers = _table_cells(lines[index])
+    separators = _table_cells(lines[index + 1])
+    return (
+        0 < len(headers) <= 20
+        and len(separators) == len(headers)
+        and all(_TABLE_RULE_CELL.fullmatch(cell) for cell in separators)
+    )
+
+
+def _is_block_start(lines, index):
+    line = lines[index]
+    return bool(
+        _HEADING_PATTERN.match(line)
+        or _FENCE_PATTERN.match(line)
+        or _LIST_PATTERN.match(line)
+        or line.startswith(">")
+        or _RULE_PATTERN.match(line)
+        or line.strip() == "$$"
+        or _is_table(lines, index)
+    )
+
+
+def _render_table(lines, index):
+    headers = _table_cells(lines[index])
+    rows = []
+    raw_rows = [lines[index], lines[index + 1]]
+    valid_rows = True
+    index += 2
+    while index < len(lines) and "|" in lines[index] and lines[index].strip():
+        cells = _table_cells(lines[index])
+        if len(cells) == len(headers):
+            rows.append(cells)
+        else:
+            valid_rows = False
+        raw_rows.append(lines[index])
+        index += 1
+
+    if not valid_rows:
+        return (
+            f"<p>{'<br/>'.join(escape(row) for row in raw_rows)}</p>",
+            index,
+        )
+
+    output = ["<table><tr>"]
+    output.extend(f"<th>{_inline(cell)}</th>" for cell in headers)
+    output.append("</tr>")
+    for row in rows:
+        output.append("<tr>")
+        output.extend(f"<td>{_inline(cell)}</td>" for cell in row)
+        output.append("</tr>")
+    output.append("</table>")
+    return "".join(output), index
+
+
+def _render_list(lines, index):
+    first = _LIST_PATTERN.match(lines[index])
+    ordered = first.group(1)[0].isdigit()
+    tag = "ol" if ordered else "ul"
+    items = []
+    while index < len(lines):
+        match = _LIST_PATTERN.match(lines[index])
+        if not match or match.group(1)[0].isdigit() != ordered:
+            break
+        items.append(f"<li>{_inline(match.group(2))}</li>")
+        index += 1
+    return f"<{tag}>{''.join(items)}</{tag}>", index
+
+
+def _render_markdown(text):
+    lines = text.splitlines()
+    blocks = []
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+
+        fence = _FENCE_PATTERN.match(line)
+        if fence:
+            marker, language = fence.groups()
+            index += 1
+            code_lines = []
+            while index < len(lines) and not re.match(
+                rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}\s*$",
+                lines[index],
+            ):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            code = escape("\n".join(code_lines))
+            if re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", language):
+                blocks.append(
+                    f'<pre><code class="language-{language}">{code}</code></pre>'
+                )
+            else:
+                blocks.append(f"<pre><code>{code}</code></pre>")
+            continue
+
+        if line.strip() == "$$":
+            index += 1
+            formula_lines = []
+            while index < len(lines) and lines[index].strip() != "$$":
+                formula_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            blocks.append(
+                f"<tg-math-block>{escape(chr(10).join(formula_lines))}"
+                "</tg-math-block>"
+            )
+            continue
+
+        heading = _HEADING_PATTERN.match(line)
+        if heading:
+            level = len(heading.group(1))
+            blocks.append(f"<h{level}>{_inline(heading.group(2))}</h{level}>")
+            index += 1
+            continue
+
+        if _RULE_PATTERN.match(line):
+            blocks.append("<hr/>")
+            index += 1
+            continue
+
+        if line.startswith(">"):
+            quote_lines = []
+            while index < len(lines) and lines[index].startswith(">"):
+                quote_lines.append(
+                    lines[index].lstrip()[1:].lstrip()
+                )
+                index += 1
+            blocks.append(
+                f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
+                "</blockquote>"
+            )
+            continue
+
+        if _is_table(lines, index):
+            table, index = _render_table(lines, index)
+            if table:
+                blocks.append(table)
+            continue
+
+        if _LIST_PATTERN.match(line):
+            list_block, index = _render_list(lines, index)
+            blocks.append(list_block)
+            continue
+
+        paragraph = [line]
+        index += 1
+        while (
+            index < len(lines)
+            and lines[index].strip()
+            and not _is_block_start(lines, index)
+        ):
+            paragraph.append(lines[index])
+            index += 1
+        blocks.append(f"<p>{'<br/>'.join(_inline(item) for item in paragraph)}</p>")
+
+    return "".join(blocks)
+
+
+def format_answer(text):
+    if _HTML_TAG_PATTERN.search(text):
+        return text
+    return _render_markdown(text)

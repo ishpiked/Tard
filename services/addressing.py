@@ -1,0 +1,43 @@
+import re
+
+from telegram import Update
+from telegram.constants import ChatType
+from telegram.ext import ContextTypes
+
+
+async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return False
+
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return True
+
+    replied_message = message.reply_to_message
+    if (
+        replied_message is not None
+        and replied_message.text is not None
+        and replied_message.from_user is not None
+        and replied_message.from_user.id == context.bot.id
+    ):
+        return True
+
+    bot_username = context.bot.username
+    if not bot_username:
+        bot_username = (await context.bot.get_me()).username
+    if not bot_username or not message.text:
+        return False
+
+    username = re.escape(bot_username)
+    mention = re.search(
+        rf"(?<![\w@])@{username}(?!\w)",
+        message.text,
+        re.IGNORECASE,
+    )
+    command_mention = re.search(
+        rf"(?<!\w)/[A-Za-z0-9_]+@{username}(?!\w)",
+        message.text,
+        re.IGNORECASE,
+    )
+    return mention is not None or command_mention is not None
