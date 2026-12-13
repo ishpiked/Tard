@@ -31,6 +31,7 @@ _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
+_UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
 
 
 def _safe_link(url):
@@ -117,7 +118,7 @@ def _is_block_start(lines, index):
     )
 
 
-def _render_table(lines, index):
+def _render_table(lines, index, streaming=False):
     headers = _table_cells(lines[index])
     rows = []
     raw_rows = [lines[index], lines[index + 1]]
@@ -127,6 +128,9 @@ def _render_table(lines, index):
         cells = _table_cells(lines[index])
         if len(cells) == len(headers):
             rows.append(cells)
+        elif streaming and index == len(lines) - 1:
+            index += 1
+            break
         else:
             valid_rows = False
         raw_rows.append(lines[index])
@@ -163,7 +167,7 @@ def _render_list(lines, index):
     return f"<{tag}>{''.join(items)}</{tag}>", index
 
 
-def _render_markdown(text):
+def _render_markdown(text, streaming=False):
     lines = text.splitlines()
     blocks = []
     index = 0
@@ -236,7 +240,7 @@ def _render_markdown(text):
             continue
 
         if _is_table(lines, index):
-            table, index = _render_table(lines, index)
+            table, index = _render_table(lines, index, streaming)
             if table:
                 blocks.append(table)
             continue
@@ -264,5 +268,171 @@ def _render_markdown(text):
     return "".join(blocks)
 
 
-def format_answer(text):
-    return _render_markdown(text)
+def _mask_code_for_links(text):
+    masked = list(text)
+    fenced = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        fence_match = _FENCE_PATTERN.match(body)
+        if fenced is not None:
+            for index in range(offset, offset + len(line)):
+                if masked[index] not in "\r\n":
+                    masked[index] = " "
+            if fence_match and re.fullmatch(
+                rf" {{0,3}}{re.escape(fenced[0])}{{{fenced[1]},}}\s*",
+                body,
+            ):
+                fenced = None
+            offset += len(line)
+            continue
+        if fence_match:
+            fenced = fence_match.group(1)[0], len(fence_match.group(1))
+            for index in range(offset, offset + len(line)):
+                if masked[index] not in "\r\n":
+                    masked[index] = " "
+            offset += len(line)
+            continue
+
+        index = 0
+        while index < len(body):
+            if body[index] == "\\":
+                end = min(index + 2, len(body))
+                for position in range(offset + index, offset + end):
+                    masked[position] = " "
+                index = end
+                continue
+            if body[index] != "`":
+                index += 1
+                continue
+
+            end = index
+            while end < len(body) and body[end] == "`":
+                end += 1
+            marker = body[index:end]
+            close = body.find(marker, end)
+            close_end = close + len(marker) if close >= 0 else len(body)
+            for position in range(offset + index, offset + close_end):
+                masked[position] = " "
+            index = close_end
+        offset += len(line)
+    return "".join(masked)
+
+
+def _streaming_source(text):
+    link = _UNFINISHED_LINK_PATTERN.search(_mask_code_for_links(text))
+    if link:
+        text = text[:link.start()]
+
+    output = []
+    open_markers = []
+    inline_code = None
+    fence = None
+    lines = text.splitlines(keepends=True)
+
+    def close_markers():
+        nonlocal inline_code
+        rendered = "".join(output)
+        if inline_code is not None:
+            if rendered.endswith(inline_code):
+                rendered = rendered[:-len(inline_code)]
+            else:
+                rendered += inline_code
+            inline_code = None
+        for marker in reversed(open_markers):
+            if rendered.endswith(marker):
+                rendered = rendered[:-len(marker)]
+            else:
+                rendered += marker
+        output.clear()
+        if rendered:
+            output.append(rendered)
+        open_markers.clear()
+
+    for line in lines:
+        body = line.rstrip("\r\n")
+        newline = line[len(body):]
+        fence_match = _FENCE_PATTERN.match(body)
+        if fence is not None:
+            output.append(line)
+            if fence_match and re.fullmatch(
+                rf" {{0,3}}{re.escape(fence[0])}{{{fence[1]},}}\s*",
+                body,
+            ):
+                fence = None
+            continue
+        if fence_match:
+            close_markers()
+            output.append(line)
+            fence = fence_match.group(1)[0], len(fence_match.group(1))
+            continue
+
+        if not body.strip():
+            close_markers()
+            inline_code = None
+            output.append(line)
+            continue
+
+        index = 0
+        while index < len(body):
+            if body[index] == "\\":
+                output.append(body[index:index + 2])
+                index += 2
+                continue
+            if inline_code is not None:
+                if body[index] == "`":
+                    end = index
+                    while end < len(body) and body[end] == "`":
+                        end += 1
+                    marker = body[index:end]
+                    output.append(marker)
+                    if marker == inline_code:
+                        inline_code = None
+                    index = end
+                else:
+                    output.append(body[index])
+                    index += 1
+                continue
+            if body[index] == "`":
+                end = index
+                while end < len(body) and body[end] == "`":
+                    end += 1
+                inline_code = body[index:end]
+                output.append(inline_code)
+                index = end
+                continue
+
+            marker = next(
+                (
+                    candidate
+                    for candidate in ("**", "__", "~~", "||", "==")
+                    if body.startswith(candidate, index)
+                ),
+                None,
+            )
+            if marker is None:
+                output.append(body[index])
+                index += 1
+                continue
+            if open_markers and open_markers[-1] == marker:
+                open_markers.pop()
+            elif marker in open_markers:
+                del open_markers[open_markers.index(marker):]
+            else:
+                open_markers.append(marker)
+            output.append(marker)
+            index += len(marker)
+
+        if inline_code is not None and newline:
+            output.append(inline_code)
+            inline_code = None
+        output.append(newline)
+
+    close_markers()
+    return "".join(output)
+
+
+def format_answer(text, streaming=False):
+    if streaming:
+        text = _streaming_source(text)
+    return _render_markdown(text, streaming=streaming)

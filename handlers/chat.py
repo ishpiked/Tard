@@ -107,6 +107,33 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if preview is not None:
                     await preview.add_text(text)
 
+            async def on_text_reset():
+                nonlocal typing_task
+                had_answer_text = answer_started.is_set()
+                answer_started.clear()
+                if preview is not None:
+                    await preview.reset()
+                if had_answer_text:
+                    if not typing_task.done():
+                        typing_task.cancel()
+                        try:
+                            await asyncio.wait_for(
+                                typing_task,
+                                timeout=0.05,
+                            )
+                        except (
+                            asyncio.CancelledError,
+                            asyncio.TimeoutError,
+                        ):
+                            pass
+                    typing_task = asyncio.create_task(
+                        _keep_typing(
+                            context,
+                            update.effective_chat.id,
+                            answer_started,
+                        )
+                    )
+
             try:
                 answer = await generate_answer(
                     messages,
@@ -118,13 +145,21 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ),
                     timings=model_timings,
                     on_text_delta=on_text_delta,
+                    on_text_reset=on_text_reset,
                 )
             finally:
                 answer_started.set()
                 await typing_task
-                if preview is not None:
-                    await preview.finish()
-                    await preview_task
+                if preview_task is not None:
+                    preview_task.cancel()
+                    try:
+                        await asyncio.wait_for(preview_task, timeout=0.05)
+                    except asyncio.CancelledError:
+                        pass
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "Telegram rich draft handoff timed out."
+                        )
         except Exception as error:
             log_generation_error(error)
             await update.message.reply_text("Something went wrong. Try again.")

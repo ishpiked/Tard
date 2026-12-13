@@ -34,6 +34,15 @@ Read this guide before auditing, editing, or reviewing this project. The project
 - Handle API failures and malformed or empty responses explicitly. Do not silently report success or discard user-visible errors.
 - Keep Telegram message length limits in mind when sending long answers.
 
+## Guest Mode timeout diagnosis
+
+- Debug an `answerGuestQuery` timeout before changing the rich payload. A failure around 5.22 seconds is consistent with python-telegram-bot's 5-second read or connect defaults, but `TimedOut` alone does not identify which timeout fired. See the [HTTPXRequest timeout settings](https://docs.python-telegram-bot.org/en/v22.8/telegram.request.httpxrequest.html).
+- From the deployed host, use fresh guest mentions in the same test group. Bypass NVIDIA and first send fixed plain text, then send a fixed rich reply for a separate mention.
+- Log the underlying timeout type and elapsed time from update receipt to answer send. Never log tokens, message content, or other sensitive values.
+- If the failure is a read timeout, test `read_timeout=12` only for `answer_guest_query` and verify exactly one reply appears in Telegram.
+- If plain succeeds and rich fails, inspect the rich payload and SDK serialization. If both fail, investigate the host-to-Telegram connection before changing formatting.
+- Do not automatically retry a timed-out guest answer as plain text. Telegram may have accepted the first answer even if the bot did not receive an acknowledgment, so a retry could create a duplicate.
+
 ## Security and external data
 
 - Treat Telegram messages, user profile fields and images, and all external API response fields as untrusted input.

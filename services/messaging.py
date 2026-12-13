@@ -19,7 +19,7 @@ _RICH_TAGS = {
     "del", "details", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
     "hr", "ins", "li", "mark", "ol", "p", "pre", "s", "strong",
     "sub", "summary", "sup", "table", "td", "th", "tr", "tg-math",
-    "tg-math-block", "tg-spoiler", "tg-time", "u", "ul",
+    "tg-math-block", "tg-spoiler", "tg-thinking", "tg-time", "u", "ul",
 }
 _VOID_TAGS = {"br", "hr"}
 _BLOCK_TAGS = {
@@ -116,8 +116,14 @@ class _PlainTextExtractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
+        self.spoiler_depth = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag == "tg-spoiler":
+            self.spoiler_depth += 1
+            return
+        if self.spoiler_depth:
+            return
         if tag in {"td", "th"}:
             if self.parts and not self.parts[-1].endswith("\n"):
                 self.parts.append(" | ")
@@ -125,15 +131,23 @@ class _PlainTextExtractor(HTMLParser):
             self.parts.append("\n")
 
     def handle_startendtag(self, tag, attrs):
+        if self.spoiler_depth:
+            return
         if tag in _BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
+        if tag == "tg-spoiler":
+            self.spoiler_depth = max(0, self.spoiler_depth - 1)
+            return
+        if self.spoiler_depth:
+            return
         if tag in _BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        self.parts.append(data)
+        if not self.spoiler_depth:
+            self.parts.append(data)
 
 
 def plain_text(text):
@@ -194,8 +208,14 @@ def _top_level_blocks(text):
             block_start = match.start()
 
         if match.group("end"):
-            if stack:
-                stack.pop()
+            if tag in stack:
+                matching_index = len(stack) - 1 - stack[::-1].index(tag)
+                del stack[matching_index:]
+            elif tag in _BLOCK_TAGS:
+                if block_start is None and text[position:match.start()].strip():
+                    blocks.append(text[position:match.start()])
+                    position = match.end()
+                stack.clear()
         elif tag not in _VOID_TAGS and not match.group("self_close"):
             stack.append(tag)
 
@@ -248,39 +268,20 @@ def recover_rich_blocks(text):
 
 
 def _preview_rich_message(text):
-    preview_text = plain_text(format_answer(text))
-    for marker in ("**", "__", "~~", "||", "==", "`"):
-        marker_positions = [
-            match.start()
-            for match in re.finditer(re.escape(marker), preview_text)
-        ]
-        if len(marker_positions) % 2:
-            marker_at = marker_positions[-1]
-            preview_text = (
-                preview_text[:marker_at]
-                + preview_text[marker_at + len(marker):]
-            )
-    if not preview_text:
+    html = format_answer(text, streaming=True)
+    if not is_valid_rich_html(html):
+        html = recover_rich_blocks(html)
+    if not is_valid_rich_html(html):
         return None
-
-    paragraphs = re.split(r"\n{2,}", preview_text)
-    html = "".join(
-        f"<p>{escape(paragraph).replace(chr(10), '<br/>')}</p>"
-        for paragraph in paragraphs
-        if paragraph.strip()
-    )
     if len(html) > MAX_RICH_MESSAGE_LENGTH:
-        preview_text = preview_text[:MAX_RICH_MESSAGE_LENGTH // 8]
-        paragraphs = re.split(r"\n{2,}", preview_text)
-        html = "".join(
-            f"<p>{escape(paragraph).replace(chr(10), '<br/>')}</p>"
-            for paragraph in paragraphs
-            if paragraph.strip()
-        )
+        return None
     return {"html": html} if html else None
 
 
 class RichMessageDraft:
+    THINKING_DELAY_SECONDS = 1.0
+    UPDATE_INTERVAL_SECONDS = 0.35
+
     def __init__(self, message, bot, started_at):
         self.message = message
         self.bot = bot
@@ -289,11 +290,29 @@ class RichMessageDraft:
         self.first_preview_sent_ms = None
         self._text = ""
         self._last_preview = None
+        self._phase_started_at = time.perf_counter()
+        self._revision = 0
+        self._thinking_sent = False
+        self._has_answer_preview = False
         self._changed = asyncio.Event()
         self._finished = False
+        self._disabled = False
 
     async def add_text(self, text):
+        if not self._text and not text.strip():
+            return
         self._text += text
+        self._revision += 1
+        self._changed.set()
+
+    async def reset(self):
+        self._text = ""
+        self._last_preview = None
+        self._phase_started_at = time.perf_counter()
+        self._revision += 1
+        self._thinking_sent = False
+        self._has_answer_preview = False
+        self.first_preview_sent_ms = None
         self._changed.set()
 
     async def finish(self):
@@ -301,52 +320,106 @@ class RichMessageDraft:
         self._changed.set()
 
     async def run(self):
-        while True:
-            await self._changed.wait()
-            if self.first_preview_sent_ms is not None and not self._finished:
-                await asyncio.sleep(0.4)
+        try:
+            await self._run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._disabled = True
+            logger.warning(
+                "Telegram rich draft stopped "
+                "(stage=preview_worker, reason=%s).",
+                type(error).__name__,
+            )
+
+    def _boundary_text(self):
+        if self._finished:
+            return self._text
+        matches = list(
+            re.finditer(r"\s+|[,;:.!?](?=\s|$)", self._text)
+        )
+        return self._text[:matches[-1].end()] if matches else ""
+
+    async def _send(self, rich_message, revision, answer_preview=False):
+        parameters = {
+            "chat_id": self.message.chat_id,
+            "draft_id": self.draft_id,
+            "rich_message": rich_message,
+        }
+        if self.message.message_thread_id is not None:
+            parameters["message_thread_id"] = self.message.message_thread_id
+        try:
+            await self.bot.do_api_request(
+                "sendRichMessageDraft",
+                parameters,
+            )
+        except (TelegramError, asyncio.TimeoutError) as error:
+            stage = "answer_preview" if answer_preview else "thinking"
+            logger.warning(
+                "Telegram rich draft stopped (stage=%s, reason=%s).",
+                stage,
+                type(error).__name__,
+            )
+            self._disabled = True
+            return
+
+        if revision != self._revision:
+            return
+        self._last_preview = rich_message
+        if rich_message["html"] == "<tg-thinking>Thinking...</tg-thinking>":
+            self._thinking_sent = True
+            return
+        self._has_answer_preview = True
+        if self.first_preview_sent_ms is None:
+            self.first_preview_sent_ms = (
+                time.perf_counter() - self.started_at
+            ) * 1000
+            logger.info(
+                "Telegram first answer preview sent (duration_ms=%.1f).",
+                self.first_preview_sent_ms,
+            )
+
+    async def _run(self):
+        while not self._disabled:
+            if not self._text and not self._finished:
+                if not self._thinking_sent:
+                    timeout = max(
+                        0,
+                        self._phase_started_at
+                        + self.THINKING_DELAY_SECONDS
+                        - time.perf_counter(),
+                    )
+                    try:
+                        await asyncio.wait_for(self._changed.wait(), timeout)
+                    except asyncio.TimeoutError:
+                        if not self._thinking_sent and not self._text:
+                            await self._send(
+                                {"html": "<tg-thinking>Thinking...</tg-thinking>"},
+                                self._revision,
+                            )
+                        continue
+                else:
+                    await self._changed.wait()
+            else:
+                await self._changed.wait()
+
+            if self._has_answer_preview and not self._finished:
+                await asyncio.sleep(self.UPDATE_INTERVAL_SECONDS)
             self._changed.clear()
-            current_text = self._text
-            rich_message = _preview_rich_message(current_text)
-            if rich_message is not None and rich_message != self._last_preview:
-                parameters = {
-                    "chat_id": self.message.chat_id,
-                    "draft_id": self.draft_id,
-                    "rich_message": rich_message,
-                }
-                if self.message.message_thread_id is not None:
-                    parameters["message_thread_id"] = (
-                        self.message.message_thread_id
-                    )
-                try:
-                    await self.bot.do_api_request(
-                        "sendRichMessageDraft",
-                        parameters,
-                    )
-                except TelegramError as error:
-                    stage = (
-                        "first_preview"
-                        if self.first_preview_sent_ms is None
-                        else "update"
-                    )
-                    logger.warning(
-                        "Telegram rich draft stopped (stage=%s, reason=%s).",
-                        stage,
-                        type(error).__name__,
-                    )
+            source = self._boundary_text()
+            if not source:
+                if self._finished:
                     return
+                continue
 
-                self._last_preview = rich_message
-                if self.first_preview_sent_ms is None:
-                    self.first_preview_sent_ms = (
-                        time.perf_counter() - self.started_at
-                    ) * 1000
-                    logger.info(
-                        "Telegram first preview sent (duration_ms=%.1f).",
-                        self.first_preview_sent_ms,
-                    )
-
-            if self._finished and self._text == current_text:
+            rich_message = _preview_rich_message(source)
+            if rich_message is not None and rich_message != self._last_preview:
+                await self._send(
+                    rich_message,
+                    self._revision,
+                    answer_preview=True,
+                )
+            if self._finished:
                 return
 
 

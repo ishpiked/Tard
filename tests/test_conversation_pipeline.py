@@ -148,25 +148,65 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Option | Cost", plain_text(comparison))
         self.assertEqual(steps, "<ol><li>First</li><li>Second</li></ol>")
 
-    def test_partial_structured_content_is_safe_plain_preview(self):
+    def test_partial_structured_content_keeps_rich_formatting(self):
         code = _preview_rich_message("Intro\n\n```python\nprint('<tag>')")
         table = _preview_rich_message(
             "Option | Cost\n| --- | --- |\n| A | 1 |"
         )
         self.assertTrue(is_valid_rich_html(code["html"]))
         self.assertIn("&lt;tag&gt;", code["html"])
-        self.assertNotIn("<pre>", code["html"])
+        self.assertIn("<pre><code", code["html"])
         unfinished_markup = _preview_rich_message("**Unfinished")
-        self.assertNotIn("**", unfinished_markup["html"])
+        self.assertIn("<b>Unfinished</b>", unfinished_markup["html"])
         self.assertTrue(is_valid_rich_html(table["html"]))
-        self.assertNotIn("<table>", table["html"])
+        self.assertIn("<table>", table["html"])
+        self.assertEqual(
+            plain_text(_preview_rich_message("Spoiler ||hidden")["html"]),
+            "Spoiler",
+        )
+
+    def test_streaming_formatter_handles_partial_syntax_safely(self):
+        examples = (
+            "**bold text**",
+            "[a link](https://example.org)",
+            "- first item\n- second item",
+            "| Name | Cost |\n| --- | --- |\n| A | 1 |",
+            "```python\nprint('** literal')\n```",
+            "Hidden ||spoiler text||",
+        )
+        for source in examples:
+            for boundary in range(1, len(source)):
+                html = format_answer(source[:boundary], streaming=True)
+                if html:
+                    self.assertTrue(
+                        is_valid_rich_html(html),
+                        f"Invalid streaming markup at {boundary}: {html}",
+                    )
+            self.assertEqual(
+                format_answer(source, streaming=True),
+                format_answer(source),
+            )
+
+        link_prefix = _preview_rich_message("Read [the link](https://example")
+        self.assertEqual(plain_text(link_prefix["html"]).strip(), "Read")
+        self.assertIn(
+            "<a href=\"https://example.org\">the link</a>",
+            _preview_rich_message(
+                "Read [the link](https://example.org)"
+            )["html"],
+        )
+        code = _preview_rich_message("```python\nprint('[unfinished')")
+        self.assertIn("print(&#x27;[unfinished&#x27;)", code["html"])
 
     def test_bad_block_degrades_without_flattening_valid_blocks(self):
-        source = format_answer("Keep this paragraph.\n\n<b>unfinished")
+        source = format_answer(
+            "Keep this paragraph.\n\n<b>unfinished</p>\n\n<h2>Keep this heading</h2>"
+        )
         recovered = recover_rich_blocks(source)
         self.assertTrue(is_valid_rich_html(recovered))
         self.assertIn("<p>Keep this paragraph.</p>", recovered)
         self.assertIn("<p>unfinished</p>", recovered)
+        self.assertIn("<h2>Keep this heading</h2>", recovered)
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
@@ -431,6 +471,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
+            on_text_reset=None,
         ):
             observed_messages.append(messages)
             await asyncio.sleep(0.01)
@@ -464,6 +505,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
+            on_text_reset=None,
         ):
             await on_text_delta("Hello ")
             await asyncio.sleep(0.01)
@@ -522,6 +564,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
+            on_text_reset=None,
         ):
             await on_text_delta("A partial answer.")
             return "The final answer."
@@ -543,6 +586,127 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             ]["content"],
             "The final answer.",
         )
+
+    async def test_preview_timeout_does_not_prevent_final_reply(self):
+        draft_attempted = asyncio.Event()
+
+        class DraftTimeoutBot(self.SendingBot):
+            async def do_api_request(self, endpoint, parameters):
+                if endpoint == "sendRichMessageDraft":
+                    draft_attempted.set()
+                    raise asyncio.TimeoutError()
+                await super().do_api_request(endpoint, parameters)
+
+        bot = DraftTimeoutBot()
+        context = self.make_context(bot)
+        update = self.make_update("hello")
+
+        async def generate(
+            messages,
+            client,
+            tool_handler=None,
+            timings=None,
+            on_text_delta=None,
+            on_text_reset=None,
+        ):
+            await on_text_delta("A partial answer. ")
+            await draft_attempted.wait()
+            return "The final answer."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await asyncio.wait_for(chat(update, context), timeout=1)
+
+        self.assertEqual(
+            [call["endpoint"] for call in bot.rich_payloads],
+            ["sendRichMessage"],
+        )
+
+    async def test_slow_preview_request_is_cancelled_at_final_handoff(self):
+        draft_started = asyncio.Event()
+        draft_cancelled = asyncio.Event()
+
+        class SlowDraftBot(self.SendingBot):
+            async def do_api_request(self, endpoint, parameters):
+                if endpoint == "sendRichMessageDraft":
+                    draft_started.set()
+                    try:
+                        await asyncio.sleep(10)
+                    finally:
+                        draft_cancelled.set()
+                    return
+                await super().do_api_request(endpoint, parameters)
+
+        bot = SlowDraftBot()
+        context = self.make_context(bot)
+        update = self.make_update("hello")
+
+        async def generate(
+            messages,
+            client,
+            tool_handler=None,
+            timings=None,
+            on_text_delta=None,
+            on_text_reset=None,
+        ):
+            await on_text_delta("Answer ")
+            await draft_started.wait()
+            return "Answer complete."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await asyncio.wait_for(chat(update, context), timeout=1)
+
+        self.assertTrue(draft_cancelled.is_set())
+        self.assertEqual(
+            [call["endpoint"] for call in bot.rich_payloads],
+            ["sendRichMessage"],
+        )
+
+    async def test_tool_follow_up_resets_discarded_draft_text(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        update = self.make_update("take a look")
+
+        async def generate(
+            messages,
+            client,
+            tool_handler=None,
+            timings=None,
+            on_text_delta=None,
+            on_text_reset=None,
+        ):
+            await on_text_delta("Discarded first pass. ")
+            await asyncio.sleep(0.01)
+            await on_text_reset()
+            await on_text_delta("Final follow-up. ")
+            await asyncio.sleep(0.4)
+            return "Final follow-up."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await chat(update, context)
+
+        drafts = [
+            call for call in bot.rich_payloads
+            if call["endpoint"] == "sendRichMessageDraft"
+        ]
+        self.assertGreaterEqual(len(drafts), 2)
+        final_draft_html = drafts[-1]["parameters"]["rich_message"]["html"]
+        self.assertEqual(
+            plain_text(final_draft_html).strip(),
+            "Final follow-up.",
+        )
+        self.assertNotIn("Discarded first pass", final_draft_html)
 
     async def test_partial_delivery_failure_does_not_commit_history(self):
         class FailSecondSendBot(self.SendingBot):
@@ -657,6 +821,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             [
                 {"choices": [{
                     "delta": {
+                        "content": "Discarded first pass. ",
                         "tool_calls": [{
                             "index": 0,
                             "id": "call-1",
@@ -676,20 +841,29 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             ],
         ])
         deltas = []
+        resets = []
         tool_handler = AsyncMock(return_value={"content": "tool result"})
 
         async def capture(text):
             deltas.append(text)
+
+        async def reset():
+            resets.append(len(deltas))
 
         answer = await generate_answer(
             [{"role": "user", "content": "question"}],
             client,
             tool_handler=tool_handler,
             on_text_delta=capture,
+            on_text_reset=reset,
         )
 
         self.assertEqual(answer, "Actual answer.")
-        self.assertEqual(deltas, ["Actual answer."])
+        self.assertEqual(
+            deltas,
+            ["Discarded first pass. ", "Actual answer."],
+        )
+        self.assertEqual(resets, [1])
         tool_handler.assert_awaited_once()
 
     async def test_openai_sdk_stream_sends_nvidia_parameters(self):
@@ -1034,6 +1208,54 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             {"message_id": 12},
         )
 
+    async def test_structured_model_output_survives_render_and_delivery(self):
+        raw_output = (
+            "# Comparison\n\n"
+            "1. **Fast option**\n"
+            "2. [Other option](https://example.org)\n\n"
+            "| Feature | Value |\n"
+            "| --- | --- |\n"
+            "| Code | `x < y` |\n\n"
+            "```python\nprint('<safe>')\n```\n\n"
+            "||hidden value||"
+        )
+        client = ModelTests.StreamClient([
+            {"choices": [{"delta": {"content": raw_output}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ])
+        answer = await generate_answer(
+            [{"role": "user", "content": "Compare these."}],
+            client,
+        )
+        rendered = format_answer(answer)
+        preview = _preview_rich_message(answer)
+        message = FakeMessage("Compare these.")
+
+        with patch("services.messaging.logger.warning") as fallback:
+            await send_answer(message, answer, self.bot)
+
+        rich_calls = [
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessage")
+        ]
+        self.assertEqual(answer, raw_output)
+        self.assertIn("<h1>Comparison</h1>", rendered)
+        self.assertIn("<ol>", rendered)
+        self.assertIn("<table>", rendered)
+        self.assertIn("<pre><code", rendered)
+        self.assertIn("<tg-spoiler>hidden value</tg-spoiler>", rendered)
+        self.assertEqual(preview["html"], rendered)
+        self.assertEqual(len(rich_calls), 1)
+        self.assertEqual(
+            json.loads(rich_calls[0]["parameters"]["rich_message"]),
+            {"html": rendered},
+        )
+        self.assertIn(
+            "reply_parameters",
+            rich_calls[0]["parameters"],
+        )
+        fallback.assert_not_called()
+
     async def test_guest_update_flows_through_context_model_and_rich_payload(self):
         client = ModelTests.StreamClient([
             {"choices": [{"delta": {"content": "The answer is 42."}}]},
@@ -1206,8 +1428,42 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parameters["message_thread_id"], "12")
         self.assertEqual(
             json.loads(parameters["rich_message"]),
-            {"html": "<p>A short preview.</p>"},
+            {"html": "<p>A <b>short</b> preview.</p>"},
         )
+
+    async def test_thinking_draft_is_replaced_by_answer_on_same_id(self):
+        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
+        draft.THINKING_DELAY_SECONDS = 0.01
+        task = asyncio.create_task(draft.run())
+        async def wait_for_thinking_draft():
+            while not draft._thinking_sent:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_thinking_draft(), 1)
+        await draft.add_text("A visible answer. ")
+        await asyncio.sleep(0.01)
+        await draft.finish()
+        await task
+
+        calls = [
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessageDraft")
+        ]
+        self.assertEqual(len(calls), 2)
+        parameters = [call["parameters"] for call in calls]
+        self.assertEqual(
+            json.loads(parameters[0]["rich_message"]),
+            {"html": "<tg-thinking>Thinking...</tg-thinking>"},
+        )
+        self.assertEqual(
+            json.loads(parameters[1]["rich_message"]),
+            {"html": "<p>A visible answer. </p>"},
+        )
+        self.assertEqual(
+            parameters[0]["draft_id"],
+            parameters[1]["draft_id"],
+        )
+        self.assertIsNotNone(draft.first_preview_sent_ms)
 
     async def test_plain_fallback_keeps_reply_and_forum_thread_targeting(self):
         message = Message.de_json({
@@ -1297,9 +1553,11 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 raise BadRequest("rejected")
 
         bot = RejectingBot()
-        await send_answer(message, "One answer.", bot)
+        await send_answer(message, "One ||spoiler secret|| answer.", bot)
         self.assertEqual(bot.rich_calls, 1)
-        self.assertEqual(message.replies, ["One answer."])
+        self.assertEqual(len(message.replies), 1)
+        self.assertNotIn("spoiler secret", message.replies[0])
+        self.assertIn("One", message.replies[0])
         self.assertEqual(
             message.reply_options[0]["reply_parameters"].message_id,
             message.message_id,

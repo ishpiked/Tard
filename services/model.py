@@ -168,6 +168,7 @@ async def generate_answer(
     tool_handler=None,
     timings=None,
     on_text_delta=None,
+    on_text_reset=None,
 ):
     pipeline_started_at = time.perf_counter()
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
@@ -206,6 +207,9 @@ async def generate_answer(
         function = call["function"]
         if not call["id"] or not function["name"] or not function["arguments"]:
             raise ValueError("Model returned an incomplete function call.")
+
+    if on_text_reset is not None:
+        await on_text_reset()
 
     tool_messages = [
         {
