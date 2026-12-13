@@ -1,10 +1,14 @@
+import asyncio
 import json
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+from config.sources import FeedSource
 
 import httpx
 from services.fetch import (
@@ -118,6 +122,22 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(
             safe_link_domain("https://www.example.org/private?token=secret"),
             "example.org",
+        )
+
+    def test_regional_language_lookup_is_routed_to_search(self):
+        message = SimpleNamespace(
+            text="Busca noticias locales",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            effective_message=message,
+            guest_message=None,
+        )
+        self.assertEqual(
+            route_message(update, message.text).kind,
+            RouteKind.SEARCH,
         )
 
 
@@ -246,6 +266,24 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["summary"], "A readable summary.")
         self.assertEqual(entries[0]["url"], "https://example.org/report")
+
+    def test_article_extraction_keeps_bounded_outbound_links(self):
+        html = (
+            "<html><head><title>Open report</title></head>"
+            "<body><main><article><p>"
+            + ("Readable report content. " * 8)
+            + "</p><a href='https://new.example/notice'>Notice</a>"
+            "</article></main></body></html>"
+        ).encode()
+        title, body, canonical, published, links = _extract_html(
+            html,
+            "https://seed.example/report",
+            include_links=True,
+        )
+        self.assertEqual(title, "Open report")
+        self.assertIn("Readable report", body)
+        self.assertEqual(canonical, "https://seed.example/report")
+        self.assertEqual(links, ("https://new.example/notice",))
 
     def test_permitted_sitemap_index_and_urlset_are_parsed(self):
         index = b"""<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -557,6 +595,370 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(page_injection, prepared[0]["content"])
         self.assertNotIn(page_injection, prepared[1]["content"])
         self.assertNotIn("evidence", [item["role"] for item in prepared])
+
+
+class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_thin_search_follows_indexed_citations_to_original_page(self):
+        requested = []
+
+        class FakeFetcher:
+            async def fetch(self, url, max_bytes=None):
+                requested.append(url)
+                html = (
+                    "<html><head><title>Original research paper</title></head>"
+                    "<body><main><article><p>"
+                    + ("Original rare polymer catalyst findings. " * 8)
+                    + "</p></article></main></body></html>"
+                )
+                return FetchResponse(
+                    url,
+                    200,
+                    {"content-type": "text/html"},
+                    html.encode(),
+                )
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=FakeFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            await asyncio.to_thread(
+                service.index.upsert,
+                Document(
+                    title="Rare polymer catalyst summary",
+                    body="An overview of a rare polymer catalyst.",
+                    url="https://summary.example/report",
+                    source="Summary site",
+                    source_quality=1.0,
+                    published_at="",
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    kind="article",
+                    outbound_links=(
+                        "https://original.example/paper",
+                    ),
+                ),
+            )
+            service._last_crawl = time.monotonic()
+            result = await service.retrieve(Route(
+                RouteKind.SEARCH,
+                query="rare polymer catalyst",
+            ))
+            self.assertIn(
+                "https://original.example/paper",
+                requested,
+            )
+            self.assertIn(
+                "original.example",
+                {safe_link_domain(doc.url) for doc in result.documents},
+            )
+            await asyncio.gather(
+                *tuple(service._inflight.values()),
+                return_exceptions=True,
+            )
+            await asyncio.gather(*tuple(service._background_tasks))
+            await service.close()
+
+    async def test_search_returns_without_waiting_for_background_crawl(self):
+        release_crawl = asyncio.Event()
+        crawl_started = asyncio.Event()
+
+        class SlowFetcher:
+            async def fetch(self, url, max_bytes=None):
+                crawl_started.set()
+                await release_crawl.wait()
+                return FetchResponse(url, 404, {}, b"")
+
+            async def robots_sitemaps(self, url):
+                return None, ()
+
+            async def close(self):
+                pass
+
+        source = FeedSource(
+            key="slow",
+            title="Slow feed",
+            url="https://slow.example/feed.xml",
+            quality=1.0,
+            topics=("news",),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(source,),
+                fetcher=SlowFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            started = asyncio.get_running_loop().time()
+            result = await asyncio.wait_for(
+                service.retrieve(Route(
+                    RouteKind.SEARCH,
+                    query="unindexed regional notice",
+                )),
+                timeout=0.5,
+            )
+            elapsed = asyncio.get_running_loop().time() - started
+            self.assertTrue(result.background_refresh_pending)
+            self.assertLess(elapsed, 0.5)
+            await asyncio.wait_for(crawl_started.wait(), timeout=0.5)
+            release_crawl.set()
+            await asyncio.wait_for(service._refresh_task, timeout=1)
+            await asyncio.gather(
+                *tuple(service._inflight.values()),
+                return_exceptions=True,
+            )
+            await service.close()
+
+    async def test_permitted_sitemaps_and_commoncrawl_seed_unknown_domains(self):
+        sitemap = b"""<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>https://new-local.example/notices/flood</loc></url>
+        </urlset>"""
+
+        class FakeFetcher:
+            async def robots_sitemaps(self, url):
+                return None, ("https://seed.example/sitemap.xml",)
+
+            async def fetch(self, url, max_bytes=None):
+                return FetchResponse(
+                    url,
+                    200,
+                    {"content-type": "application/xml"},
+                    sitemap,
+                )
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=FakeFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            queued = await service._discover_site_sitemaps(
+                "https://seed.example/article",
+                depth=0,
+            )
+            item = await asyncio.to_thread(
+                service.index.claim_next_discovery,
+            )
+            self.assertEqual(queued, 1)
+            self.assertEqual(
+                item["url"],
+                "https://new-local.example/notices/flood",
+            )
+            await service.close()
+
+        class CommonCrawlFetcher:
+            def __init__(self):
+                self.requested = []
+
+            async def fetch(self, url, max_bytes=None):
+                self.requested.append(url)
+                if url.endswith("/collinfo.json"):
+                    body = b'[{"id":"CC-MAIN-2026-48"}]'
+                else:
+                    body = (
+                        '{"url":"https://unseeded.tech/guide/wal"}\n'
+                        '{"url":"https://unseeded.tech/archive.pdf"}\n'
+                    ).encode()
+                return FetchResponse(
+                    url,
+                    200,
+                    {"content-type": "application/json"},
+                    body,
+                )
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = CommonCrawlFetcher()
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=fetcher,
+            )
+            await asyncio.to_thread(service.index.initialize)
+            queued = await service._discover_commoncrawl_urls(
+                "https://seed.example/article",
+                depth=1,
+            )
+            item = await asyncio.to_thread(
+                service.index.claim_next_discovery,
+            )
+            self.assertEqual(queued, 1)
+            self.assertEqual(
+                item["url"],
+                "https://unseeded.tech/guide/wal",
+            )
+            self.assertTrue(any(
+                "seed.example" in request
+                for request in fetcher.requested
+            ))
+            await service.close()
+
+    async def test_background_crawler_indexes_linked_new_domains(self):
+        source = FeedSource(
+            key="seed",
+            title="Seed feed",
+            url="https://seed.example/feed.xml",
+            quality=0.1,
+            topics=("local",),
+        )
+        linked_pages = {
+            "https://city.gov/news/storm-notice": (
+                "City Storm Notice",
+                "Local storm and water notice. ",
+            ),
+            "https://regional.example/avisos/inundacion": (
+                "Aviso de inundación local",
+                "Noticias locales sobre inundación y agua. ",
+            ),
+            "https://forum.niche.example/sqlite-wal": (
+                "SQLite WAL lock contention",
+                "SQLite WAL lock contention fix from a niche engineering forum. ",
+            ),
+        }
+        linked_urls = tuple(linked_pages)
+        article_html = (
+            "<html><head><title>Community report</title></head>"
+            "<body><main><article><p>"
+            + ("Community report with local notices. " * 6)
+            + "".join(
+                f"<a href='{url}'>source</a>"
+                for url in linked_urls
+            )
+            + "</article></main></body></html>"
+        ).encode()
+        read_urls = []
+
+        def make_page(title, text):
+            return (
+                "<html><head><title>"
+                + title
+                + "</title></head><body><main><article><h1>"
+                + title
+                + "</h1><p>"
+                + text * 8
+                + "</p></article></main></body></html>"
+            ).encode()
+
+        class FakeFetcher:
+            async def fetch(self, url, max_bytes=None):
+                read_urls.append(url)
+                if url == source.url:
+                    return FetchResponse(
+                        url,
+                        200,
+                        {"content-type": "application/rss+xml"},
+                        (
+                            "<rss><channel><item><title>Community report</title>"
+                            "<link>https://seed.example/community</link>"
+                            "<description>Community report excerpt.</description>"
+                            "</item></channel></rss>"
+                        ).encode(),
+                    )
+                if url == "https://seed.example/community":
+                    body = article_html
+                elif url in linked_pages:
+                    title, text = linked_pages[url]
+                    body = make_page(title, text)
+                else:
+                    return FetchResponse(url, 404, {}, b"")
+                return FetchResponse(
+                    url,
+                    200,
+                    {"content-type": "text/html"},
+                    body,
+                )
+
+            async def robots_sitemaps(self, url):
+                return None, ()
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(source,),
+                fetcher=FakeFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            try:
+                await service.crawl_once()
+
+                local_news = await service.retrieve(Route(
+                    RouteKind.SEARCH,
+                    query="local storm water notice",
+                ))
+                regional = await service.retrieve(Route(
+                    RouteKind.SEARCH,
+                    query="noticias locales inundación agua",
+                ))
+                niche = await service.retrieve(Route(
+                    RouteKind.SEARCH,
+                    query="Search for SQLite WAL lock contention",
+                ))
+
+                self.assertIn(
+                    "city.gov",
+                    {
+                        safe_link_domain(doc.url)
+                        for doc in local_news.documents
+                    },
+                )
+                self.assertIn(
+                    "regional.example",
+                    {
+                        safe_link_domain(doc.url)
+                        for doc in regional.documents
+                    },
+                )
+                self.assertIn(
+                    "forum.niche.example",
+                    {
+                        safe_link_domain(doc.url)
+                        for doc in niche.documents
+                    },
+                )
+                self.assertTrue({
+                    "https://city.gov/news/storm-notice",
+                    "https://regional.example/avisos/inundacion",
+                    "https://forum.niche.example/sqlite-wal",
+                }.issubset(set(read_urls)))
+                self.assertIn("city.gov", local_news.read_domains)
+                self.assertIn("regional.example", regional.read_domains)
+                self.assertIn("forum.niche.example", niche.read_domains)
+                for result in (local_news, regional, niche):
+                    self.assertGreater(result.duration_ms, 0)
+                    self.assertLessEqual(result.duration_ms, 2500)
+                await asyncio.gather(
+                    *tuple(service._inflight.values()),
+                    return_exceptions=True,
+                )
+                await asyncio.gather(*tuple(service._background_tasks))
+            finally:
+                if service._refresh_task is not None:
+                    await asyncio.gather(
+                        service._refresh_task,
+                        return_exceptions=True,
+                    )
+                await asyncio.gather(
+                    *tuple(service._inflight.values()),
+                    return_exceptions=True,
+                )
+                await asyncio.gather(
+                    *tuple(service._background_tasks),
+                    return_exceptions=True,
+                )
+                await service.close()
 
 
 if __name__ == "__main__":

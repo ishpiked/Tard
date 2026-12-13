@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from config.sources import CURATED_FEEDS
 from services.fetch import FetchError, SafeFetcher, _normalize_url
@@ -31,9 +32,18 @@ PAGE_CACHE_SECONDS = 15 * 60
 SEARCH_CACHE_SECONDS = 60
 MAX_CACHE_ENTRIES = 256
 MAX_INFLIGHT_REQUESTS = 32
-SEARCH_REFRESH_SECONDS = 5.0
 GUEST_REFRESH_SECONDS = 2.5
-CRAWL_DEADLINE_SECONDS = 45.0
+CRAWL_DEADLINE_SECONDS = 60.0
+MAX_DISCOVERY_QUEUE = 20000
+MAX_FRONTIER_PAGES_PER_CYCLE = 3
+MAX_DISCOVERY_DEPTH = 2
+MAX_OUTBOUND_LINKS_PER_PAGE = 12
+MAX_SITEMAP_URLS_PER_SITE = 30
+MAX_DATASET_URLS_PER_HOST = 24
+MAX_DOMAIN_PAGES_PER_CYCLE = 2
+DISCOVERY_RECHECK_DAYS = 7
+DATASET_RECHECK_DAYS = 30
+WEAK_SEARCH_TIME_BUDGET_SECONDS = 2.5
 _BLOCK_TAGS = {
     "address", "article", "blockquote", "br", "dd", "div", "dl",
     "dt", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5",
@@ -45,7 +55,10 @@ _SKIP_TAGS = {
     "nav", "noscript", "script", "style", "svg", "template",
 }
 _FRESH_PATTERN = re.compile(
-    r"\b(?:latest|current|recent|today|tonight|this week|upcoming|now)\b",
+    r"\b(?:latest|current|recent|today|tonight|this week|upcoming|now|"
+    r"últim[oa]s?|actualidad|hoy|esta semana|récent(?:e|es)?|"
+    r"aujourd'hui|cette semaine|aktuell|heute|diese woche|"
+    r"recentes|hoje|esta semana)\b",
     re.IGNORECASE,
 )
 _PAYWALL_PATTERN = re.compile(
@@ -66,6 +79,25 @@ _EVIDENCE_STOP_WORDS = {
     "search", "that", "the", "this", "today", "up", "what", "when",
     "where", "which", "who", "with", "would", "you",
 }
+_SEARCH_STOP_WORDS = _EVIDENCE_STOP_WORDS | {
+    "latest", "current", "recent", "today", "tonight", "upcoming",
+}
+_SEARCH_ALIASES = {
+    "city": ("ciudad", "ville", "cidade", "stadt"),
+    "council": ("ayuntamiento", "conseil", "câmara", "gemeinderat"),
+    "earthquake": ("terremoto", "séisme", "terremoto", "erdbeben"),
+    "government": ("gobierno", "gouvernement", "governo", "regierung"),
+    "local": ("local", "local", "local", "lokal"),
+    "news": ("noticias", "actualités", "notícias", "nachrichten"),
+    "notice": ("aviso", "avis", "aviso", "bekanntmachung"),
+    "price": ("precio", "prix", "preço", "preis"),
+    "schedule": ("horario", "horaire", "horário", "zeitplan"),
+    "water": ("agua", "eau", "água", "wasser"),
+    "weather": ("tiempo", "météo", "tempo", "wetter"),
+}
+_SEARCH_LANGUAGES = ("es", "fr", "pt", "de")
+MAX_SEARCH_VARIANTS = 4
+MAX_FOLLOWED_SOURCES = 2
 
 
 @dataclass(frozen=True)
@@ -79,12 +111,17 @@ class Document:
     fetched_at: str
     kind: str
     citation_url: str = ""
+    outbound_links: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class WebResult:
     documents: tuple[Document, ...]
     note: str = ""
+    background_refresh_pending: bool = False
+    duration_ms: float = 0.0
+    variants_used: int = 0
+    read_domains: tuple[str, ...] = ()
 
     def evidence_message(self):
         payload = {
@@ -129,6 +166,7 @@ class _TextExtractor(HTMLParser):
         self.main_parts = []
         self.meta = {}
         self.canonical = ""
+        self.links = []
         self._title_depth = 0
         self._main_depth = 0
         self._skip_depth = 0
@@ -158,6 +196,8 @@ class _TextExtractor(HTMLParser):
                 self._skip_stack.append(tag)
                 self._skip_depth += 1
             return
+        if tag == "a" and attrs.get("href") and len(self.links) < 256:
+            self.links.append(attrs["href"])
         if tag in _SKIP_TAGS:
             self._skip_stack.append(tag)
             self._skip_depth = 1
@@ -200,7 +240,7 @@ def _clean_text(value):
     return "\n".join(lines)[:MAX_DOCUMENT_CHARS]
 
 
-def _extract_html(body, base_url):
+def _extract_html(body, base_url, include_links=False):
     parser = _TextExtractor()
     parser.feed(body.decode("utf-8", "replace"))
     parser.close()
@@ -235,13 +275,63 @@ def _extract_html(body, base_url):
         or ""
     )
     published_at = _normalize_date(published_at)
-    return title[:500], text, canonical, published_at
+    result = (title[:500], text, canonical, published_at)
+    if include_links:
+        return (*result, tuple(parser.links))
+    return result
 
 
 def _extract_plain_text(body, url):
     title = urlsplit(url).hostname or "Public text page"
     text = _clean_text(body.decode("utf-8", "replace"))
     return title, text, url, ""
+
+
+_SENSITIVE_QUERY_KEY = re.compile(
+    r"(?:token|secret|password|auth|session|api.?key|email)",
+    re.IGNORECASE,
+)
+_TRACKING_QUERY_KEY = re.compile(
+    r"^(?:utm_.+|fbclid|gclid|mc_cid|mc_eid)$",
+    re.IGNORECASE,
+)
+_NON_PAGE_SUFFIX = re.compile(
+    r"\.(?:7z|avi|css|docx?|exe|gif|gz|jpe?g|js|mp[34]|pdf|png|pptx?|"
+    r"rar|svg|tar|webp|woff2?|xlsx?|zip)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_discovery_link(value, base_url):
+    candidate = urljoin(base_url, value.strip())
+    try:
+        normalized, _, _ = _normalize_url(candidate)
+    except (FetchError, ValueError):
+        return None
+    parsed = urlsplit(normalized)
+    if _NON_PAGE_SUFFIX.search(parsed.path):
+        return None
+    try:
+        query = parse_qsl(parsed.query, keep_blank_values=False)
+    except ValueError:
+        return None
+    if len(query) > 3 or any(
+        _SENSITIVE_QUERY_KEY.search(key)
+        for key, _ in query
+    ):
+        return None
+    query = [
+        (key, value)
+        for key, value in query
+        if not _TRACKING_QUERY_KEY.fullmatch(key)
+    ]
+    return urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        urlencode(query),
+        "",
+    ))
 
 
 def _local_name(tag):
@@ -432,7 +522,118 @@ def _evidence_excerpt(document, query):
         fetched_at=document.fetched_at,
         kind=document.kind,
         citation_url=document.citation_url,
+        outbound_links=document.outbound_links,
     )
+
+
+def _search_variants(query):
+    terms = re.findall(r"[\w]{2,}", query, re.UNICODE)
+    core = [
+        term for term in terms
+        if term.casefold() not in _SEARCH_STOP_WORDS
+    ]
+    variants = []
+
+    def add(candidate):
+        candidate = " ".join(candidate).strip()
+        if (
+            candidate
+            and candidate.casefold() != query.casefold().strip()
+            and candidate.casefold() not in {
+                existing.casefold() for existing in variants
+            }
+        ):
+            variants.append(candidate)
+
+    add(core)
+    for position, term in enumerate(core):
+        for alias in _SEARCH_ALIASES.get(term.casefold(), ()):
+            candidate = list(core)
+            candidate[position] = alias
+            add(candidate)
+            if len(variants) >= MAX_SEARCH_VARIANTS:
+                return variants
+    for language_index in range(len(_SEARCH_LANGUAGES)):
+        localized = []
+        replacements = 0
+        for term in core:
+            aliases = _SEARCH_ALIASES.get(term.casefold())
+            if aliases:
+                localized.append(aliases[language_index])
+                replacements += 1
+            else:
+                localized.append(term)
+        if replacements:
+            add(localized)
+        if len(variants) >= MAX_SEARCH_VARIANTS:
+            break
+    return variants[:MAX_SEARCH_VARIANTS]
+
+
+def _document_domains(documents):
+    return {
+        safe_link_domain(document.url)
+        for document in documents
+    }
+
+
+def _document_is_stale(document, max_age):
+    fetched_at = _normalize_date(document.fetched_at)
+    if not fetched_at:
+        return True
+    try:
+        fetched = datetime.fromisoformat(fetched_at)
+    except ValueError:
+        return True
+    return datetime.now(timezone.utc) - fetched > max_age
+
+
+def _weak_search_results(query, documents):
+    if len(documents) < 3:
+        return True
+    domain_counts = {}
+    for domain in _document_domains(documents):
+        domain_counts[domain] = sum(
+            1
+            for document in documents
+            if safe_link_domain(document.url) == domain
+        )
+    if domain_counts and max(domain_counts.values()) / len(documents) > 0.5:
+        return True
+    max_age = (
+        timedelta(days=1)
+        if _FRESH_PATTERN.search(query)
+        else timedelta(days=7)
+    )
+    return any(
+        _document_is_stale(document, max_age)
+        for document in documents
+    )
+
+
+def _merge_search_groups(groups, limit=MAX_EVIDENCE_SOURCES):
+    documents = []
+    seen_urls = set()
+    seen_fingerprints = set()
+    domain_counts = {}
+    per_domain_limit = max(1, (limit + 1) // 2)
+    for group in groups:
+        for document in group:
+            fingerprint = _fingerprint(document.title, document.body)
+            domain = safe_link_domain(document.url)
+            if (
+                document.url in seen_urls
+                or fingerprint in seen_fingerprints
+                or domain_counts.get(domain, 0) >= per_domain_limit
+            ):
+                continue
+            seen_urls.add(document.url)
+            seen_fingerprints.add(fingerprint)
+            domain_counts[domain] = domain_counts.get(domain, 0) + 1
+            documents.append(document)
+            if len(documents) >= limit:
+                return documents
+    return documents
 
 
 class LocalIndex:
@@ -476,6 +677,41 @@ class LocalIndex:
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts
                 USING fts5(title, body, tokenize='unicode61 remove_diacritics 2')
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS discovered_links (
+                    source_url TEXT NOT NULL,
+                    target_url TEXT NOT NULL,
+                    PRIMARY KEY (source_url, target_url)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS discovery_frontier (
+                    url TEXT PRIMARY KEY,
+                    discovered_from TEXT NOT NULL,
+                    depth INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    queued_at TEXT NOT NULL,
+                    attempted_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS discovery_frontier_status
+                ON discovery_frontier(status, queued_at)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS crawl_dataset_hosts (
+                    host TEXT PRIMARY KEY,
+                    attempted_at TEXT NOT NULL
+                )
                 """
             )
 
@@ -528,6 +764,139 @@ class LocalIndex:
                 "INSERT INTO pages_fts(rowid, title, body) VALUES (?, ?, ?)",
                 (row_id, document.title, document.body[:MAX_DOCUMENT_CHARS]),
             )
+            connection.execute(
+                "DELETE FROM discovered_links WHERE source_url = ?",
+                (document.url,),
+            )
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO discovered_links(source_url, target_url)
+                VALUES (?, ?)
+                """,
+                (
+                    (document.url, target_url)
+                    for target_url in document.outbound_links
+                ),
+            )
+
+    def enqueue_discoveries(self, discoveries):
+        queued_at = _utc_now()
+        stale_before = (
+            datetime.now(timezone.utc)
+            - timedelta(days=DISCOVERY_RECHECK_DAYS)
+        ).isoformat(timespec="seconds")
+        inserted = 0
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            for url, discovered_from, depth in discoveries:
+                pending = connection.execute(
+                    "SELECT COUNT(*) FROM discovery_frontier "
+                    "WHERE status IN ('queued', 'processing')"
+                ).fetchone()[0]
+                if pending >= MAX_DISCOVERY_QUEUE:
+                    break
+                cursor = connection.execute(
+                    """
+                    INSERT INTO discovery_frontier (
+                        url, discovered_from, depth, status, queued_at
+                    ) VALUES (?, ?, ?, 'queued', ?)
+                    ON CONFLICT(url) DO UPDATE SET
+                        discovered_from=excluded.discovered_from,
+                        depth=MIN(discovery_frontier.depth, excluded.depth),
+                        status='queued',
+                        queued_at=excluded.queued_at
+                    WHERE discovery_frontier.status='done'
+                        AND discovery_frontier.attempted_at < ?
+                    """,
+                    (
+                        url,
+                        discovered_from,
+                        depth,
+                        queued_at,
+                        stale_before,
+                    ),
+                )
+                inserted += max(0, cursor.rowcount)
+        return inserted
+
+    def claim_next_discovery(self):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT url, discovered_from, depth
+                FROM discovery_frontier
+                WHERE status='queued'
+                ORDER BY depth ASC, queued_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE discovery_frontier SET status='processing' WHERE url=?",
+                (row[0],),
+            )
+            return {
+                "url": row[0],
+                "discovered_from": row[1],
+                "depth": row[2],
+            }
+
+    def finish_discovery(self, url, status):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            connection.execute(
+                """
+                UPDATE discovery_frontier
+                SET status=?, attempted_at=?
+                WHERE url=?
+                """,
+                (status, _utc_now(), url),
+            )
+
+    def release_discovery(self, url):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            connection.execute(
+                "UPDATE discovery_frontier SET status='queued' WHERE url=?",
+                (url,),
+            )
+
+    def outbound_links(self, source_urls, limit=MAX_OUTBOUND_LINKS_PER_PAGE):
+        if not source_urls:
+            return []
+        placeholders = ",".join("?" for _ in source_urls)
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT DISTINCT target_url FROM discovered_links
+                WHERE source_url IN ({placeholders})
+                LIMIT ?
+                """,
+                (*source_urls, limit),
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def claim_dataset_host(self, host):
+        now = datetime.now(timezone.utc)
+        stale_before = (
+            now - timedelta(days=DATASET_RECHECK_DAYS)
+        ).isoformat(timespec="seconds")
+        attempted_at = now.isoformat(timespec="seconds")
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            cursor = connection.execute(
+                """
+                INSERT INTO crawl_dataset_hosts(host, attempted_at)
+                VALUES (?, ?)
+                ON CONFLICT(host) DO UPDATE SET attempted_at=excluded.attempted_at
+                WHERE crawl_dataset_hosts.attempted_at < ?
+                """,
+                (host, attempted_at, stale_before),
+            )
+            return cursor.rowcount > 0
 
     def search(self, query, limit=MAX_EVIDENCE_SOURCES):
         terms = list(dict.fromkeys(re.findall(r"[\w]{2,}", query, re.UNICODE)))[:12]
@@ -538,11 +907,11 @@ class LocalIndex:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
-                SELECT pages.*, bm25(pages_fts) AS relevance
+                SELECT pages.*, bm25(pages_fts, 5.0, 1.0) AS relevance
                 FROM pages_fts
                 JOIN pages ON pages.id = pages_fts.rowid
                 WHERE pages_fts MATCH ?
-                ORDER BY relevance ASC, pages.source_quality DESC,
+                ORDER BY relevance ASC,
                     COALESCE(
                         NULLIF(pages.published_at, ''),
                         pages.fetched_at
@@ -553,8 +922,13 @@ class LocalIndex:
             ).fetchall()
         documents = []
         fingerprints = set()
+        domains = {}
+        per_domain_limit = max(1, (limit + 1) // 2)
         for row in rows:
             if row["fingerprint"] in fingerprints:
+                continue
+            domain = (urlsplit(row["url"]).hostname or "").casefold()
+            if domains.get(domain, 0) >= per_domain_limit:
                 continue
             fingerprints.add(row["fingerprint"])
             documents.append(Document(
@@ -568,6 +942,7 @@ class LocalIndex:
                 kind=row["kind"],
                 citation_url=row["citation_url"],
             ))
+            domains[domain] = domains.get(domain, 0) + 1
             if len(documents) == limit:
                 break
         return documents
@@ -608,6 +983,12 @@ class LocalIndex:
                     f"DELETE FROM pages WHERE id IN ({placeholders})",
                     remove_ids,
                 )
+            connection.execute(
+                """
+                DELETE FROM discovered_links
+                WHERE source_url NOT IN (SELECT url FROM pages)
+                """
+            )
 
 
 class WebService:
@@ -622,6 +1003,10 @@ class WebService:
         self._crawler_task = None
         self._refresh_task = None
         self._refresh_listeners = set()
+        self._background_tasks = set()
+        self._sitemap_checked_hosts = set()
+        self._commoncrawl_collection = None
+        self._commoncrawl_collection_checked_at = 0.0
         self._last_crawl = 0.0
 
     @staticmethod
@@ -652,6 +1037,12 @@ class WebService:
                 await self._refresh_task
             except asyncio.CancelledError:
                 pass
+        background_tasks = tuple(self._background_tasks)
+        for task in background_tasks:
+            if not task.done():
+                task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
         requests = list(self._inflight.values())
         for task in requests:
             if not task.done():
@@ -720,12 +1111,31 @@ class WebService:
                     response.body,
                     response.url,
                 )
+                outbound_links = ()
             else:
-                title, body, canonical, published = await asyncio.to_thread(
+                (
+                    title,
+                    body,
+                    canonical,
+                    published,
+                    raw_links,
+                ) = await asyncio.to_thread(
                     _extract_html,
                     response.body,
                     response.url,
+                    True,
                 )
+                outbound_links = tuple(dict.fromkeys(
+                    candidate
+                    for link in raw_links
+                    if (
+                        candidate := _normalize_discovery_link(
+                            link,
+                            canonical,
+                        )
+                    )
+                    and candidate != canonical
+                ))[:MAX_OUTBOUND_LINKS_PER_PAGE]
             if not body:
                 raise FetchError("no_readable_content")
             if (
@@ -748,6 +1158,7 @@ class WebService:
                 published_at=published,
                 fetched_at=_utc_now(),
                 kind=kind,
+                outbound_links=outbound_links,
             )
 
         document = await self._deduplicated(
@@ -761,6 +1172,391 @@ class WebService:
                 source_quality=quality,
             )
         return document
+
+    def _schedule_document_index(self, document, enqueue_source_page=False):
+        async def persist():
+            await asyncio.to_thread(self.index.upsert, document)
+            discoveries = [
+                (
+                    target_url,
+                    safe_link_domain(document.url),
+                    1,
+                )
+                for target_url in document.outbound_links
+            ]
+            if enqueue_source_page:
+                discoveries.insert(
+                    0,
+                    (document.url, "user-shared", 0),
+                )
+            if discoveries:
+                await asyncio.to_thread(
+                    self.index.enqueue_discoveries,
+                    discoveries,
+                )
+
+        task = asyncio.create_task(persist())
+        self._background_tasks.add(task)
+
+        def finish_task(completed):
+            self._background_tasks.discard(completed)
+            self._observe_task(completed)
+
+        task.add_done_callback(finish_task)
+
+    async def _enqueue_document_links(self, document, depth):
+        if depth >= MAX_DISCOVERY_DEPTH or not document.outbound_links:
+            return
+        discoveries = [
+            (
+                target_url,
+                safe_link_domain(document.url),
+                depth + 1,
+            )
+            for target_url in document.outbound_links
+        ]
+        await asyncio.to_thread(
+            self.index.enqueue_discoveries,
+            discoveries,
+        )
+
+    async def _discover_site_sitemaps(self, url, depth):
+        host = safe_link_domain(url)
+        if host in self._sitemap_checked_hosts:
+            return 0
+        self._sitemap_checked_hosts.add(host)
+        try:
+            _, sitemap_urls = await self.fetcher.robots_sitemaps(url)
+        except FetchError:
+            return 0
+        discoveries = []
+        for sitemap_url in sitemap_urls[:1]:
+            try:
+                response = await self.fetcher.fetch(
+                    sitemap_url,
+                    max_bytes=1024 * 1024,
+                )
+                if response.status_code != 200:
+                    continue
+                sitemap_type, entries = await asyncio.to_thread(
+                    _parse_sitemap,
+                    response.body,
+                    response.url,
+                )
+                if sitemap_type == "sitemapindex":
+                    if not entries:
+                        continue
+                    response = await self.fetcher.fetch(
+                        entries[0],
+                        max_bytes=1024 * 1024,
+                    )
+                    if response.status_code != 200:
+                        continue
+                    sitemap_type, entries = await asyncio.to_thread(
+                        _parse_sitemap,
+                        response.body,
+                        response.url,
+                    )
+                    if sitemap_type != "urlset":
+                        continue
+                for entry in entries[:MAX_SITEMAP_URLS_PER_SITE]:
+                    normalized = _normalize_discovery_link(entry, url)
+                    if normalized:
+                        discoveries.append((
+                            normalized,
+                            host,
+                            depth,
+                        ))
+                break
+            except FetchError:
+                continue
+        if discoveries:
+            return await asyncio.to_thread(
+                self.index.enqueue_discoveries,
+                discoveries,
+            )
+        return 0
+
+    async def _commoncrawl_collection_id(self):
+        now = time.monotonic()
+        if (
+            self._commoncrawl_collection_checked_at
+            and now - self._commoncrawl_collection_checked_at < 86400
+        ):
+            return self._commoncrawl_collection
+        self._commoncrawl_collection_checked_at = now
+        try:
+            response = await self.fetcher.fetch(
+                "https://index.commoncrawl.org/collinfo.json",
+                max_bytes=1024 * 1024,
+            )
+            if response.status_code != 200:
+                raise FetchError("crawl_dataset_http_status")
+            collections = json.loads(response.body)
+            collection = next(
+                item["id"]
+                for item in collections
+                if isinstance(item, dict) and item.get("id")
+            )
+        except (FetchError, ValueError, TypeError, StopIteration) as error:
+            logger.info(
+                "Public crawl dataset index unavailable (reason=%s).",
+                getattr(error, "reason", type(error).__name__),
+            )
+            self._commoncrawl_collection = None
+            return None
+        self._commoncrawl_collection = collection
+        return collection
+
+    async def _discover_commoncrawl_urls(self, url, depth=1):
+        host = safe_link_domain(url)
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            return 0
+        if not await asyncio.to_thread(
+            self.index.claim_dataset_host,
+            host,
+        ):
+            return 0
+        collection = await self._commoncrawl_collection_id()
+        if not collection:
+            return 0
+        query = urlencode((
+            ("url", f"{host}/*"),
+            ("output", "json"),
+            ("filter", "status:200"),
+            ("filter", "mime:text/html"),
+            ("collapse", "urlkey"),
+        ))
+        index_url = (
+            f"https://index.commoncrawl.org/{collection}-index?{query}"
+        )
+        try:
+            response = await self.fetcher.fetch(
+                index_url,
+                max_bytes=512 * 1024,
+            )
+            if response.status_code != 200:
+                raise FetchError("crawl_dataset_query_failed")
+        except FetchError as error:
+            logger.info(
+                "Public crawl dataset query failed "
+                "(domain=%s, reason=%s).",
+                host,
+                error.reason,
+            )
+            return 0
+        discoveries = []
+        for line in response.body.splitlines()[:MAX_DATASET_URLS_PER_HOST]:
+            try:
+                record = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            candidate = _normalize_discovery_link(
+                record.get("url", ""),
+                url,
+            )
+            if candidate:
+                discoveries.append((candidate, "Common Crawl", depth))
+        if discoveries:
+            return await asyncio.to_thread(
+                self.index.enqueue_discoveries,
+                discoveries,
+            )
+        return 0
+
+    async def _crawl_frontier(self, on_event=None):
+        processed = 0
+        checked_sitemaps = set()
+        checked_dataset_domains = set()
+        while processed < MAX_FRONTIER_PAGES_PER_CYCLE:
+            item = await asyncio.to_thread(
+                self.index.claim_next_discovery,
+            )
+            if item is None:
+                break
+            url = item["url"]
+            host = safe_link_domain(url)
+            try:
+                await self._notify_retrieval(on_event, "reading", host)
+                document = await self._read_url(url)
+                await asyncio.to_thread(self.index.upsert, document)
+                await self._enqueue_document_links(document, item["depth"])
+                await self._notify_retrieval(on_event, "read", host)
+                if (
+                    item["depth"] < MAX_DISCOVERY_DEPTH
+                    and host not in checked_sitemaps
+                ):
+                    checked_sitemaps.add(host)
+                    try:
+                        await asyncio.wait_for(
+                            self._discover_site_sitemaps(
+                                url,
+                                item["depth"] + 1,
+                            ),
+                            timeout=4.0,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                if (
+                    item["depth"] < MAX_DISCOVERY_DEPTH
+                    and host not in checked_dataset_domains
+                    and len(checked_dataset_domains) < 1
+                ):
+                    checked_dataset_domains.add(host)
+                    try:
+                        await asyncio.wait_for(
+                            self._discover_commoncrawl_urls(
+                                url,
+                                item["depth"] + 1,
+                            ),
+                            timeout=4.0,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                await asyncio.to_thread(
+                    self.index.finish_discovery,
+                    url,
+                    "done",
+                )
+            except asyncio.CancelledError:
+                await asyncio.to_thread(self.index.release_discovery, url)
+                raise
+            except FetchError as error:
+                await self._notify_retrieval(on_event, "unavailable", host)
+                await asyncio.to_thread(
+                    self.index.finish_discovery,
+                    url,
+                    "failed",
+                )
+                logger.info(
+                    "Discovered page unavailable "
+                    "(domain=%s, reason=%s).",
+                    host,
+                    error.reason,
+                )
+            except Exception as error:
+                await self._notify_retrieval(on_event, "unavailable", host)
+                await asyncio.to_thread(
+                    self.index.finish_discovery,
+                    url,
+                    "failed",
+                )
+                logger.warning(
+                    "Discovered page indexing failed "
+                    "(domain=%s, reason=%s).",
+                    host,
+                    type(error).__name__,
+                )
+            processed += 1
+        return processed
+
+    async def _read_shared_link(self, url, query, on_event=None):
+        label = safe_link_domain(url)
+        await self._notify_retrieval(on_event, "reading", label)
+        try:
+            document = await asyncio.wait_for(
+                self._read_url(url),
+                timeout=3.0,
+            )
+        except (FetchError, asyncio.TimeoutError):
+            await self._notify_retrieval(
+                on_event,
+                "unavailable",
+                label,
+            )
+            return None
+        await self._notify_retrieval(on_event, "read", label)
+        self._schedule_document_index(
+            document,
+            enqueue_source_page=True,
+        )
+        return _evidence_excerpt(document, query)
+
+    async def _follow_linked_sources(
+        self,
+        documents,
+        query,
+        timeout,
+        on_event=None,
+    ):
+        source_urls = [document.url for document in documents]
+        indexed_links = await asyncio.to_thread(
+            self.index.outbound_links,
+            source_urls,
+            MAX_OUTBOUND_LINKS_PER_PAGE * 2,
+        )
+        links = list(dict.fromkeys(
+            link
+            for document in documents
+            for link in document.outbound_links
+        ))
+        links.extend(
+            link for link in indexed_links
+            if link not in links
+        )
+        candidates = [
+            link for link in links
+            if link not in source_urls
+        ][:MAX_FOLLOWED_SOURCES]
+        if not candidates:
+            return []
+
+        async def read_candidate(url):
+            label = safe_link_domain(url)
+            await self._notify_retrieval(on_event, "reading", label)
+            try:
+                document = await asyncio.wait_for(
+                    self._read_url(url),
+                    timeout=timeout,
+                )
+            except (FetchError, asyncio.TimeoutError):
+                await self._notify_retrieval(
+                    on_event,
+                    "unavailable",
+                    label,
+                )
+                return None
+            await self._notify_retrieval(on_event, "read", label)
+            self._schedule_document_index(document)
+            return _evidence_excerpt(document, query)
+
+        tasks = [
+            asyncio.create_task(read_candidate(url))
+            for url in candidates
+        ]
+        try:
+            completed, pending = await asyncio.wait(
+                tasks,
+                timeout=timeout,
+            )
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for task in pending:
+            task.cancel()
+        for url, task in zip(candidates, tasks):
+            if task in pending:
+                await self._notify_retrieval(
+                    on_event,
+                    "unavailable",
+                    safe_link_domain(url),
+                )
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        results = await asyncio.gather(
+            *(task for task in tasks if task in completed),
+            return_exceptions=True,
+        )
+        return [
+            result for result in results
+            if isinstance(result, Document)
+        ]
 
     async def _notify_retrieval(self, callback, state, source):
         if callback is None:
@@ -804,6 +1600,7 @@ class WebService:
         else:
             await self._notify_retrieval(on_event, "read", label)
         await asyncio.to_thread(self.index.upsert, document)
+        await self._enqueue_document_links(document, depth=0)
         return document
 
     async def _crawl_feed(self, source, on_event=None):
@@ -926,6 +1723,10 @@ class WebService:
                         label,
                     )
                     await asyncio.to_thread(self.index.upsert, document)
+                    await self._enqueue_document_links(
+                        document,
+                        depth=0,
+                    )
                     count += 1
             except FetchError:
                 continue
@@ -944,6 +1745,11 @@ class WebService:
             total = 0
             for source, result in zip(self.feed_sources, results):
                 if isinstance(result, Exception):
+                    await self._notify_retrieval(
+                        on_event,
+                        "unavailable",
+                        source.title,
+                    )
                     logger.info(
                         "Curated feed unavailable (source=%s, reason=%s).",
                         source.key,
@@ -966,6 +1772,18 @@ class WebService:
                     value for value in sitemap_results
                     if isinstance(value, int)
                 )
+            for source in self.feed_sources:
+                try:
+                    await asyncio.wait_for(
+                        self._discover_site_sitemaps(
+                            source.url,
+                            depth=0,
+                        ),
+                        timeout=4.0,
+                    )
+                except asyncio.TimeoutError:
+                    continue
+            total += await self._crawl_frontier(on_event)
             await asyncio.to_thread(self.index.prune)
             self._last_crawl = time.monotonic()
             async with self._request_lock:
@@ -973,7 +1791,7 @@ class WebService:
                     if key.startswith("search:"):
                         self._cache.pop(key, None)
             logger.info(
-                "Curated web index refresh completed (documents=%s).",
+                "Open-web discovery cycle completed (pages=%s).",
                 total,
             )
             return total
@@ -1015,30 +1833,26 @@ class WebService:
                 )
             await asyncio.sleep(INDEX_REFRESH_SECONDS)
 
-    async def _refresh_index(self, timeout, on_event=None):
-        task = self._refresh_task
-        if task is None or task.done():
-            task = asyncio.create_task(self.crawl_once())
-            task.add_done_callback(self._observe_task)
-            self._refresh_task = task
+    async def _run_on_demand_refresh(self):
+        try:
+            return await self.crawl_once()
+        finally:
+            await self._notify_refresh_listeners("complete", "")
+            if asyncio.current_task() is self._refresh_task:
+                self._refresh_listeners.clear()
+
+    def _schedule_refresh(self, on_event=None):
         if on_event is not None:
             self._refresh_listeners.add(on_event)
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
-        except Exception as error:
-            logger.warning(
-                "On-demand web refresh failed (reason=%s).",
-                type(error).__name__,
-            )
-            return False
-        finally:
-            if on_event is not None:
-                self._refresh_listeners.discard(on_event)
+        task = self._refresh_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._run_on_demand_refresh())
+            task.add_done_callback(self._observe_task)
+            self._refresh_task = task
+        return task
 
     async def retrieve(self, route: Route, guest=False, on_event=None):
+        started = time.perf_counter()
         if route.kind == RouteKind.CHAT:
             return None
         if route.kind == RouteKind.IMAGE:
@@ -1055,6 +1869,10 @@ class WebService:
                     timeout=GUEST_REFRESH_SECONDS if guest else 8.0,
                 )
                 await self._notify_retrieval(on_event, "read", label)
+                self._schedule_document_index(
+                    document,
+                    enqueue_source_page=True,
+                )
                 return WebResult((_evidence_excerpt(document, route.query),))
             except asyncio.TimeoutError:
                 await self._notify_retrieval(
@@ -1080,56 +1898,130 @@ class WebService:
                 )
 
         query = route.query or ""
-        documents = await self._search(query)
+        shared_document = None
+        if route.url:
+            shared_document = await self._read_shared_link(
+                route.url,
+                query,
+                on_event,
+            )
+        indexed_documents = await self._search(query)
         needs_freshness = bool(_FRESH_PATTERN.search(query))
         should_refresh = (
-            not documents
+            not indexed_documents
             or needs_freshness
             or time.monotonic() - self._last_crawl > INDEX_REFRESH_SECONDS
         )
-        refresh_timed_out = False
+        refresh_scheduled = False
+        refresh_task = None
         if should_refresh:
-            timeout = (
-                GUEST_REFRESH_SECONDS if guest else SEARCH_REFRESH_SECONDS
-            )
-            refresh_timed_out = not await self._refresh_index(
-                timeout,
-                on_event,
-            )
-            documents = await self._search(query)
-        for document in documents[:3]:
+            refresh_task = self._schedule_refresh(on_event)
+            refresh_scheduled = True
+
+        groups = [
+            [shared_document] if shared_document is not None else [],
+            indexed_documents,
+        ]
+        documents = _merge_search_groups(groups)
+        for document in documents:
             await self._notify_retrieval(
                 on_event,
                 "read",
                 document.source,
             )
 
+        variants_used = 0
+        expansion_deadline = (
+            time.monotonic()
+            + WEAK_SEARCH_TIME_BUDGET_SECONDS
+        )
+        if _weak_search_results(query, documents):
+            for variant in _search_variants(query):
+                remaining = expansion_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    variant_documents = await asyncio.wait_for(
+                        self._search(variant),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                variants_used += 1
+                groups.append(variant_documents)
+                documents = _merge_search_groups(groups)
+                if not _weak_search_results(query, documents):
+                    break
+
+            if (
+                _weak_search_results(query, documents)
+                and time.monotonic() < expansion_deadline
+            ):
+                remaining = expansion_deadline - time.monotonic()
+                linked_documents = await self._follow_linked_sources(
+                    documents,
+                    query,
+                    remaining,
+                    on_event,
+                )
+                if linked_documents:
+                    groups.append(linked_documents)
+                    documents = _merge_search_groups(groups)
+
+        distinct_domains = _document_domains(documents)
         note = ""
         if not documents:
             note = (
-                "The local curated index has no matching readable sources. "
-                "Do not imply that a broad web search was performed."
+                "No matching readable pages were available in the local "
+                "index or followed source links for this request. Background "
+                "open-web discovery may improve later coverage; do not imply "
+                "that a broad web search was performed."
             )
-        elif len(documents) < 3:
+        elif len(documents) < 3 or len(distinct_domains) < 3:
             note = (
-                f"Only {len(documents)} matching source(s) were found in the "
-                "curated index; coverage may be thin."
+                f"Evidence is thin: {len(documents)} readable page(s) across "
+                f"{len(distinct_domains)} domain(s) were available within the "
+                "retrieval budget."
             )
-        if refresh_timed_out:
+        if refresh_scheduled:
             if note:
                 note += " "
             note += (
-                "A fresh index refresh did not finish before the retrieval "
-                "deadline; current indexed results may be stale."
+                "Background discovery has been scheduled; this reply uses "
+                "only pages already read within its retrieval budget."
             )
+        if documents and any(
+            _document_is_stale(document, timedelta(days=7))
+            for document in documents
+        ):
+            if note:
+                note += " "
+            note += "Some indexed pages may be stale."
         if route.kind == RouteKind.RESEARCH:
             if note:
                 note += " "
             note = (
-                f"{note}This is a curated-index lookup, not exhaustive "
-                "multi-source research."
+                f"{note}Open-web discovery is bounded and not exhaustive; "
+                "only cited pages were actually read."
             )
+        duration_ms = (time.perf_counter() - started) * 1000
+        logger.info(
+            "Open-web retrieval completed "
+            "(duration_ms=%.1f, variants=%s, pages_read=%s, "
+            "domains=%s, background_refresh=%s).",
+            duration_ms,
+            variants_used,
+            len(documents),
+            ",".join(sorted(distinct_domains)) or "none",
+            refresh_scheduled,
+        )
         return WebResult(
             tuple(_evidence_excerpt(document, query) for document in documents),
             note,
+            background_refresh_pending=(
+                refresh_task is not None and not refresh_task.done()
+            ),
+            duration_ms=duration_ms,
+            variants_used=variants_used,
+            read_domains=tuple(sorted(distinct_domains)),
         )

@@ -389,11 +389,6 @@ class RichMessageDraft:
 
     async def end_research(self):
         self._research_active = False
-        if self._research_link and self._link_state == "reading":
-            self._link_state = "source unavailable"
-        for row in self._source_rows:
-            if row["status"] == "Reading":
-                row["status"] = "Source unavailable"
         self._revision += 1
         self._changed.set()
 

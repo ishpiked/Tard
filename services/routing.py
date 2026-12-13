@@ -45,7 +45,12 @@ _SEARCH_PATTERN = re.compile(
     r"is (?:this|that|it) (?:actually )?(?:true|correct|accurate)|"
     r"latest|current|recent|today|tonight|"
     r"this week|upcoming|price|prices|schedule|weather|exchange rate|"
-    r"opening hours|business hours|cost|costs|stock|score|status|forecast)\b",
+    r"opening hours|business hours|cost|costs|stock|score|status|forecast|"
+    r"noticias?|actualidad|buscar|busca(?:r)? información|"
+    r"últim[oa]s?|precios?|horarios?|hoy|"
+    r"nouvelles|actualités|recherche|récent(?:e|es)?|aujourd'hui|"
+    r"nachrichten|aktuell|heute|"
+    r"notícias|pesquise|preços?|horários?|hoje)\b",
     re.IGNORECASE,
 )
 _IMAGE_PATTERN = re.compile(

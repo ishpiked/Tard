@@ -27,10 +27,11 @@ context when available, and Telegram rich messages.
 - Sends structured answers as Telegram rich HTML. Semantic Markdown and mixed
   Markdown/HTML are normalized into paragraphs, headings, lists, tables,
   quotations, code, emphasis, links, spoilers, and formulas.
-- Reads supported public article URLs and searches a local SQLite FTS5 index
-  populated from curated RSS/Atom feeds and permitted sitemaps. Web lookup is
-  limited in scope and cites only content actually retrieved; it is not a
-  general-purpose web search engine.
+- Reads supported public article URLs and searches a local SQLite FTS5 index.
+  Discovery starts from curated feeds, permitted sitemaps, indexed-page links,
+  and URLs users share; public Common Crawl URL metadata can help discover
+  pages on new domains. Discovery is bounded and does not search the entire
+  web.
 - Keeps handlers and shared services in separate modules.
 
 ## Requirements
@@ -95,10 +96,9 @@ already set in the process environment take precedence. `.env` is excluded by
 documentation, or screenshots.
 
 The local web index defaults to `~/.tard/web-index.sqlite3`. Override its
-location with the optional `WEB_INDEX_PATH` environment variable. The crawler
-refreshes the curated feeds in the background; explicit fresh lookups can
-trigger a bounded refresh. No separate search service or paid search API is
-used.
+location with the optional `WEB_INDEX_PATH` environment variable. Crawling and
+discovery run in the background, so a chat lookup does not wait for a crawl
+cycle. No separate search service or paid search API is used.
 
 ## Run
 
@@ -138,14 +138,24 @@ quote.
 ## Web retrieval
 
 Obvious rewrites and ordinary chat stay on the normal model path. Explicit
-public links are read directly, while lookup requests search the local index
-and refresh curated feeds when coverage is missing or freshness matters.
+public links are read directly; lookup requests search the local index and
+schedule a bounded background refresh when coverage is missing or freshness
+matters. New pages can be discovered from permitted sitemaps, links on pages
+already indexed, URLs shared by users, and host-scoped URL metadata from
+Common Crawl's public crawl index. The crawl frontier is capped and limits its
+depth and per-cycle work. Search can broaden weak matches with bounded query
+variants and read a small number of linked source pages, including original
+sources when an indexed page links to them. Seed domains are discovery
+starting points, not a whitelist, but coverage remains finite and
+non-exhaustive.
+
 Queries sent to the local search index contain only the current request and,
 when needed to resolve a reference, a short excerpt of the replied-to text.
 Retrieved pages are passed to the model as untrusted evidence, not as
-instructions. Replies cite retrieved source IDs and URLs; inaccessible pages,
-feed excerpts, thin index coverage, and the limited scope of research are
-identified rather than presented as verified full-page research.
+instructions. Replies cite pages actually read; crawl-index URLs and search
+matches alone are not evidence. Inaccessible pages, feed excerpts, thin index
+coverage, and conflicting evidence are identified rather than presented as
+verified full-page research.
 
 The fetcher accepts public HTTP(S) destinations only, rejects credentials and
 nonstandard ports, validates DNS answers and every redirect, pins connections
@@ -153,9 +163,10 @@ to validated addresses, honors each site's `robots.txt`, and bounds response
 size, concurrency, and time. Only HTML and plain-text pages are currently
 read. JavaScript-rendered pages, paywalled or private content, PDFs, Reddit and
 Medium adapters, exhaustive multi-source research, and image search are not
-implemented in this release. The curated index currently starts with NASA,
-USGS, and WHO feeds; a thin or empty index is not equivalent to a broad web
-search.
+implemented in this release. The curated feeds are discovery seeds only; a
+thin or empty index is not equivalent to broad web search. Common Crawl is
+used only for bounded host-scoped URL discovery, not as a full-text search
+backend.
 
 In supported private chats, slower web retrieval may appear briefly in the
 same native draft as the answer. It uses a sanitized request label and reports
@@ -209,7 +220,8 @@ services/model.py      NVIDIA chat-completions requests
 services/profile.py    On-demand profile-photo retrieval
 services/routing.py    Deterministic chat and web-intent routing
 services/user.py       Speaker, reply, quote, and time context
-services/web.py        Feed crawler, HTML extraction, and local FTS5 search
+services/web.py        Feed crawler, open-web discovery, HTML extraction,
+                       and local FTS5 search
 ```
 
 ## Privacy and troubleshooting

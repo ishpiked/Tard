@@ -94,6 +94,10 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         route = None
         research_panel_active = False
         research_completed = False
+        research_state = {
+            "background_pending": False,
+            "cancelled": False,
+        }
         try:
             message_context = await user_message(
                 update,
@@ -165,6 +169,13 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await preview.begin_research(label, is_link=is_link)
 
                 async def on_retrieval_event(state, source):
+                    nonlocal research_completed
+                    if state == "complete":
+                        research_state["background_pending"] = False
+                        research_completed = research_panel_active
+                        if preview is not None:
+                            await preview.end_research()
+                        return
                     if research_panel_active and preview is not None:
                         await preview.update_research_source(source, state)
 
@@ -179,6 +190,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             else None
                         ),
                     )
+                    research_state["background_pending"] = getattr(
+                        web_result,
+                        "background_refresh_pending",
+                        False,
+                    )
                     messages.append({
                         "role": "evidence",
                         "content": web_result.evidence_message(),
@@ -191,6 +207,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         (time.perf_counter() - retrieval_started) * 1000,
                     )
                 except asyncio.CancelledError:
+                    research_state["cancelled"] = True
                     raise
                 except Exception as error:
                     logger.warning(
@@ -207,9 +224,14 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         ),
                     })
                 finally:
-                    if research_panel_active and preview is not None:
+                    if (
+                        research_panel_active
+                        and preview is not None
+                        and not research_state["background_pending"]
+                        and not research_state["cancelled"]
+                    ):
                         await preview.end_research()
-                research_completed = research_panel_active
+                        research_completed = True
 
             async def on_text_delta(text):
                 if text.strip():
