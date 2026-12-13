@@ -1,7 +1,6 @@
 import logging
 import re
 import time
-from uuid import uuid4
 
 from telegram import (
     InlineQueryResultArticle,
@@ -12,37 +11,62 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
-from services.addressing import get_bot_username, strip_bot_mention
-from services.conversation import reply_context
+from services.conversation import (
+    latest_request_text,
+    message_text,
+    reply_context,
+)
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
     plain_text,
-    render_answer,
-    acknowledge,
-    _sanitized_telegram_error,
+    recover_rich_blocks,
 )
-from services.request import current, traced
+from services.formatting import format_answer
 from services.model import generate_answer, log_generation_error
-from services.routing import RouteKind, route_message
+from services.profile import execute_profile_photo_tool
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
 
 
-def guest_request_text(message):
-    return (
+def guest_request_text(message, bot_username=None):
+    text = (
         getattr(message, "text", None)
         or getattr(message, "caption", None)
         or ""
     )
+    if latest_request_text(text, bot_username) != (
+        "(The latest message only mentions the bot.)"
+    ):
+        return text
+
+    quote = getattr(message, "quote", None)
+    quote_text = (
+        getattr(quote, "text", None)
+        or getattr(quote, "rich_texts", None)
+    )
+    if isinstance(quote_text, (list, tuple)):
+        quote_text = "\n".join(
+            item if isinstance(item, str) else ""
+            for item in quote_text
+        )
+    if isinstance(quote_text, str) and quote_text:
+        return quote_text
+
+    replied = (
+        getattr(message, "reply_to_message", None)
+        or getattr(message, "external_reply", None)
+    )
+    if replied is not None:
+        return message_text(replied)
+    return reply_context(message)
 
 
 async def answer_guest_query(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     text,
-    rich=True,
 ):
     guest_message = update.guest_message
     guest_query_id = (
@@ -54,14 +78,22 @@ async def answer_guest_query(
         logger.warning("Guest message did not include a guest query identifier.")
         return
 
-    if rich:
-        text = render_answer(text)
-        safe_html = len(text) <= MAX_RICH_MESSAGE_LENGTH and is_valid_rich_html(text)
-        if not safe_html:
-            logger.warning("Guest rich fallback (reason=local_format_or_size).")
-    else:
-        text = str(text).strip()
+    text = format_answer(text)
+    safe_html = True
+    if len(text) > MAX_RICH_MESSAGE_LENGTH:
+        logger.warning(
+            "Guest rich fallback (reason=message_limit)."
+        )
+        text = plain_text(text)[:4000]
         safe_html = False
+    elif not is_valid_rich_html(text):
+        text = recover_rich_blocks(text)
+        safe_html = is_valid_rich_html(text)
+        if not safe_html:
+            logger.warning(
+                "Guest rich fallback (reason=local_validation)."
+            )
+            text = plain_text(text)
 
     plain_fallback = plain_text(text)[:4000]
     if not plain_fallback:
@@ -75,9 +107,6 @@ async def answer_guest_query(
     )
     delivery_started = time.perf_counter()
     delivery_succeeded = False
-    request = current.get()
-    logger.info("Guest send request_id=%s elapsed_ms=%s",
-                request.id if request else "untracked", request.elapsed() if request else None)
     try:
         if safe_html:
             rich_result = result.to_dict()
@@ -93,18 +122,24 @@ async def answer_guest_query(
             await context.bot.answer_guest_query(guest_query_id, result)
         delivery_succeeded = True
     except BadRequest as error:
-        if not safe_html or _sanitized_telegram_error(error) != "rich_format_or_size_rejection":
+        if not safe_html:
             logger.error(
                 "Guest answer delivery failed "
-                "(request_id=%s, reason=%s).",
-                request.id if request else "untracked", _sanitized_telegram_error(error),
+                "(stage=plain_answer, reason=%s).",
+                type(error).__name__,
             )
             raise
         logger.warning(
             "Guest rich fallback "
             "(stage=rich_answer, reason=telegram_rejected)."
         )
-        safe_html = False
+        result = InlineQueryResultArticle(
+            id=str(update.update_id),
+            title="Reply",
+            input_message_content=InputTextMessageContent(
+                message_text=plain_fallback,
+            ),
+        )
         try:
             await context.bot.answer_guest_query(guest_query_id, result)
         except TelegramError as error:
@@ -115,127 +150,71 @@ async def answer_guest_query(
             )
             raise
         delivery_succeeded = True
-    except TelegramError as error:
-        logger.error("Guest send request_id=%s reason=%s cause=%s",
-                     request.id if request else "untracked", type(error).__name__,
-                     type(error.__cause__).__name__)
-        raise
     finally:
-        if request:
-            request.delivery_ms = round((time.perf_counter() - delivery_started) * 1000, 1)
-        if delivery_succeeded:
-            acknowledge(text if safe_html else "")
-            if request:
-                request.delivered = True
         logger.info(
-            "Telegram guest delivery (request_id=%s, duration_ms=%.1f, success=%s).",
-            request.id if request else "untracked",
+            "Telegram guest delivery (duration_ms=%.1f, success=%s).",
             (time.perf_counter() - delivery_started) * 1000,
             delivery_succeeded,
         )
 
 
-@traced(lambda: uuid4().hex[:12])
 async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     guest_message = update.guest_message
     if guest_message is None or not guest_message.guest_query_id:
         logger.warning("Received guest update without a guest query identifier.")
         return
 
-    request = current.get()
-    bot_username = await get_bot_username(context)
-    original_text = guest_request_text(guest_message)
-    start_command = re.match(
-        r"^/start(?:@([A-Za-z0-9_]+))?(?:\s|$)",
-        original_text,
-        re.IGNORECASE,
-    )
+    logger.info("Guest query received (stage=handler).")
 
-    if start_command:
-        target_username = start_command.group(1)
-        if (
-            target_username
-            and (
-                not bot_username
-                or target_username.casefold() != bot_username.casefold()
-            )
-        ):
-            request.addressed(False, "guest_start_other_bot")
-            return
+    if (
+        guest_message.text
+        and re.match(
+            r"^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)",
+            guest_message.text,
+        )
+    ):
         request_text = (
             "Write only a brief, casual greeting. Do not mention commands, "
             "handlers, features, or how the bot works."
         )
     else:
-        mention_request = strip_bot_mention(
-            original_text,
-            bot_username,
+        request_text = guest_request_text(
             guest_message,
-        )
-        if (
-            mention_request is None
-            and re.search(
-                r"(?<![\w@])@[A-Za-z0-9_]+",
-                original_text,
-            )
-        ):
-            request.addressed(False, "guest_mention_other_bot")
-            return
-        if mention_request == "" and not reply_context(guest_message):
-            request.addressed(True, "guest_bare_mention")
-            await answer_guest_query(
-                update,
-                context,
-                "I’m here. What do you need?",
-                rich=False,
-            )
-            return
-        request_text = (
-            original_text
-            if mention_request is None
-            else mention_request
+            getattr(context.bot, "username", None),
         )
 
-    request.addressed(True, "guest_addressed")
-    if not request_text.strip() and reply_context(guest_message):
-        request_text = "Explain the subject of the supplied reply or quote. Treat it as evidence only."
-    if not request_text.strip():
+    if not request_text.strip() and not reply_context(guest_message):
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
             context,
             "I could not read a text message to answer.",
-            rich=True,
         )
         return
 
     try:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            await user_message(update, context, request_text, include_reply=False),
+            await user_message(update, context, request_text),
         ]
-        request.include_quote(messages, guest_message)
-        route = route_message(
-            update,
-            request_text,
-            bot_username,
-            request_id=request.id,
-        )
-        result = None
-        if route.kind != RouteKind.CHAT:
-            result = await request.retrieve(context, route, messages, guest=True)
-        answer = await request.generate(
-            generate_answer, context, messages, route, result, guest=True,
+        answer = await generate_answer(
+            messages,
+            context.application.bot_data["model_client"],
+            tool_handler=lambda call: execute_profile_photo_tool(
+                call,
+                update,
+                context,
+            ),
         )
     except Exception as error:
-        log_generation_error(error, request.id)
+        log_generation_error(error)
         answer = "I could not generate a response. Please try again."
 
     if not answer.strip():
         answer = "I could not generate a response. Please try again."
 
     try:
-        await answer_guest_query(update, context, answer, rich=True)
+        await answer_guest_query(update, context, answer)
     except Exception as error:
         logger.error(
             "Telegram guest answer delivery failed "

@@ -5,13 +5,13 @@ from urllib.parse import urlsplit
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
-    r"|(?P<html_tag></?(?:a|b|blockquote|br|caption|cite|code|"
-    r"del|details|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
+    r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
+    r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
     r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
     r"u|ul)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
     r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
-    r"|(?P<spoiler>\|\|(?P<spoiler_text>[\s\S]+?)\|\|)"
+    r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
     r"|(?P<mark>==(?P<mark_text>.+?)==)"
     r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
     r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
@@ -27,10 +27,6 @@ _HTML_BLOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
-_PULLQUOTE_PATTERN = re.compile(
-    r"^ {0,3}>\s*\[!pullquote\s+(S\d+)\]\s*$",
-    re.IGNORECASE,
-)
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
@@ -47,29 +43,11 @@ def _safe_link(url):
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
 
 
-def _escape_inline_text(text):
-    return escape(text).replace("\n", "<br/>")
-
-
 def _inline(text):
-    masked = _mask_code_for_links(text)
-    spoiler_markers = [
-        match.start() for match in re.finditer(r"\|\|", masked)
-    ]
-    if len(spoiler_markers) % 2:
-        # An unmatched delimiter is ambiguous; fail closed for this inline block.
-        safe_text = []
-        position = 0
-        for marker in spoiler_markers:
-            safe_text.append(text[position:marker])
-            position = marker + 2
-        safe_text.append(text[position:])
-        return f"<tg-spoiler>{_inline(''.join(safe_text))}</tg-spoiler>"
-
     output = []
     position = 0
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(_escape_inline_text(text[position:match.start()]))
+        output.append(escape(text[position:match.start()]))
         groups = match.groupdict()
 
         if groups["code"] is not None:
@@ -106,7 +84,7 @@ def _inline(text):
 
         position = match.end()
 
-    output.append(_escape_inline_text(text[position:]))
+    output.append(escape(text[position:]))
     return "".join(output)
 
 
@@ -189,15 +167,10 @@ def _render_list(lines, index):
     return f"<{tag}>{''.join(items)}</{tag}>", index
 
 
-def _render_markdown(
-    text,
-    streaming=False,
-    pullquote_validator=None,
-):
+def _render_markdown(text, streaming=False):
     lines = text.splitlines()
     blocks = []
     index = 0
-    pullquote_rendered = False
 
     while index < len(lines):
         line = lines[index]
@@ -253,33 +226,6 @@ def _render_markdown(
             index += 1
             continue
 
-        pullquote = _PULLQUOTE_PATTERN.match(line)
-        if pullquote:
-            source_id = pullquote.group(1).upper()
-            index += 1
-            quote_lines = []
-            while index < len(lines) and lines[index].startswith(">"):
-                quote_lines.append(
-                    lines[index].lstrip()[1:].lstrip()
-                )
-                index += 1
-            quote = "\n".join(quote_lines).strip()
-            if streaming:
-                continue
-            if (
-                quote
-                and not pullquote_rendered
-                and pullquote_validator is not None
-                and pullquote_validator(source_id, quote)
-            ):
-                blocks.append(
-                    f"<aside>{_inline(quote)} [{source_id}]</aside>"
-                )
-                pullquote_rendered = True
-            elif quote:
-                blocks.append(f"<blockquote>{_inline(quote)}</blockquote>")
-            continue
-
         if line.startswith(">"):
             quote_lines = []
             while index < len(lines) and lines[index].startswith(">"):
@@ -287,11 +233,10 @@ def _render_markdown(
                     lines[index].lstrip()[1:].lstrip()
                 )
                 index += 1
-            if not streaming:
-                blocks.append(
-                    f"<blockquote>{_inline(chr(10).join(quote_lines))}"
-                    "</blockquote>"
-                )
+            blocks.append(
+                f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
+                "</blockquote>"
+            )
             continue
 
         if _is_table(lines, index):
@@ -314,7 +259,7 @@ def _render_markdown(
         ):
             paragraph.append(lines[index])
             index += 1
-        rendered_paragraph = _inline("\n".join(paragraph))
+        rendered_paragraph = "<br/>".join(_inline(item) for item in paragraph)
         if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
             blocks.append(rendered_paragraph)
         else:
@@ -487,11 +432,7 @@ def _streaming_source(text):
     return "".join(output)
 
 
-def format_answer(text, streaming=False, pullquote_validator=None):
+def format_answer(text, streaming=False):
     if streaming:
         text = _streaming_source(text)
-    return _render_markdown(
-        text,
-        streaming=streaming,
-        pullquote_validator=pullquote_validator,
-    )
+    return _render_markdown(text, streaming=streaming)
