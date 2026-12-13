@@ -1,0 +1,946 @@
+import asyncio
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from openai import AsyncOpenAI
+from telegram import Bot, Message, Update
+from telegram.error import BadRequest
+from telegram.request import BaseRequest
+
+from handlers.chat import chat
+from handlers.guest import answer_guest_query, guest_chat
+from handlers.reset import reset
+from services.addressing import is_addressed
+from services.conversation import (
+    conversation_history,
+    history_messages,
+    record_turn,
+)
+from services.formatting import format_answer
+from services.messaging import (
+    is_valid_rich_html,
+    plain_text,
+    recover_rich_blocks,
+    reply_plain_answer,
+    send_answer,
+)
+from services.model import create_client, generate_answer
+from services.user import user_message
+
+
+def objectify(value):
+    if isinstance(value, dict):
+        return SimpleNamespace(**{
+            key: objectify(item)
+            for key, item in value.items()
+        })
+    if isinstance(value, list):
+        return [objectify(item) for item in value]
+    return value
+
+
+class CaptureRequest(BaseRequest):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    @property
+    def read_timeout(self):
+        return 1
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(
+        self,
+        url,
+        method,
+        request_data=None,
+        read_timeout=None,
+        write_timeout=None,
+        connect_timeout=None,
+        pool_timeout=None,
+    ):
+        self.calls.append({
+            "url": url,
+            "method": method,
+            "parameters": (
+                request_data.json_parameters if request_data else {}
+            ),
+        })
+        if "answerGuestQuery" in url:
+            result = {"inline_message_id": "guest-inline-id"}
+        else:
+            result = {
+                "message_id": 41,
+                "date": 1,
+                "chat": {"id": 7, "type": "private"},
+            }
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+class FakeMessage:
+    def __init__(self, text="hello", chat_id=7, message_id=4):
+        self.text = text
+        self.caption = None
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.message_thread_id = 12
+        self.business_connection_id = None
+        self.replies = []
+        self.reply_options = []
+        self.reply_to_message = None
+        self.external_reply = None
+        self.quote = None
+
+    async def reply_text(self, text, **kwargs):
+        self.replies.append(text)
+        self.reply_options.append(kwargs)
+
+
+class FormattingTests(unittest.TestCase):
+    def test_short_answer_stays_plain_and_mixed_markup_normalizes(self):
+        self.assertEqual(format_answer("Hello."), "<p>Hello.</p>")
+        mixed = format_answer("<b>Hello</b> **there**")
+        self.assertEqual(mixed, "<p><b>Hello</b> <b>there</b></p>")
+        self.assertTrue(is_valid_rich_html(mixed))
+        mixed_blocks = format_answer("<p>Existing</p>\n\n**normalized**")
+        self.assertEqual(
+            mixed_blocks,
+            "<p>Existing</p><p><b>normalized</b></p>",
+        )
+        self.assertTrue(is_valid_rich_html(mixed_blocks))
+
+    def test_code_tags_are_escaped_and_malformed_markup_stays_readable(self):
+        code = format_answer('```html\n<div>& "text"</div>\n```')
+        self.assertIn("&lt;div&gt;&amp; &quot;text&quot;&lt;/div&gt;", code)
+        self.assertTrue(is_valid_rich_html(code))
+
+        malformed = format_answer("<b>unfinished **but readable**")
+        self.assertFalse(is_valid_rich_html(malformed))
+        self.assertIn("unfinished but readable", plain_text(malformed))
+
+    def test_comparison_and_steps_render_semantically(self):
+        comparison = format_answer(
+            "| Option | Cost |\n| --- | --- |\n| A | 1 |\n| B | 2 |"
+        )
+        steps = format_answer("1. First\n2. Second")
+        self.assertTrue(comparison.startswith("<table>"))
+        self.assertTrue(is_valid_rich_html(comparison))
+        self.assertIn("Option | Cost", plain_text(comparison))
+        self.assertEqual(steps, "<ol><li>First</li><li>Second</li></ol>")
+
+    def test_bad_block_degrades_without_flattening_valid_blocks(self):
+        source = format_answer("Keep this paragraph.\n\n<b>unfinished")
+        recovered = recover_rich_blocks(source)
+        self.assertTrue(is_valid_rich_html(recovered))
+        self.assertIn("<p>Keep this paragraph.</p>", recovered)
+        self.assertIn("<p>unfinished</p>", recovered)
+
+
+class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.user = SimpleNamespace(
+            id=18,
+            username="alex",
+            full_name="Alex Example",
+        )
+        self.bot = SimpleNamespace(id=99, username="tardbot")
+        self.context = SimpleNamespace(
+            bot=self.bot,
+            chat_data={},
+            application=SimpleNamespace(bot_data={}),
+        )
+
+    async def test_reply_context_keeps_target_and_current_speaker(self):
+        message = FakeMessage("@tardbot why the second one?")
+        message.reply_to_message = SimpleNamespace(
+            text="1. Tea\n2. Coffee",
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            from_user=SimpleNamespace(
+                id=33,
+                username="writer",
+                full_name="Writer Person",
+            ),
+        )
+        update = SimpleNamespace(
+            effective_user=self.user,
+            effective_message=message,
+            guest_message=None,
+        )
+        normalized = await user_message(update, self.context, message.text)
+        self.assertIn("why the second one?", normalized["content"])
+        self.assertIn("1. Tea\n2. Coffee", normalized["content"])
+        self.assertIn("Writer Person (@writer)", normalized["content"])
+        self.assertIn("Alex Example (@alex)", normalized["content"])
+        self.assertNotIn("@tardbot", normalized["content"])
+
+    async def test_guest_quote_is_included_without_persistent_history(self):
+        guest = FakeMessage("@tardbot")
+        guest.quote = SimpleNamespace(
+            text="Tell me about a black hole",
+            rich_texts=None,
+        )
+        update = SimpleNamespace(
+            effective_user=self.user,
+            effective_message=None,
+            guest_message=guest,
+        )
+        normalized = await user_message(update, self.context, guest.text)
+        self.assertIn("Tell me about a black hole", normalized["content"])
+        self.assertEqual(self.context.chat_data, {})
+
+    async def test_history_isolated_by_chat_and_topic_and_reset_scope(self):
+        dm = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=18),
+            effective_message=SimpleNamespace(message_thread_id=None),
+        )
+        group_topic = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-200),
+            effective_message=SimpleNamespace(message_thread_id=8),
+        )
+        dm_history = conversation_history(self.context, dm)
+        group_history = conversation_history(self.context, group_topic)
+        record_turn(
+            dm_history,
+            {"role": "user", "content": "private request"},
+            "private answer",
+        )
+        record_turn(
+            group_history,
+            {"role": "user", "content": "group request"},
+            "group answer",
+        )
+        self.assertIn("private request", history_messages(dm_history)[0]["content"])
+        self.assertIn("group request", history_messages(group_history)[0]["content"])
+        self.assertIsNot(dm_history, group_history)
+
+    async def test_reset_clears_only_the_active_chat_topic(self):
+        message = FakeMessage("/reset")
+        update = SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_chat=SimpleNamespace(id=18),
+        )
+        self.context.chat_data["conversation_histories"] = {
+            (18, 12): [{"user": {}, "assistant": {}}],
+            (18, 0): [{"user": {}, "assistant": {}}],
+        }
+        with patch("handlers.reset.is_addressed", AsyncMock(return_value=True)):
+            await reset(update, self.context)
+        self.assertNotIn(
+            (18, 12),
+            self.context.chat_data["conversation_histories"],
+        )
+        self.assertIn((18, 0), self.context.chat_data["conversation_histories"])
+        self.assertEqual(message.replies, ["Conversation cleared."])
+
+    async def test_follow_up_and_correction_keep_prior_turns(self):
+        history = []
+        record_turn(
+            history,
+            {"role": "user", "content": "Give me two options"},
+            "1. Tea\n2. Coffee",
+        )
+        current = {"role": "user", "content": "No, I meant the second one."}
+        messages = history_messages(history) + [current]
+        self.assertIn("2. Coffee", messages[1]["content"])
+        self.assertEqual(
+            messages[-1]["content"],
+            "No, I meant the second one.",
+        )
+
+
+class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
+    class SendingBot:
+        username = "tardbot"
+
+        def __init__(self, fail=False):
+            self.rich_payloads = []
+            self.fail = fail
+
+        async def do_api_request(self, endpoint, parameters):
+            self.rich_payloads.append(parameters)
+            if self.fail:
+                raise BadRequest("rejected")
+
+    def make_update(self, text, chat_id=7):
+        message = FakeMessage(text, chat_id=chat_id)
+        user = SimpleNamespace(
+            id=18,
+            username="alex",
+            full_name="Alex Example",
+        )
+        return SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_chat=SimpleNamespace(id=chat_id),
+            effective_user=user,
+            guest_message=None,
+        )
+
+    def make_context(self, bot):
+        return SimpleNamespace(
+            bot=bot,
+            chat_data={},
+            application=SimpleNamespace(bot_data={"model_client": object()}),
+        )
+
+    async def test_history_commits_only_after_successful_delivery(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        update = self.make_update("first request")
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="answer")),
+        ):
+            await chat(update, context)
+
+        history = context.chat_data["conversation_histories"][(7, 12)]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["assistant"]["content"], "answer")
+        self.assertEqual(len(bot.rich_payloads), 1)
+
+        failed_bot = self.SendingBot(fail=True)
+        failed_context = self.make_context(failed_bot)
+        failed_update = self.make_update("delivery fails")
+        failed_update.message.reply_text = AsyncMock(
+            side_effect=RuntimeError("plain delivery failed")
+        )
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="answer")),
+        ):
+            await chat(failed_update, failed_context)
+
+        failed_history = failed_context.chat_data["conversation_histories"][(7, 12)]
+        self.assertEqual(failed_history, [])
+
+    async def test_same_scope_requests_are_serialized(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        first = self.make_update("first")
+        second = self.make_update("follow up")
+        observed_messages = []
+
+        async def generate(messages, client, tool_handler=None):
+            observed_messages.append(messages)
+            await asyncio.sleep(0.01)
+            return f"answer {len(observed_messages)}"
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await asyncio.gather(chat(first, context), chat(second, context))
+
+        self.assertEqual(len(observed_messages), 2)
+        self.assertEqual(
+            observed_messages[1][-2]["content"].splitlines()[-1],
+            "answer 1",
+        )
+        self.assertEqual(
+            len(context.chat_data["conversation_histories"][(7, 12)]),
+            2,
+        )
+
+    async def test_partial_delivery_failure_does_not_commit_history(self):
+        class FailSecondSendBot(self.SendingBot):
+            async def do_api_request(self, endpoint, parameters):
+                self.rich_payloads.append(parameters)
+                if len(self.rich_payloads) == 2:
+                    raise BadRequest("second block rejected")
+
+        bot = FailSecondSendBot()
+        context = self.make_context(bot)
+        update = self.make_update("long answer request")
+        update.message.reply_text = AsyncMock(
+            side_effect=RuntimeError("plain fallback failed")
+        )
+        answer = "A" * 17000 + "\n\n" + "B" * 17000
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value=answer)),
+        ):
+            await chat(update, context)
+
+        self.assertEqual(len(bot.rich_payloads), 2)
+        self.assertEqual(
+            context.chat_data["conversation_histories"][(7, 12)],
+            [],
+        )
+
+
+class ModelTests(unittest.IsolatedAsyncioTestCase):
+    class StreamResponse:
+        def __init__(self, events):
+            self.events = events
+
+        def __aiter__(self):
+            return self._iterate()
+
+        async def _iterate(self):
+            for event in self.events:
+                yield objectify(event)
+
+    class StreamClient:
+        def __init__(self, events):
+            self.event_batches = (
+                events if events and isinstance(events[0], list) else [events]
+            )
+            self.payloads = []
+            self.chat = SimpleNamespace(completions=self)
+
+        async def create(self, **payload):
+            self.payloads.append(payload)
+            index = min(len(self.payloads) - 1, len(self.event_batches) - 1)
+            return ModelTests.StreamResponse(self.event_batches[index])
+
+    async def test_client_uses_nvidia_base_url_and_environment_key(self):
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+            client = create_client()
+        try:
+            self.assertEqual(
+                str(client.base_url).rstrip("/"),
+                "https://integrate.api.nvidia.com/v1",
+            )
+            self.assertEqual(client.api_key, "test-key")
+            self.assertEqual(client.max_retries, 0)
+        finally:
+            await client.close()
+
+    async def test_model_stream_uses_context_and_returns_one_answer(self):
+        client = self.StreamClient([
+            {"choices": [{"delta": {"content": "Direct answer."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ])
+        tool_handler = AsyncMock()
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+            answer = await generate_answer(
+                [{"role": "user", "content": "What is the time?"}],
+                client,
+                tool_handler=tool_handler,
+            )
+        self.assertEqual(answer, "Direct answer.")
+        self.assertEqual(len(client.payloads), 1)
+        self.assertEqual(
+            client.payloads[0]["messages"][0]["content"],
+            "What is the time?",
+        )
+        self.assertIn("tools", client.payloads[0])
+        tool_handler.assert_not_awaited()
+
+    async def test_openai_sdk_stream_sends_nvidia_parameters(self):
+        captured_requests = []
+
+        async def response_handler(request):
+            captured_requests.append({
+                "url": str(request.url),
+                "headers": request.headers,
+                "payload": json.loads(request.content),
+            })
+            events = [
+                {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "SDK answer."},
+                        "finish_reason": None,
+                    }],
+                },
+                {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop",
+                    }],
+                },
+            ]
+            body = "".join(
+                f"data: {json.dumps(event)}\n\n"
+                for event in events
+            ) + "data: [DONE]\n\n"
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=body.encode(),
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(response_handler)
+        )
+        client = AsyncOpenAI(
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="test-key",
+            http_client=http_client,
+            max_retries=0,
+        )
+        try:
+            answer = await generate_answer(
+                [{"role": "user", "content": "ssup"}],
+                client,
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(answer, "SDK answer.")
+        request = captured_requests[0]
+        self.assertEqual(
+            request["url"],
+            "https://integrate.api.nvidia.com/v1/chat/completions",
+        )
+        self.assertEqual(request["headers"]["authorization"], "Bearer test-key")
+        self.assertEqual(
+            {
+                key: request["payload"][key]
+                for key in ("model", "temperature", "top_p", "max_tokens", "stream")
+            },
+            {
+                "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                "temperature": 1,
+                "top_p": 0.95,
+                "max_tokens": 16384,
+                "stream": True,
+            },
+        )
+        self.assertEqual(
+            request["payload"]["chat_template_kwargs"],
+            {"enable_thinking": True},
+        )
+
+    async def test_profile_photo_failure_does_not_break_text_response(self):
+        first_call = [
+            {"choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-photo",
+                        "type": "function",
+                        "function": {
+                            "name": "get_profile_photo",
+                            "arguments": '{"target":',
+                        },
+                    }],
+                },
+            }]},
+            {"choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": '"requester"}'},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }]},
+        ]
+        second_call = [
+            {"choices": [{"delta": {"content": "Text still works."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ]
+        client = self.StreamClient([first_call, second_call])
+
+        class PhotoFailureBot:
+            id = 99
+
+            async def get_user_profile_photos(self, **kwargs):
+                from telegram.error import NetworkError
+
+                raise NetworkError("offline")
+
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=18),
+            effective_message=FakeMessage("what is in my photo?"),
+            guest_message=None,
+        )
+
+        from services.profile import execute_profile_photo_tool
+
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+            answer = await generate_answer(
+                [{"role": "user", "content": "What is in my photo?"}],
+                client,
+                tool_handler=lambda call: execute_profile_photo_tool(
+                    call,
+                    update,
+                    SimpleNamespace(bot=PhotoFailureBot()),
+                ),
+            )
+
+        self.assertEqual(answer, "Text still works.")
+        self.assertEqual(len(client.payloads), 2)
+        tool_messages = [
+            message for message in client.payloads[1]["messages"]
+            if message["role"] == "tool"
+        ]
+        self.assertIn("No requester profile photo", tool_messages[0]["content"])
+
+
+class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.request = CaptureRequest()
+        self.bot = Bot(
+            "99:TEST_TOKEN",
+            request=self.request,
+            get_updates_request=self.request,
+        )
+
+    async def test_dm_and_rich_group_reply_flow_to_model_and_telegram(self):
+        class RuntimeBot:
+            id = 99
+            username = "tardbot"
+
+            async def do_api_request(self, endpoint, parameters):
+                return await sdk_bot.do_api_request(endpoint, parameters)
+
+            async def send_chat_action(self, **kwargs):
+                return None
+
+        async def run_chat(update_data, answer):
+            client = ModelTests.StreamClient([
+                {"choices": [{"delta": {"content": answer}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ])
+            update = Update.de_json(update_data, self.bot)
+            context = SimpleNamespace(
+                bot=RuntimeBot(),
+                application=SimpleNamespace(bot_data={"model_client": client}),
+                chat_data={},
+            )
+            with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+                await chat(update, context)
+            return client, context
+
+        sdk_bot = self.bot
+        dm_client, _ = await run_chat({
+            "update_id": 60,
+            "message": {
+                "message_id": 5,
+                "date": 1,
+                "chat": {"id": 18, "type": "private"},
+                "from": {
+                    "id": 18,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "Why?",
+                "reply_to_message": {
+                    "message_id": 4,
+                    "date": 1,
+                    "chat": {"id": 18, "type": "private"},
+                    "from": {
+                        "id": 21,
+                        "is_bot": False,
+                        "first_name": "Writer",
+                    },
+                    "text": "The answer is 42.",
+                },
+            },
+        }, "Because that follows from the answer.")
+        dm_request = dm_client.payloads[0]["messages"][1]["content"]
+        self.assertIn("The answer is 42.", dm_request)
+        self.assertIn("Why?", dm_request)
+
+        group_client, _ = await run_chat({
+            "update_id": 61,
+            "message": {
+                "message_id": 12,
+                "date": 1,
+                "message_thread_id": 13,
+                "is_topic_message": True,
+                "chat": {"id": -20, "type": "supergroup"},
+                "from": {
+                    "id": 18,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "What about the second option?",
+                "reply_to_message": {
+                    "message_id": 11,
+                    "date": 1,
+                    "message_thread_id": 13,
+                    "is_topic_message": True,
+                    "chat": {"id": -20, "type": "supergroup"},
+                    "from": {
+                        "id": 99,
+                        "is_bot": True,
+                        "first_name": "Tard",
+                    },
+                    "rich_message": {"html": "<p>1. Tea 2. Coffee</p>"},
+                },
+            },
+        }, "Coffee.")
+        group_request = group_client.payloads[0]["messages"][1]["content"]
+        self.assertIn("1. Tea 2. Coffee", group_request)
+        self.assertIn("second option", group_request)
+        last_call = self.request.calls[-1]
+        self.assertEqual(last_call["parameters"]["message_thread_id"], "13")
+        self.assertEqual(
+            json.loads(last_call["parameters"]["reply_parameters"]),
+            {"message_id": 12},
+        )
+
+    async def test_guest_update_flows_through_context_model_and_rich_payload(self):
+        client = ModelTests.StreamClient([
+            {"choices": [{"delta": {"content": "The answer is 42."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ])
+        update = Update.de_json({
+            "update_id": 53,
+            "guest_message": {
+                "message_id": 8,
+                "date": 1,
+                "guest_query_id": "query-id",
+                "chat": {"id": 18, "type": "private"},
+                "from": {
+                    "id": 18,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "@tardbot why?",
+                "quote": {"text": "What is 6 times 7?", "position": 0},
+            },
+        }, self.bot)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(
+                username="tardbot",
+                answer_guest_query=self.bot.answer_guest_query,
+            ),
+            application=SimpleNamespace(bot_data={"model_client": client}),
+            chat_data={},
+        )
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+            await guest_chat(update, context)
+
+        self.assertIn(
+            "What is 6 times 7?",
+            client.payloads[0]["messages"][1]["content"],
+        )
+        call = self.request.calls[-1]
+        result = json.loads(call["parameters"]["result"])
+        self.assertEqual(
+            result["input_message_content"]["rich_message"],
+            {"html": "<p>The answer is 42.</p>"},
+        )
+        self.assertEqual(context.chat_data, {})
+
+    async def test_regular_rich_send_uses_sdk_serialization_and_targets_topic(self):
+        message = FakeMessage("hello")
+        from services.messaging import reply_answer
+
+        await reply_answer(message, "<p>Hello.</p>", self.bot)
+        call = self.request.calls[0]
+        parameters = call["parameters"]
+        rich_message = json.loads(parameters["rich_message"])
+        reply_parameters = json.loads(parameters["reply_parameters"])
+        self.assertTrue(call["url"].endswith("/sendRichMessage"))
+        self.assertEqual(rich_message, {"html": "<p>Hello.</p>"})
+        self.assertEqual(reply_parameters, {"message_id": 4})
+        self.assertEqual(parameters["message_thread_id"], "12")
+
+    async def test_plain_fallback_keeps_reply_and_forum_thread_targeting(self):
+        message = Message.de_json({
+            "message_id": 4,
+            "date": 1,
+            "message_thread_id": 12,
+            "is_topic_message": True,
+            "chat": {"id": -7, "type": "supergroup"},
+            "from": {
+                "id": 18,
+                "is_bot": False,
+                "first_name": "Alex",
+            },
+            "text": "Question",
+        }, self.bot)
+        await reply_plain_answer(message, "Plain fallback.")
+        call = self.request.calls[0]
+        parameters = call["parameters"]
+        self.assertTrue(call["url"].endswith("/sendMessage"))
+        self.assertEqual(parameters["message_thread_id"], "12")
+        self.assertEqual(
+            json.loads(parameters["reply_parameters"]),
+            {"message_id": 4},
+        )
+
+    async def test_guest_rich_send_uses_sdk_result_serialization(self):
+        update = SimpleNamespace(
+            guest_message=SimpleNamespace(guest_query_id="query-id"),
+            update_id=51,
+        )
+        context = SimpleNamespace(bot=self.bot)
+        await answer_guest_query(update, context, "A short answer.")
+        call = self.request.calls[0]
+        result = json.loads(call["parameters"]["result"])
+        rich_content = result["input_message_content"]
+        self.assertTrue(call["url"].endswith("/answerGuestQuery"))
+        self.assertEqual(rich_content, {
+            "rich_message": {"html": "<p>A short answer.</p>"},
+        })
+
+    async def test_rejected_guest_rich_payload_falls_back_once(self):
+        class GuestFallbackBot:
+            def __init__(self):
+                self.calls = []
+
+            async def answer_guest_query(
+                self,
+                guest_query_id,
+                result,
+                api_kwargs=None,
+            ):
+                self.calls.append({
+                    "query_id": guest_query_id,
+                    "result": result.to_dict(),
+                    "api_kwargs": api_kwargs,
+                })
+                if api_kwargs:
+                    raise BadRequest("rejected")
+
+        guest_bot = GuestFallbackBot()
+        update = SimpleNamespace(
+            guest_message=SimpleNamespace(guest_query_id="query-id"),
+            update_id=52,
+        )
+        await answer_guest_query(
+            update,
+            SimpleNamespace(bot=guest_bot),
+            "A short answer.",
+        )
+        self.assertEqual(len(guest_bot.calls), 2)
+        self.assertIn("api_kwargs", guest_bot.calls[0])
+        self.assertIsNone(guest_bot.calls[1]["api_kwargs"])
+
+    async def test_rejected_rich_answer_falls_back_once(self):
+        message = FakeMessage("long answer")
+
+        class RejectingBot:
+            def __init__(self):
+                self.rich_calls = 0
+
+            async def do_api_request(self, endpoint, parameters):
+                self.rich_calls += 1
+                raise BadRequest("rejected")
+
+        bot = RejectingBot()
+        await send_answer(message, "One answer.", bot)
+        self.assertEqual(bot.rich_calls, 1)
+        self.assertEqual(message.replies, ["One answer."])
+        self.assertEqual(
+            message.reply_options[0]["reply_parameters"].message_id,
+            message.message_id,
+        )
+
+    async def test_long_answer_splits_at_complete_block_boundaries(self):
+        message = FakeMessage("large response")
+        long_answer = (
+            "First paragraph.\n\n"
+            + ("A" * 17000)
+            + "\n\n```python\nprint('<tag>')\n```\n\n"
+            + ("B" * 17000)
+        )
+        await send_answer(message, long_answer, self.bot)
+        rich_calls = [
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessage")
+        ]
+        chunks = [
+            json.loads(call["parameters"]["rich_message"])["html"]
+            for call in rich_calls
+        ]
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertTrue(all(is_valid_rich_html(chunk) for chunk in chunks))
+        self.assertEqual(
+            sum(chunk.count("<pre>") for chunk in chunks),
+            1,
+        )
+        self.assertIn("&lt;tag&gt;", "".join(chunks))
+        self.assertIn("reply_parameters", rich_calls[0]["parameters"])
+        self.assertNotIn("reply_parameters", rich_calls[1]["parameters"])
+
+
+class AddressingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_reply_to_rich_bot_message_is_addressed(self):
+        bot = Bot("99:TEST_TOKEN")
+        update_data = {
+            "update_id": 1,
+            "message": {
+                "message_id": 3,
+                "date": 1,
+                "chat": {"id": -20, "type": "supergroup"},
+                "from": {
+                    "id": 17,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "What about this?",
+                "reply_to_message": {
+                    "message_id": 2,
+                    "date": 1,
+                    "chat": {"id": -20, "type": "supergroup"},
+                    "from": {
+                        "id": 99,
+                        "is_bot": True,
+                        "first_name": "Tard",
+                    },
+                    "rich_message": {"html": "<p>Option two</p>"},
+                },
+            },
+        }
+        update = Update.de_json(update_data, bot)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="tardbot")
+        )
+        self.assertTrue(await is_addressed(update, context))
+        normalized = await user_message(
+            update,
+            SimpleNamespace(bot=SimpleNamespace(username="tardbot")),
+            update.effective_message.text,
+        )
+        self.assertIn("Option two", normalized["content"])
+
+    async def test_unaddressed_group_message_is_ignored(self):
+        bot = Bot("99:TEST_TOKEN")
+        update = Update.de_json({
+            "update_id": 2,
+            "message": {
+                "message_id": 4,
+                "date": 1,
+                "chat": {"id": -20, "type": "supergroup"},
+                "from": {
+                    "id": 17,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "A message to the group",
+            },
+        }, bot)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="tardbot")
+        )
+        self.assertFalse(await is_addressed(update, context))
+        with patch("handlers.chat.generate_answer", AsyncMock()) as generate:
+            await chat(update, context)
+        generate.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()

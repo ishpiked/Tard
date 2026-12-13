@@ -5,6 +5,10 @@ from urllib.parse import urlsplit
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
+    r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
+    r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
+    r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
+    r"u|ul)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
     r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
     r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
@@ -15,8 +19,13 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<plain_emphasis>"
     r"(?<!\*)\*(?P<plain_star>[^*\n]+?)\*(?!\*)"
     r"|(?<!_)_(?P<plain_under>[^_\n]+?)_(?!_))"
+, re.IGNORECASE
 )
-_HTML_TAG_PATTERN = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s|/?>)")
+_HTML_BLOCK_PATTERN = re.compile(
+    r"</?(?:aside|blockquote|caption|details|footer|h[1-6]|hr|li|ol|p|pre|"
+    r"table|td|th|tr|ul)(?:\s+[^<>]*?)?/?>",
+    re.IGNORECASE,
+)
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
@@ -42,6 +51,8 @@ def _inline(text):
 
         if groups["code"] is not None:
             output.append(f"<code>{escape(groups['code_text'])}</code>")
+        elif groups["html_tag"] is not None:
+            output.append(groups["html_tag"])
         elif groups["bold"] is not None:
             content = groups["bold_text"] or groups["bold_under"]
             output.append(f"<b>{_inline(content)}</b>")
@@ -244,12 +255,14 @@ def _render_markdown(text):
         ):
             paragraph.append(lines[index])
             index += 1
-        blocks.append(f"<p>{'<br/>'.join(_inline(item) for item in paragraph)}</p>")
+        rendered_paragraph = "<br/>".join(_inline(item) for item in paragraph)
+        if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
+            blocks.append(rendered_paragraph)
+        else:
+            blocks.append(f"<p>{rendered_paragraph}</p>")
 
     return "".join(blocks)
 
 
 def format_answer(text):
-    if _HTML_TAG_PATTERN.search(text):
-        return text
     return _render_markdown(text)

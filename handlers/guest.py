@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 
 from telegram import (
     InlineQueryResultArticle,
@@ -10,57 +11,27 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
+from services.conversation import reply_context
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
     plain_text,
+    recover_rich_blocks,
 )
 from services.formatting import format_answer
 from services.model import generate_answer, log_generation_error
+from services.profile import execute_profile_photo_tool
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
 
 
 def guest_request_text(message):
-    parts = []
-    replied_message = message.reply_to_message
-    if replied_message is not None:
-        replied_text = (
-            getattr(replied_message, "text", None)
-            or getattr(replied_message, "caption", None)
-        )
-        if replied_text:
-            parts.append(
-                "Message this guest interaction replies to:\n"
-                f"{replied_text}\n"
-                "The user invoked guest mode as a reply to this message. "
-                "Treat its subject as the request and respond to it, unless "
-                "the guest message below gives a different request."
-            )
-
-    external_reply = getattr(message, "external_reply", None)
-    if not parts and external_reply is not None:
-        replied_text = (
-            getattr(external_reply, "text", None)
-            or getattr(external_reply, "caption", None)
-        )
-        if replied_text:
-            parts.append(
-                "External message this guest interaction replies to:\n"
-                f"{replied_text}\n"
-                "Treat its subject as the request and respond to it, unless "
-                "the guest message below gives a different request."
-            )
-
-    quote = getattr(message, "quote", None)
-    quote_text = getattr(quote, "text", None)
-    if quote_text and not any(quote_text in part for part in parts):
-        parts.append(f"Quoted part of the replied-to message:\n{quote_text}")
-
-    if message.text:
-        parts.append(f"Guest message:\n{message.text}")
-    return "\n\n".join(parts)
+    return (
+        getattr(message, "text", None)
+        or getattr(message, "caption", None)
+        or ""
+    )
 
 
 async def answer_guest_query(
@@ -79,17 +50,21 @@ async def answer_guest_query(
         return
 
     text = format_answer(text)
-    safe_html = is_valid_rich_html(text)
-    if not safe_html:
-        logger.warning(
-            "Guest response was not valid safe rich HTML; sending plain text."
-        )
-        text = plain_text(text)
-
+    safe_html = True
     if len(text) > MAX_RICH_MESSAGE_LENGTH:
-        logger.warning("Guest response exceeded Telegram's rich message limit.")
+        logger.warning(
+            "Guest rich fallback (reason=message_limit)."
+        )
         text = plain_text(text)[:4000]
         safe_html = False
+    elif not is_valid_rich_html(text):
+        text = recover_rich_blocks(text)
+        safe_html = is_valid_rich_html(text)
+        if not safe_html:
+            logger.warning(
+                "Guest rich fallback (reason=local_validation)."
+            )
+            text = plain_text(text)
 
     plain_fallback = plain_text(text)[:4000]
     if not plain_fallback:
@@ -101,6 +76,8 @@ async def answer_guest_query(
             message_text=plain_fallback,
         ),
     )
+    delivery_started = time.perf_counter()
+    delivery_succeeded = False
     try:
         if safe_html:
             rich_result = result.to_dict()
@@ -114,9 +91,12 @@ async def answer_guest_query(
             )
         else:
             await context.bot.answer_guest_query(guest_query_id, result)
+        delivery_succeeded = True
     except BadRequest:
+        if not safe_html:
+            raise
         logger.warning(
-            "Telegram rejected guest rich reply; using plain text."
+            "Guest rich fallback (reason=telegram_rejected)."
         )
         result = InlineQueryResultArticle(
             id=str(update.update_id),
@@ -126,6 +106,13 @@ async def answer_guest_query(
             ),
         )
         await context.bot.answer_guest_query(guest_query_id, result)
+        delivery_succeeded = True
+    finally:
+        logger.info(
+            "Telegram guest delivery (duration_ms=%.1f, success=%s).",
+            (time.perf_counter() - delivery_started) * 1000,
+            delivery_succeeded,
+        )
 
 
 async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -148,7 +135,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         request_text = guest_request_text(guest_message)
 
-    if not request_text.strip():
+    if not request_text.strip() and not reply_context(guest_message):
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
@@ -158,10 +145,18 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        answer = await generate_answer([
-            {"role": "system", "content": SYSTEM_PROMPT},
-            await user_message(update, context, request_text),
-        ], context.application.bot_data["model_client"])
+        answer = await generate_answer(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                await user_message(update, context, request_text),
+            ],
+            context.application.bot_data["model_client"],
+            tool_handler=lambda call: execute_profile_photo_tool(
+                call,
+                update,
+                context,
+            ),
+        )
     except Exception as error:
         log_generation_error(error)
         answer = "I could not generate a response. Please try again."
@@ -172,4 +167,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await answer_guest_query(update, context, answer)
     except Exception as error:
-        log_generation_error(error)
+        logger.error(
+            "Telegram guest answer delivery failed (%s).",
+            type(error).__name__,
+        )

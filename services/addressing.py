@@ -4,6 +4,8 @@ from telegram import Update
 from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
+from services.conversation import has_message_content
+
 
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -17,7 +19,7 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     replied_message = message.reply_to_message
     if (
         replied_message is not None
-        and replied_message.text is not None
+        and has_message_content(replied_message)
         and replied_message.from_user is not None
         and replied_message.from_user.id == context.bot.id
     ):

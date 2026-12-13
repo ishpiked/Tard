@@ -1,7 +1,8 @@
 # Telegram AI Bot
 
 A modular Telegram bot that answers text messages with NVIDIA's hosted
-`stepfun-ai/step-5-preview` chat-completions model. It supports private chats,
+`nvidia/nemotron-3-ultra-550b-a55b` chat-completions model through NVIDIA's
+OpenAI-compatible API. It supports private chats,
 addressed group messages, Telegram Guest Mode, conversation context, profile
 context when available, and Telegram rich messages.
 
@@ -9,18 +10,20 @@ context when available, and Telegram rich messages.
 
 - Sends one final answer after buffering the model's streamed response. A
   Telegram typing indicator is shown while the answer is being generated.
-- Keeps recent conversation turns in application memory and supports `/reset`.
+- Keeps bounded conversation history separately for each chat and forum topic.
+  `/reset` clears only the active chat or topic.
 - In groups, responds when mentioned or when a user replies to one of the bot's
-  text messages.
+  text or rich messages.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
-  Replied-to text and available quote context are included in the request.
-- Adds the requester's and, when available, replied-to user's display name,
-  username, and profile photo as silent model context.
+  Replied-to text, rich content, and available quote context are included;
+  guest requests do not read or write regular conversation history.
+- Includes relevant speaker names and usernames as silent context. Profile
+  photos are fetched only when the model determines that seeing one is needed.
 - Supplies the bot host's current date and time with its UTC offset. This may
   not be the user's local time.
-- Sends structured answers as Telegram rich HTML. Common Markdown output is
-  normalized into headings, paragraphs, lists, tables, quotations, code,
-  emphasis, links, spoilers, and formulas when the model does not return HTML.
+- Sends structured answers as Telegram rich HTML. Semantic Markdown and mixed
+  Markdown/HTML are normalized into paragraphs, headings, lists, tables,
+  quotations, code, emphasis, links, spoilers, and formulas.
 - Keeps handlers and shared services in separate modules.
 
 ## Requirements
@@ -91,9 +94,9 @@ Stop the bot with `Ctrl+C`.
 | Command or context | Behavior |
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
-| `/reset` | Clears the current user's in-memory conversation history. |
+| `/reset` | Clears the active chat or forum topic's in-memory conversation history. |
 | Private chat | Text messages are sent to the model. |
-| Group or supergroup | The bot responds to a mention or a reply to one of its text messages. |
+| Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
 
 The bot polls regular messages and Guest Mode messages. In groups, it stays
@@ -111,20 +114,22 @@ Optional details may be collapsed. Code, concise quotations, meaningful
 equations, known links, and exact timestamps use their corresponding rich
 formats.
 
-The sender validates rich HTML before calling Telegram. Unsupported tags,
-unsafe attributes, buttons, and media embeds are rejected; malformed or
-rejected formatting falls back to readable plain text. The bot intentionally
-does not use italic formatting. Markdown produced by the model is converted
-only for the supported common structures; it is not a full Markdown
-implementation.
+The sender validates rich HTML before calling Telegram. Unsupported tags and
+unsafe attributes are rejected; buttons and media embeds are not generated.
+When one formatted block is malformed, that block is reduced to readable text
+while valid blocks are retained. Telegram rejections fall back to plain text,
+and long answers are split at complete block boundaries. The bot intentionally
+does not use italic formatting. Markdown conversion covers common structures
+and is not a full Markdown implementation.
 
 ## Model and request behavior
 
 The model endpoint and name are configured in
-[`config/settings.py`](config/settings.py). The request uses streaming,
-`max_tokens=4096`, `temperature=0.5`, `top_p=1`, and zero frequency and
-presence penalties. The HTTPX client is shared for the application's lifetime
-and closed during shutdown.
+[`config/settings.py`](config/settings.py). The asynchronous OpenAI SDK client
+uses streaming, `max_tokens=16384`, `temperature=1`, `top_p=0.95`, and enables
+the NVIDIA chat template's thinking mode. Reasoning deltas are not sent to
+Telegram. The SDK's HTTPX client is shared for the application's lifetime and
+closed during shutdown.
 
 ## Project layout
 
@@ -137,20 +142,22 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
+services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      NVIDIA chat-completions requests
-services/user.py       User, reply, time, and profile-photo context
+services/profile.py    On-demand profile-photo retrieval
+services/user.py       Speaker, reply, quote, and time context
 ```
 
 ## Privacy and troubleshooting
 
 - Messages and relevant conversation context are sent to NVIDIA for model
-  generation. When Telegram provides profile photos, the bot may also send the
-  requester's and replied-to user's photos to NVIDIA as image context.
+  generation. A profile photo is fetched and sent only if the model requests
+  it as relevant context; routine text requests do not fetch photos.
 - Conversation history is held in Telegram application's in-memory
-  `user_data`; this project does not configure a database or persistent
-  conversation store.
+  `chat_data`, isolated by chat and topic. It is not stored in a database and
+  is lost when the application stops.
 - Operational errors are logged without logging message contents or API keys.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
   and that both required values are set.
@@ -159,6 +166,12 @@ services/user.py       User, reply, time, and profile-photo context
   messages.
 - If model requests fail, verify the NVIDIA key and that the configured model
   is available to the account.
+
+Run the isolated regression suite with bytecode generation disabled:
+
+```sh
+python -B -m unittest discover -s tests -v
+```
 
 ## License
 

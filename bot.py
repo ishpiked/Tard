@@ -31,7 +31,7 @@ async def _initialize(application):
 async def _shutdown(application):
     client = application.bot_data.pop("model_client", None)
     if client is not None:
-        await client.aclose()
+        await client.close()
 
 
 def build_application(bot_token):

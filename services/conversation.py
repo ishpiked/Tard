@@ -1,0 +1,216 @@
+import asyncio
+import re
+
+
+MAX_HISTORY_TURNS = 6
+MAX_HISTORY_CHARS = 12000
+MAX_TURN_CHARS = 6000
+MAX_REPLY_CONTEXT_CHARS = 6000
+MAX_LATEST_REQUEST_CHARS = 6000
+_IGNORED_RICH_FIELDS = {
+    "type", "url", "id", "file_id", "media", "media_url", "emoji_id",
+    "thumbnail", "thumbnail_url", "latitude", "longitude", "zoom",
+}
+
+
+def _rich_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return "\n".join(
+            part for part in (_rich_text(item) for item in value) if part
+        )
+    if isinstance(value, dict):
+        parts = []
+        for key, item in value.items():
+            if key in _IGNORED_RICH_FIELDS:
+                continue
+            text = _rich_text(item)
+            if text:
+                parts.append(text)
+        return "\n".join(parts)
+    if hasattr(value, "to_dict"):
+        return _rich_text(value.to_dict())
+    return ""
+
+
+def rich_message(message):
+    value = getattr(message, "rich_message", None)
+    if value is None:
+        api_kwargs = getattr(message, "api_kwargs", {})
+        value = api_kwargs.get("rich_message")
+    if hasattr(value, "to_dict"):
+        value = value.to_dict()
+    return value
+
+
+def _truncate(text, limit, marker):
+    if len(text) <= limit:
+        return text
+    content_limit = limit - len(marker)
+    if content_limit <= 0:
+        return text[-limit:]
+    return text[-content_limit:].lstrip() + marker
+
+
+def message_text(message):
+    if message is None:
+        return ""
+    text = (
+        getattr(message, "text", None)
+        or getattr(message, "caption", None)
+    )
+    if text:
+        return _truncate(
+            str(text).strip(),
+            MAX_REPLY_CONTEXT_CHARS,
+            "\n[Earlier reply content truncated]",
+        )
+    extracted = _rich_text(rich_message(message)).strip()
+    return _truncate(
+        extracted,
+        MAX_REPLY_CONTEXT_CHARS,
+        "\n[Earlier reply content truncated]",
+    )
+
+
+def has_message_content(message):
+    return bool(message_text(message) or rich_message(message))
+
+
+def _person_label(user):
+    if user is None:
+        return "another participant"
+    name = getattr(user, "full_name", None) or "another participant"
+    username = getattr(user, "username", None)
+    if username:
+        return f"{name} (@{username})"
+    return name
+
+
+def reply_context(message):
+    if message is None:
+        return ""
+
+    parts = []
+    replied = getattr(message, "reply_to_message", None)
+    external = getattr(message, "external_reply", None)
+    target = replied or external
+    if target is not None:
+        text = message_text(target)
+        sender = getattr(target, "from_user", None)
+        if sender is None:
+            sender = getattr(target, "sender_user", None)
+        label = _person_label(sender)
+        if text:
+            parts.append(f"Message being replied to from {label}:\n{text}")
+        elif rich_message(target):
+            parts.append(
+                f"Message being replied to from {label} contains rich content "
+                "with no readable text."
+            )
+
+    quote = getattr(message, "quote", None)
+    quote_text = (
+        getattr(quote, "text", None)
+        or _rich_text(getattr(quote, "rich_texts", None))
+    )
+    if quote_text:
+        quote_text = _truncate(
+            quote_text.strip(),
+            MAX_REPLY_CONTEXT_CHARS,
+            "\n[Earlier quoted content truncated]",
+        )
+    if quote_text and not any(quote_text in part for part in parts):
+        parts.append(f"Quoted part of the replied-to message:\n{quote_text}")
+    return "\n\n".join(parts)
+
+
+def latest_request_text(text, bot_username=None):
+    text = text or ""
+    if bot_username:
+        text = re.sub(
+            rf"(?<![\w@])@{re.escape(bot_username)}(?!\w)",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+    text = text.strip()
+    text = _truncate(
+        text,
+        MAX_LATEST_REQUEST_CHARS,
+        "\n[Earlier request content truncated]",
+    )
+    return text or "(The latest message only mentions the bot.)"
+
+
+def _scope_key(update):
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None:
+        raise ValueError("A chat is required for conversation state.")
+    thread_id = getattr(message, "message_thread_id", None) if message else None
+    return chat.id, thread_id or 0
+
+
+def conversation_history(context, update):
+    histories = context.chat_data.setdefault("conversation_histories", {})
+    return histories.setdefault(_scope_key(update), [])
+
+
+def conversation_lock(context, update):
+    locks = context.application.bot_data.setdefault(
+        "conversation_locks",
+        {},
+    )
+    return locks.setdefault(_scope_key(update), asyncio.Lock())
+
+
+def history_messages(history):
+    selected = []
+    used_chars = 0
+    for turn in reversed(history[-MAX_HISTORY_TURNS:]):
+        user_message = turn["user"]
+        assistant_message = turn["assistant"]
+        turn_chars = sum(
+            len(message.get("content", ""))
+            for message in (user_message, assistant_message)
+            if isinstance(message.get("content"), str)
+        )
+        if selected and used_chars + turn_chars > MAX_HISTORY_CHARS:
+            break
+        selected.append(turn)
+        used_chars += turn_chars
+
+    messages = []
+    for turn in reversed(selected):
+        messages.extend((turn["user"], turn["assistant"]))
+    return messages
+
+
+def record_turn(history, user_message, answer):
+    user_content = user_message["content"]
+    if len(user_content) > MAX_TURN_CHARS:
+        user_content = _truncate(
+            user_content,
+            MAX_TURN_CHARS,
+            "\n[Earlier request context truncated]",
+        )
+    if len(answer) > MAX_TURN_CHARS:
+        marker = "\n[Middle of earlier answer omitted]"
+        half = (MAX_TURN_CHARS - len(marker)) // 2
+        answer = (
+            answer[:half]
+            + marker
+            + answer[-half:]
+        )
+    history.append({
+        "user": {"role": "user", "content": user_content},
+        "assistant": {"role": "assistant", "content": answer},
+    })
+    del history[:-MAX_HISTORY_TURNS]
+
+
+def reset_conversation(context, update):
+    histories = context.chat_data.get("conversation_histories", {})
+    histories.pop(_scope_key(update), None)
