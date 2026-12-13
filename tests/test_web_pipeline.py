@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 from config.sources import CURATED_FEEDS, FeedSource
 
@@ -15,7 +16,10 @@ from services.fetch import (
     FetchError,
     FetchResponse,
     SafeFetcher,
+    _RobotsPolicy,
+    _robots_rule,
     _normalize_url,
+    retry_after_seconds,
 )
 from services.model import _api_messages
 from services.routing import (
@@ -142,6 +146,14 @@ class RoutingTests(unittest.TestCase):
             safe_link_domain("https://www.example.org/private?token=secret"),
             "example.org",
         )
+        self.assertEqual(
+            safe_research_label(
+                "\u0939\u093f\u0902\u0926\u0940 \u092e\u0947\u0902 "
+                "\u0938\u094d\u0925\u093e\u0928\u0940\u092f "
+                "\u0938\u092e\u093e\u091a\u093e\u0930"
+            ),
+            "Finding relevant sources",
+        )
 
     def test_regional_language_lookup_is_routed_to_search(self):
         message = SimpleNamespace(
@@ -161,6 +173,17 @@ class RoutingTests(unittest.TestCase):
 
 
 class FetchPolicyTests(unittest.IsolatedAsyncioTestCase):
+    def test_retry_after_accepts_seconds_and_http_date(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.assertEqual(retry_after_seconds("2", now), 2)
+        self.assertEqual(
+            retry_after_seconds(
+                "Thu, 01 Jan 2026 00:00:10 GMT",
+                now,
+            ),
+            10,
+        )
+
     def test_rejects_non_http_credentials_and_nonstandard_ports(self):
         for value in (
             "file:///C:/Windows/win.ini",
@@ -248,6 +271,170 @@ class FetchPolicyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.body, b"public page")
         await real_client.aclose()
+        await fetcher.close()
+
+    async def test_robots_policy_uses_specificity_and_allow_on_ties(self):
+        class RobotsFetcher(SafeFetcher):
+            def __init__(self, body, status=200):
+                super().__init__()
+                self.body = body
+                self.status = status
+                self.calls = 0
+
+            async def _fetch_redirects(
+                self,
+                url,
+                max_bytes,
+                check_robots,
+                timings=None,
+                request_id=None,
+            ):
+                self.calls += 1
+                return FetchResponse(
+                    url,
+                    self.status,
+                    {},
+                    self.body,
+                )
+
+        fetcher = RobotsFetcher(
+            b"""User-agent: TardPublicReader
+Disallow: /records
+Allow: /records/public
+Disallow: /tie
+Allow: /tie
+Disallow: /caf%C3%A9
+Allow: /caf%c3%a9
+Disallow: /assets/%7e
+Disallow: /reserved%2fpath
+Disallow: /wild/*/private$
+"""
+        )
+        policy = await fetcher._robots_policy(
+            "https://publisher.example/records"
+        )
+        self.assertFalse(policy.can_fetch(
+            "TardPublicReader/1.0", "https://publisher.example/records/12"
+        ))
+        self.assertTrue(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/records/public/12",
+        ))
+        self.assertTrue(policy.can_fetch(
+            "TardPublicReader/1.0", "https://publisher.example/tie"
+        ))
+        self.assertTrue(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/caf%C3%A9",
+        ))
+        self.assertFalse(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/assets/~",
+        ))
+        self.assertFalse(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/reserved%2Fpath",
+        ))
+        self.assertFalse(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/wild/a/private",
+        ))
+        self.assertTrue(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/wild/a/private/extra",
+        ))
+        self.assertTrue(policy.can_fetch(
+            "OtherBot/1.0", "https://publisher.example/records/12"
+        ))
+        await fetcher.close()
+
+    async def test_missing_robots_policy_is_distinct_from_temporary_failure(self):
+        class RobotsFetcher(SafeFetcher):
+            def __init__(self, status):
+                super().__init__()
+                self.status = status
+                self.calls = 0
+
+            async def _fetch_redirects(
+                self,
+                url,
+                max_bytes,
+                check_robots,
+                timings=None,
+                request_id=None,
+            ):
+                self.calls += 1
+                return FetchResponse(url, self.status, {}, b"")
+
+        missing = RobotsFetcher(404)
+        policy = await missing._robots_policy(
+            "https://publisher.example/article"
+        )
+        self.assertEqual(policy.state, "missing")
+        self.assertTrue(policy.can_fetch(
+            "TardPublicReader/1.0",
+            "https://publisher.example/article",
+        ))
+
+        unavailable = RobotsFetcher(503)
+        for _ in range(2):
+            with self.assertRaises(FetchError) as error:
+                await unavailable._robots_policy(
+                    "https://publisher.example/article"
+                )
+            self.assertEqual(error.exception.reason, "robots_unavailable")
+            self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual(unavailable.calls, 1)
+
+        rate_limited = RobotsFetcher(429)
+        with self.assertRaises(FetchError) as error:
+            await rate_limited._robots_policy(
+                "https://publisher.example/article"
+            )
+        self.assertEqual(error.exception.reason, "robots_rate_limited")
+        self.assertEqual(error.exception.status_code, 429)
+        await missing.close()
+        await unavailable.close()
+        await rate_limited.close()
+
+    async def test_redirect_rechecks_policy_at_the_new_origin(self):
+        class CrossOriginFetcher(SafeFetcher):
+            def __init__(self):
+                super().__init__()
+                self.checked = []
+                self.requested = []
+
+            async def _robots_policy(self, url, request_id=None):
+                self.checked.append(urlsplit(url).netloc)
+                groups = ()
+                if urlsplit(url).netloc == "second.example":
+                    groups = (("tardpublicreader", (
+                        _robots_rule(False, "/"),
+                    )),)
+                return _RobotsPolicy(groups, (), "available", 200)
+
+            async def _request_once(self, url, max_bytes, timings=None):
+                self.requested.append(url)
+                if "first.example" in url:
+                    return FetchResponse(
+                        url,
+                        302,
+                        {"location": "https://second.example/private"},
+                        b"",
+                    )
+                return FetchResponse(url, 200, {}, b"must not fetch")
+
+        fetcher = CrossOriginFetcher()
+        with self.assertRaises(FetchError) as error:
+            await fetcher._fetch_redirects(
+                "https://first.example/start",
+                max_bytes=1024,
+                check_robots=True,
+                request_id="request-test",
+            )
+        self.assertEqual(error.exception.reason, "robots_denied")
+        self.assertEqual(fetcher.checked, ["first.example", "second.example"])
+        self.assertEqual(len(fetcher.requested), 1)
         await fetcher.close()
 
 
@@ -761,7 +948,8 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
                 url="https://example.org/blocked",
             ), on_event=on_event)
             self.assertEqual(result.documents, ())
-            self.assertIn("robots_denied", result.note)
+            self.assertIn("robots policy disallows", result.note)
+            self.assertEqual(result.read_result, "restricted")
             self.assertNotIn("[S1]", result.evidence_message())
             self.assertEqual(
                 events,
@@ -831,6 +1019,181 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(page_injection, prepared[0]["content"])
         self.assertNotIn(page_injection, prepared[1]["content"])
         self.assertNotIn("evidence", [item["role"] for item in prepared])
+
+
+    async def test_direct_read_uses_only_an_exact_publisher_feed_copy(self):
+        class BlockedFetcher:
+            async def fetch(self, url, max_bytes=None):
+                raise FetchError("robots_denied", status_code=200)
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=BlockedFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            url = "https://news.example/story/123"
+            await asyncio.to_thread(
+                service.index.upsert,
+                Document(
+                    title="Exact story",
+                    body="A publisher excerpt for the exact story.",
+                    url=url,
+                    source="News Example",
+                    source_quality=0.9,
+                    published_at="2025-01-01",
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    kind="feed_excerpt",
+                    citation_url=url,
+                    read_status="partial_text",
+                ),
+            )
+            result = await service.retrieve(Route(
+                RouteKind.READ_URL,
+                query="Summarize this story",
+                url=url,
+            ))
+            self.assertEqual(result.read_result, "snippet_only")
+            self.assertFalse(result.exact_url_read)
+            self.assertEqual(result.pages_read, 1)
+            self.assertEqual(result.documents[0].citation_url, url)
+            self.assertIn("not the full article", result.note)
+            await service.close()
+
+    async def test_html_shell_with_no_article_body_is_not_evidence(self):
+        class ShellFetcher:
+            async def fetch(self, url, max_bytes=None):
+                return FetchResponse(
+                    url,
+                    200,
+                    {"content-type": "text/html"},
+                    b"<html><head><title>Article title</title>"
+                    b"<meta name='description' content='A teaser.'></head>"
+                    b"<body><nav>Menu</nav></body></html>",
+                )
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=ShellFetcher(),
+            )
+            result = await service.retrieve(Route(
+                RouteKind.READ_URL,
+                query="Summarize this",
+                url="https://news.example/story",
+            ))
+            self.assertEqual(result.documents, ())
+            self.assertEqual(result.read_result, "metadata_only")
+            self.assertIn("article body was not readable", result.note)
+            await service.close()
+
+    async def test_http_access_restriction_is_not_a_robots_denial(self):
+        class RestrictedFetcher:
+            async def fetch(self, url, max_bytes=None):
+                return FetchResponse(url, 403, {}, b"")
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=RestrictedFetcher(),
+            )
+            result = await service.retrieve(Route(
+                RouteKind.READ_URL,
+                query="Summarize this",
+                url="https://news.example/story",
+            ))
+            self.assertEqual(result.read_result, "restricted")
+            self.assertIn("blocked", result.note)
+            self.assertNotIn("403", result.note)
+            await service.close()
+
+    async def test_rate_limit_retries_only_when_retry_after_fits_deadline(self):
+        article = (
+            "<html><head><title>Readable article</title></head><body><main>"
+            "<article><h1>Readable article</h1><p>"
+            + "This is the actual article text with enough detail to read. " * 3
+            + "</p></article></main></body></html>"
+        ).encode()
+
+        class RateLimitedFetcher:
+            def __init__(self, retry_after, retry_response):
+                self.responses = [
+                    FetchResponse(
+                        "https://news.example/story",
+                        429,
+                        {"retry-after": retry_after},
+                        b"",
+                    ),
+                    retry_response,
+                ]
+                self.calls = 0
+
+            async def fetch(self, url, max_bytes=None):
+                self.calls += 1
+                return self.responses.pop(0)
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = RateLimitedFetcher(
+                "0",
+                FetchResponse(
+                    "https://news.example/story",
+                    200,
+                    {"content-type": "text/html"},
+                    article,
+                ),
+            )
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=fetcher,
+            )
+            result = await service.retrieve(Route(
+                RouteKind.READ_URL,
+                query="Summarize this",
+                url="https://news.example/story",
+            ))
+            self.assertEqual(fetcher.calls, 2)
+            self.assertEqual(result.read_result, "exact_page")
+            await service.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = RateLimitedFetcher(
+                "30",
+                FetchResponse(
+                    "https://news.example/story",
+                    200,
+                    {"content-type": "text/html"},
+                    article,
+                ),
+            )
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=fetcher,
+            )
+            result = await service.retrieve(Route(
+                RouteKind.READ_URL,
+                query="Summarize this",
+                url="https://news.example/story",
+            ))
+            self.assertEqual(fetcher.calls, 1)
+            self.assertEqual(result.read_result, "temporary_failure")
+            await service.close()
 
 
 class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):

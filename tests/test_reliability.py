@@ -10,7 +10,7 @@ from telegram.error import BadRequest, TimedOut
 
 from config.sources import CURATED_FEEDS
 from handlers.guest import answer_guest_query
-from services.messaging import render_answer
+from services.messaging import plain_text, render_answer
 from services.request import current, Request, NO_NEWS
 from services.routing import RouteKind, Route, route_message
 from services.web import WebService, LocalIndex, Document
@@ -84,6 +84,53 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         finally:
             current.reset(token)
 
+    def test_final_source_footer_uses_only_validated_request_citations(self):
+        request = Request(
+            "test",
+            sources={
+                "S1": "https://example.org/article",
+                "S2": "javascript:alert(1)",
+            },
+            source_labels={"S1": "Verified article"},
+            source_quotes={"S1": "The original source states this exactly."},
+        )
+        token = current.set(request)
+        try:
+            answer = (
+                "## The answer\n\n"
+                "The claim is supported [S1].\n\n"
+                "> [!pullquote S1]\n"
+                "> The original source states this exactly."
+            )
+            rendered = render_answer(answer)
+            self.assertIn("<h2>The answer</h2>", rendered)
+            self.assertIn("<aside>", rendered)
+            self.assertIn("<hr/><footer>Sources:", rendered)
+            self.assertIn('href="https://example.org/article"', rendered)
+            self.assertIn("Verified article", rendered)
+            self.assertNotIn("javascript:", rendered)
+            self.assertTrue(rendered.endswith("</footer>"))
+
+            answer_with_boundary = render_answer(
+                "The claim is supported [S1].\n\n---"
+            )
+            self.assertEqual(answer_with_boundary.count("<hr/>"), 1)
+
+            preview = render_answer(answer, streaming=True)
+            self.assertNotIn("<aside>", preview)
+            self.assertNotIn("<footer>", preview)
+        finally:
+            current.reset(token)
+
+    def test_plain_fallback_keeps_link_destination(self):
+        self.assertEqual(
+            plain_text(
+                '<p>Read the <a href="https://example.org/story">'
+                "verified article</a>.</p>"
+            ),
+            "Read the verified article (https://example.org/story).",
+        )
+
     async def test_guest_no_retry(self):
         update = SimpleNamespace(update_id=1, guest_message=SimpleNamespace(guest_query_id="q"))
         for error in (BadRequest("query is too old"), TimedOut()):
@@ -91,3 +138,23 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(type(error)):
                 await answer_guest_query(update, SimpleNamespace(bot=bot), "Hi")
             self.assertEqual(bot.answer_guest_query.await_count, 1)
+
+    async def test_feed_excerpt_is_not_summarized_as_the_full_page(self):
+        generator = AsyncMock()
+        request = Request(
+            "test",
+            sources={"S1": "https://news.example/story"},
+        )
+        answer = await request.generate(
+            generator,
+            None,
+            [],
+            Route(RouteKind.READ_URL, url="https://news.example/story"),
+            SimpleNamespace(
+                read_result="snippet_only",
+                note="Publisher excerpt only.",
+            ),
+        )
+        self.assertIn("not the full page", answer)
+        self.assertIn("[S1]", answer)
+        generator.assert_not_awaited()

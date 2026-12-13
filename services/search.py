@@ -1,10 +1,13 @@
 import asyncio
+import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from services.fetch import FetchError, _normalize_url, _public_address
 from services.providers import ProviderError, SearchProvider, Usage
 from services.routing import safe_link_domain
+
+logger = logging.getLogger(__name__)
 
 
 EXPLICIT = re.compile(
@@ -121,7 +124,7 @@ def rank_documents(query, documents):
     return [doc for _, doc in sorted(enumerate(documents), key=key)]
 
 
-def select_urls(urls, seen, limit, query, seen_domains=None):
+def select_urls(urls, seen, limit, query, seen_domains=None, usage=None):
     # Preserve provider ranking within each tier. Only one result per publisher.
     ranked = []
     seen_domains = seen_domains if seen_domains is not None else set()
@@ -131,15 +134,43 @@ def select_urls(urls, seen, limit, query, seen_domains=None):
             if url.endswith(");"):
                 url = url[:-2]
             if not _public_address(host):
+                logger.info(
+                    "Search candidate rejected (host=%s, stage=url_validation, reason=non_public_destination).",
+                    safe_link_domain(url),
+                )
+                if usage is not None:
+                    usage.rejected.append({"host": safe_link_domain(url), "stage": "url_validation", "reason": "non_public_destination"})
                 continue
-        except FetchError:
+        except FetchError as error:
+            host = safe_link_domain(raw)
+            logger.info(
+                "Search candidate rejected (host=%s, stage=url_validation, reason=%s).",
+                host,
+                error.reason,
+            )
+            if usage is not None:
+                usage.rejected.append({"host": host, "stage": "url_validation", "reason": error.reason})
             continue
         except ValueError:
             pass  # Hostname. SafeFetcher resolves and pins it on every hop.
-        if url in seen or re.search(r"(?i)[?&](?:token|signature|key|auth|password|x-amz-\w+)=", url):
+        if url in seen:
+            continue
+        if re.search(r"(?i)[?&](?:token|signature|key|auth|password|x-amz-\w+)=", url):
+            logger.info(
+                "Search candidate rejected (host=%s, stage=url_validation, reason=sensitive_url).",
+                safe_link_domain(url),
+            )
+            if usage is not None:
+                usage.rejected.append({"host": safe_link_domain(url), "stage": "url_validation", "reason": "sensitive_url"})
             continue
         domain = safe_link_domain(url)
         if domain in {"localhost", "local"} or "." not in domain:
+            logger.info(
+                "Search candidate rejected (host=%s, stage=url_validation, reason=invalid_domain).",
+                domain,
+            )
+            if usage is not None:
+                usage.rejected.append({"host": domain, "stage": "url_validation", "reason": "invalid_domain"})
             continue
         primary = domain.endswith((".gov", ".edu", ".int", ".gov.uk")) or domain.startswith("docs.")
         original = any(part in terms(query) for part in domain.split(".")[:-1])
@@ -166,6 +197,7 @@ async def discover(
     guest=False,
     deep_research=False,
     fresh_query=None,
+    fallback_provider=None,
 ):
     """Search at most two providers, then retry once if their evidence is weak."""
     deadline = time.monotonic() + (2.2 if guest else 5.8)
@@ -261,6 +293,7 @@ async def discover(
                 per_provider,
                 query,
                 seen_domains,
+                usage,
             )
             for url in selected:
                 leads.append(url)
@@ -281,7 +314,27 @@ async def discover(
             return_exceptions=True,
         )
         for url, page in zip(batch, pages):
+            host = safe_link_domain(url)
             if page is None or isinstance(page, BaseException):
+                if isinstance(page, asyncio.TimeoutError):
+                    reason, stage = "timeout", "fetch"
+                elif isinstance(page, FetchError):
+                    reason = page.reason
+                    stage = "extraction" if reason in {
+                        "no_body", "no_text", "no_readable_text", "pdf_no_text",
+                        "unsupported_content_type",
+                    } else "fetch"
+                elif isinstance(page, Exception):
+                    reason, stage = type(page).__name__, "fetch"
+                else:
+                    reason, stage = "empty_result", "fetch"
+                logger.info(
+                    "Search candidate failed (host=%s, stage=%s, reason=%s).",
+                    host,
+                    stage,
+                    reason,
+                )
+                usage.rejected.append({"host": host, "stage": stage, "reason": reason})
                 continue
             usage.pages += 1
             usage.read_urls.add(page.url)
@@ -290,9 +343,19 @@ async def discover(
             stat = provider_stats[lead_provider[url]]
             stat["pages_read"] += 1
             if not (relevant(query, page) or relevant(lead_query[url], page)):
+                logger.info(
+                    "Search candidate rejected (host=%s, stage=relevance, reason=not_relevant).",
+                    safe_link_domain(page.url),
+                )
+                usage.rejected.append({"host": safe_link_domain(page.url), "stage": "relevance", "reason": "not_relevant"})
                 continue
             if not fresh_enough(fresh_query or query, page):
                 stat["stale_pages"] += 1
+                logger.info(
+                    "Search candidate rejected (host=%s, stage=relevance, reason=stale).",
+                    safe_link_domain(page.url),
+                )
+                usage.rejected.append({"host": safe_link_domain(page.url), "stage": "relevance", "reason": "stale"})
                 continue
             if not any(
                     safe_link_domain(doc.url) == safe_link_domain(page.url)
@@ -300,6 +363,12 @@ async def discover(
             ):
                 docs.append(page)
                 stat["relevant_pages"] += 1
+            else:
+                logger.info(
+                    "Search candidate rejected (host=%s, stage=relevance, reason=duplicate_domain).",
+                    safe_link_domain(page.url),
+                )
+                usage.rejected.append({"host": safe_link_domain(page.url), "stage": "relevance", "reason": "duplicate_domain"})
 
     await search_pass(query, max(1, budget // 2))
     wanted = min(4 if deep_research and not guest else 2, budget)
@@ -330,5 +399,44 @@ async def discover(
             stats["status"] = "irrelevant"
         elif stats["status"] in {"pending", "leads"}:
             stats["status"] = "no_match"
+    if (
+        not docs
+        and fallback_provider is not None
+        and all(item.name != fallback_provider.name for item in providers)
+        and time.monotonic() < deadline
+    ):
+        fallback_providers = (fallback_provider,)
+        usage.name = "+".join([usage.name] + [fallback_provider.name])
+        provider_stats[fallback_provider.name] = {
+            "status": "pending",
+            "attempts": 0,
+            "elapsed_ms": 0.0,
+            "candidates": 0,
+            "pages_read": 0,
+            "relevant_pages": 0,
+            "stale_pages": 0,
+        }
+        usage.provider_stats = provider_stats
+        # Run one fallback pass within the same deadline.
+        providers_backup = providers
+        providers = fallback_providers
+        await search_pass(query, max(1, budget - read_attempts))
+        if not docs and refined.casefold() != query.casefold() and time.monotonic() < deadline:
+            await search_pass(refined, max(1, budget - read_attempts))
+        providers = providers_backup
+        for stats in provider_stats.values():
+            if stats["status"] != "pending":
+                continue
+            if stats["relevant_pages"]:
+                stats["status"] = "ok"
+            elif stats["stale_pages"]:
+                stats["status"] = "stale"
+            elif stats["pages_read"]:
+                stats["status"] = "irrelevant"
+            else:
+                stats["status"] = "no_match"
+        if docs:
+            usage.status = "ok"
+
     docs = rank_documents(query, docs)
     return docs

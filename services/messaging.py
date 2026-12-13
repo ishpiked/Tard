@@ -4,7 +4,9 @@ import re
 import secrets
 import time
 from html import escape
+from html import unescape
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from telegram import ReplyParameters
 from telegram.error import BadRequest, TelegramError
@@ -148,6 +150,7 @@ class _PlainTextExtractor(HTMLParser):
         self.spoiler_depth = 0
         self.markdown_spoiler = False
         self.code_depth = 0
+        self.links = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "tg-spoiler":
@@ -155,6 +158,10 @@ class _PlainTextExtractor(HTMLParser):
             return
         if self.spoiler_depth:
             return
+        if tag == "a":
+            self.links.append(
+                ((dict(attrs).get("href") or ""), len(self.parts))
+            )
         if tag in {"code", "pre"}:
             self.code_depth += 1
         if tag in {"td", "th"}:
@@ -175,6 +182,11 @@ class _PlainTextExtractor(HTMLParser):
             return
         if self.spoiler_depth:
             return
+        if tag == "a" and self.links:
+            url, start = self.links.pop()
+            visible = "".join(self.parts[start:])
+            if _valid_source_url(url) and url not in visible:
+                self.parts.append(f" ({url})")
         if tag in {"code", "pre"}:
             self.code_depth = max(0, self.code_depth - 1)
         if tag in _BLOCK_TAGS:
@@ -446,6 +458,7 @@ class _Citations(HTMLParser):
         self.sources = sources
         self.parts = []
         self.code = 0
+        self.cited = set()
 
     def handle_starttag(self, tag, attrs):
         if tag == "a":
@@ -474,21 +487,85 @@ class _Citations(HTMLParser):
     def link(self, match):
         key = match.group(1) or match.group(2)
         url = self.sources.get(key, "")
-        if not url.startswith(("https://", "http://")):
+        if not _valid_source_url(url):
             return ""
+        self.cited.add(key)
         return f'<a href="{escape(url, quote=True)}">[{key}]</a>'
 
 
+def _valid_source_url(url):
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port in (
+                None,
+                443 if parsed.scheme == "https" else 80,
+            )
+            and not any(ord(character) < 32 for character in url)
+        )
+    except ValueError:
+        return False
+
+
+def _quote_matches(source, quote):
+    normalized_quote = " ".join(unescape(quote).split()).casefold()
+    normalized_source = " ".join(unescape(source).split()).casefold()
+    return bool(normalized_quote) and normalized_quote in normalized_source
+
+
 def render_answer(text, streaming=False):
-    html = format_answer(text, streaming=streaming)
+    request = current.get()
+    pullquote_validator = None
+    if request and request.source_quotes:
+        pullquote_validator = lambda source_id, quote: (
+            source_id in request.source_quotes
+            and _quote_matches(request.source_quotes[source_id], quote)
+        )
+    html = format_answer(
+        text,
+        streaming=streaming,
+        pullquote_validator=pullquote_validator,
+    )
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
-    request = current.get()
     if request and request.sources is not None:
-        parser = _Citations(request.sources)
+        sources = {
+            key: url for key, url in request.sources.items()
+            if _valid_source_url(url)
+        }
+        parser = _Citations(sources)
         parser.feed(html)
         parser.close()
         html = "".join(parser.parts)
+        if not streaming and parser.cited:
+            footer_links = []
+            for key in sorted(
+                parser.cited,
+                key=lambda item: int(item[1:]) if item[1:].isdigit() else 0,
+            ):
+                label = str(
+                    request.source_labels.get(key, key)
+                ).strip()[:80] or key
+                url = sources[key]
+                footer_links.append(
+                    f'<a href="{escape(url, quote=True)}">'
+                    f"{escape(label)}</a>"
+                )
+            if footer_links:
+                separator = "" if html.rstrip().endswith("<hr/>") else "<hr/>"
+                html = (
+                    html.rstrip()
+                    + separator
+                    + "<footer>Sources: "
+                    + " · ".join(footer_links)
+                    + "</footer>"
+                )
     return html
 
 

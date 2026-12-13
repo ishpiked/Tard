@@ -41,6 +41,7 @@ class RedditTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_oauth_post_followup_and_target(self):
         requests = []
+        self.fetcher.fetch.side_effect = FetchError("robots_denied")
 
         def respond(request):
             requests.append(request)
@@ -70,7 +71,7 @@ class RedditTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(comment.documents), 2)
             self.assertEqual(comment.documents[1].citation_url, COMMENT)
             self.assertEqual(requests[-1].url.params["comment"], "c1")
-            self.fetcher.fetch.assert_not_awaited()
+            self.assertEqual(self.fetcher.fetch.await_count, 3)
 
     async def test_public_html(self):
         html = b"""
@@ -103,6 +104,7 @@ class RedditTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_truncated_original_post_is_reported_as_partial(self):
         self.post["selftext"] = "x" * (MAX_DOCUMENT_CHARS + 1)
+        self.fetcher.fetch.side_effect = FetchError("robots_denied")
 
         async def respond(request):
             return httpx.Response(200, json=self.payload())
@@ -131,8 +133,8 @@ class RedditTests(unittest.IsolatedAsyncioTestCase):
         self.fetcher.fetch.side_effect = FetchError("robots_denied")
         result = await self.get()
         self.assertFalse(result.documents)
-        self.assertIn("blocked", result.note)
+        self.assertIn("robots policy disallows", result.note)
         followup = await self.get("And the discussion?", result.thread_url)
         self.assertFalse(followup.documents)
-        self.assertIn("blocked", followup.note)
+        self.assertIn("robots policy disallows", followup.note)
         self.web.reader.read.assert_not_awaited()

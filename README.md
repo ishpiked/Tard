@@ -16,7 +16,12 @@ context when available, and Telegram rich messages.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages. A standalone exact mention of the bot's runtime
   username (case-insensitive) gets a fixed reply; a mention with text uses the
-  normal chat pipeline.
+  normal chat pipeline. The optional `@tard` alias is disabled unless an
+  operator verifies that Telegram resolves it to this bot and sets
+  `TARD_USERNAME_ALIAS_VERIFIED=true`.
+- Answers in English regardless of the input language. Model and private
+  instruction probes use fixed, brief replies; credentials are redacted before
+  conversation content is sent to the model.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
   Replied-to text, rich content, and available quote context are included;
   guest requests do not read or write regular conversation history.
@@ -92,6 +97,11 @@ Step 5 Preview requires thinking enabled, so setting
 `NVIDIA_ENABLE_THINKING=false` while using Step 5 is rejected during startup.
 The model is selected once from configuration; Tard does not route individual
 messages or make an extra model call to choose a model.
+
+`TARD_USERNAME_ALIAS_VERIFIED` defaults to `false`. Set it to `true` only after
+checking that Telegram actually resolves `@tard` to this bot. Code support
+cannot make Telegram deliver group or Guest Mode updates for an unassigned
+username.
 
 Keep the real values private. The bot loads `.env` beside `bot.py`, and values
 already set in the process environment take precedence. `.env` is excluded by
@@ -265,7 +275,16 @@ unreadable rather than bypassing access controls.
 Evidence reports `full_text`, `partial_text`, `metadata_only`, or `blocked`
 access status. Feed summaries and paywall teasers are not treated as full
 article text. Partial summaries are labeled as partial, and blocked links
-report the specific failure reason.
+explain what was not readable without exposing raw fetch errors. A `robots`
+denial means the reader stopped before requesting the page; a missing robots
+file and a temporary policy failure remain distinct. The reader applies the
+most-specific matching rule, allows ties, and rechecks policy after redirects.
+An exact URL is marked read only when that URL returned extractable content.
+An exact previously indexed copy may support a response after a temporary
+failure; an explicitly restricted page can use only a matching publisher feed
+excerpt, which is labeled and never summarized as the full article. A page
+response with status 429 is retried once only when `Retry-After` fits the
+active request budget; a rate-limited robots policy remains a temporary failure.
 
 The fetcher accepts public HTTP(S) destinations only, rejects credentials and
 nonstandard ports, validates DNS answers and every redirect, pins connections

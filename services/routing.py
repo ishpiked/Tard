@@ -6,6 +6,7 @@ from datetime import timezone, tzinfo
 from urllib.parse import urlsplit
 
 from services.conversation import latest_request_text, reply_context
+from services.language import is_english_prose
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,8 @@ def safe_research_label(text, bot_username=None):
     label = re.sub(r"\s+", " ", label).strip(" .,:;")
     if not label:
         return "public sources"
+    if not is_english_prose(label):
+        return "Finding relevant sources"
     if len(label) > 64:
         label = label[:64].rsplit(" ", 1)[0].rstrip(" .,:;")
     return label or "public sources"

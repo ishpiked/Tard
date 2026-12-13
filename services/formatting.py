@@ -5,8 +5,8 @@ from urllib.parse import urlsplit
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
-    r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
-    r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
+    r"|(?P<html_tag></?(?:a|b|blockquote|br|caption|cite|code|"
+    r"del|details|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
     r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
     r"u|ul)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
@@ -27,6 +27,10 @@ _HTML_BLOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_PULLQUOTE_PATTERN = re.compile(
+    r"^ {0,3}>\s*\[!pullquote\s+(S\d+)\]\s*$",
+    re.IGNORECASE,
+)
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
@@ -185,10 +189,15 @@ def _render_list(lines, index):
     return f"<{tag}>{''.join(items)}</{tag}>", index
 
 
-def _render_markdown(text, streaming=False):
+def _render_markdown(
+    text,
+    streaming=False,
+    pullquote_validator=None,
+):
     lines = text.splitlines()
     blocks = []
     index = 0
+    pullquote_rendered = False
 
     while index < len(lines):
         line = lines[index]
@@ -244,6 +253,33 @@ def _render_markdown(text, streaming=False):
             index += 1
             continue
 
+        pullquote = _PULLQUOTE_PATTERN.match(line)
+        if pullquote:
+            source_id = pullquote.group(1).upper()
+            index += 1
+            quote_lines = []
+            while index < len(lines) and lines[index].startswith(">"):
+                quote_lines.append(
+                    lines[index].lstrip()[1:].lstrip()
+                )
+                index += 1
+            quote = "\n".join(quote_lines).strip()
+            if streaming:
+                continue
+            if (
+                quote
+                and not pullquote_rendered
+                and pullquote_validator is not None
+                and pullquote_validator(source_id, quote)
+            ):
+                blocks.append(
+                    f"<aside>{_inline(quote)} [{source_id}]</aside>"
+                )
+                pullquote_rendered = True
+            elif quote:
+                blocks.append(f"<blockquote>{_inline(quote)}</blockquote>")
+            continue
+
         if line.startswith(">"):
             quote_lines = []
             while index < len(lines) and lines[index].startswith(">"):
@@ -251,10 +287,11 @@ def _render_markdown(text, streaming=False):
                     lines[index].lstrip()[1:].lstrip()
                 )
                 index += 1
-            blocks.append(
-                f"<blockquote>{_inline(chr(10).join(quote_lines))}"
-                "</blockquote>"
-            )
+            if not streaming:
+                blocks.append(
+                    f"<blockquote>{_inline(chr(10).join(quote_lines))}"
+                    "</blockquote>"
+                )
             continue
 
         if _is_table(lines, index):
@@ -450,7 +487,11 @@ def _streaming_source(text):
     return "".join(output)
 
 
-def format_answer(text, streaming=False):
+def format_answer(text, streaming=False, pullquote_validator=None):
     if streaming:
         text = _streaming_source(text)
-    return _render_markdown(text, streaming=streaming)
+    return _render_markdown(
+        text,
+        streaming=streaming,
+        pullquote_validator=pullquote_validator,
+    )

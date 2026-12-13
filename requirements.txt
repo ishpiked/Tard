@@ -4,3 +4,5 @@ python-dotenv==1.0.1
 python-telegram-bot==22.8
 pypdf==5.9.0
 tzdata==2025.3
+langid==1.1.6
+langdetect==1.0.9

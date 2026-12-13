@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from services.routing import RouteKind
 from services.conversation import reply_context
+from services.language import is_english_prose, is_non_english_only_request
+from services.privacy import latest_request_text, private_probe_reply
 
 logger = logging.getLogger(__name__)
 received = ContextVar("received", default=None)
@@ -21,6 +23,8 @@ class Request:
     id: str
     started: float = field(default_factory=time.perf_counter)
     sources: dict | None = None
+    source_labels: dict = field(default_factory=dict)
+    source_quotes: dict = field(default_factory=dict)
     cited: set = field(default_factory=set)
     first_ms: float | None = None
     retrieval_ms: float | None = None
@@ -31,8 +35,16 @@ class Request:
     def elapsed(self):
         return round((time.perf_counter() - self.started) * 1000, 1)
 
-    def addressed(self, decision):
-        logger.info("Addressing request_id=%s accepted=%s", self.id, decision)
+    def addressed(self, decision, reason=None):
+        accepted = bool(decision)
+        if reason is None:
+            reason = getattr(decision, "reason", "unspecified")
+        logger.info(
+            "Addressing request_id=%s accepted=%s reason=%s",
+            self.id,
+            accepted,
+            reason,
+        )
 
     def include_quote(self, messages, message):
         quote = reply_context(message)
@@ -41,6 +53,8 @@ class Request:
 
     async def retrieve(self, context, route, messages, guest=False, on_event=None):
         self.sources = {}
+        self.source_labels = {}
+        self.source_quotes = {}
         started = time.perf_counter()
         try:
             options = {"guest": True} if guest else {"on_event": on_event}
@@ -58,6 +72,16 @@ class Request:
                 if getattr(doc, "body", "").strip()
                 and doc.read_status in ("full_text", "partial_text")
             }
+            self.source_labels = {
+                f"S{i}": (doc.title or doc.source or "Source")
+                for i, doc in enumerate(result.documents, 1)
+                if f"S{i}" in self.sources
+            }
+            self.source_quotes = {
+                f"S{i}": doc.body
+                for i, doc in enumerate(result.documents, 1)
+                if f"S{i}" in self.sources
+            }
             messages.append({"role": "evidence", "content": result.evidence_message()})
             return result
         except Exception as error:
@@ -68,10 +92,27 @@ class Request:
             self.retrieval_ms = round((time.perf_counter() - started) * 1000, 1)
 
     async def generate(self, generator, context, messages, route, result, guest=False, **kwargs):
+        probe_reply = private_probe_reply(latest_request_text(messages))
+        if probe_reply:
+            on_text_delta = kwargs.get("on_text_delta")
+            if on_text_delta is not None:
+                await on_text_delta(probe_reply)
+            return probe_reply
         if route.kind == RouteKind.HEADLINES and not self.sources:
             return NO_NEWS
         if route.kind == RouteKind.READ_URL and not self.sources:
             return getattr(result, "note", "") or "The page could not be read before the deadline."
+        if (
+            route.kind == RouteKind.READ_URL
+            and getattr(result, "read_result", "") == "snippet_only"
+        ):
+            citation = " [S1]" if "S1" in self.sources else ""
+            return (
+                "I could only read a publisher excerpt, not the full page."
+                f"{citation} I can't summarize the full article from that "
+                "excerpt. Paste the text or upload the page if you'd like "
+                "a full summary."
+            )
         lookup = route.kind in {RouteKind.SEARCH, RouteKind.RESEARCH}
         status = getattr(result, "provider_status", "")
         if lookup and not getattr(result, "documents", ()):
@@ -111,6 +152,16 @@ class Request:
             answer = ""
         finally:
             self.model_ms = round((time.perf_counter() - started) * 1000, 1)
+        if answer.strip() and not is_english_prose(answer):
+            logger.warning(
+                "Non-English answer rejected (request_id=%s).",
+                self.id,
+            )
+            answer = (
+                "I can give you the English version."
+                if is_non_english_only_request(latest_request_text(messages))
+                else "I couldn\u2019t produce an English answer for this request. Please try again."
+            )
         if self.sources:
             cited = any(f"[{key}]" in answer for key in self.sources)
             if news and not cited:
@@ -155,13 +206,25 @@ class Request:
         def literal(value):
             return re.sub(r"[^\w\s.,:;!?'\u2019-]", "", " ".join(value.split()))
 
-        lines = ["Here are the source excerpts I could verify."]
+        partial_note = (
+            getattr(result, "note", "")
+            if getattr(result, "read_result", "") == "partial_page"
+            else ""
+        )
+        lines = [partial_note] if partial_note else [
+            "Here are the source excerpts I could verify."
+        ]
         for index, doc in enumerate(result.documents, 1):
             if f"S{index}" in self.sources:
                 label = {"feed_excerpt": "Feed excerpt", "reddit_post": "Original post",
                          "reddit_comment": "Comment excerpt"}.get(doc.kind, "Excerpt")
+                excerpt = (
+                    literal(doc.body[:240])
+                    if is_english_prose(doc.body[:240])
+                    else "An English excerpt was not available."
+                )
                 lines.append(f"**{label}** {literal(doc.title[:120])} [S{index}]\n"
-                             f"> {literal(doc.body[:240])}")
+                             f"> {excerpt}")
         return "\n\n".join(lines)
 
 

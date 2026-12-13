@@ -155,6 +155,7 @@ class Usage:
     fetch_ms: float = 0.0
     extraction_ms: float = 0.0
     provider_stats: dict[str, dict] = field(default_factory=dict)
+    rejected: list[dict] = field(default_factory=list)
 
 
 def api_client():

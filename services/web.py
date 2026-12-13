@@ -17,11 +17,18 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+import httpx
+
 from config import settings
 from services import providers, reddit, search
 from services.routing import wants_discussion
 from config.sources import CURATED_FEEDS
-from services.fetch import FetchError, SafeFetcher, _normalize_url
+from services.fetch import (
+    FetchError,
+    SafeFetcher,
+    _normalize_url,
+    retry_after_seconds,
+)
 from services.routing import Route, RouteKind, safe_link_domain
 
 logger = logging.getLogger(__name__)
@@ -207,6 +214,7 @@ class WebResult:
     thread_url: str = ""
     provider_status: str = ""
     provider_calls: int = 0
+    read_result: str = ""
 
     def evidence_message(self):
         payload = {
@@ -1605,6 +1613,52 @@ class LocalIndex:
             )
             return cursor.rowcount > 0
 
+    def exact_public_copy(self, url, feed_only=False):
+        normalized, _, _ = _normalize_url(url)
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.row_factory = sqlite3.Row
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pages'"
+            ).fetchone()
+            if exists is None:
+                return None
+            row = connection.execute(
+                """
+                SELECT title, body, url, source, source_quality, published_at,
+                       fetched_at, kind, citation_url, author, section, blocks,
+                       read_status, page_count
+                FROM pages
+                WHERE (url = ? OR citation_url = ?)
+                  AND (? = 0 OR kind = 'feed_excerpt')
+                ORDER BY CASE WHEN url = ? THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                (normalized, normalized, int(feed_only), normalized),
+            ).fetchone()
+        if (
+            row is None
+            or not row["body"].strip()
+            or row["read_status"] not in {"full_text", "partial_text"}
+        ):
+            return None
+        return Document(
+            title=row["title"],
+            body=row["body"],
+            url=row["url"],
+            source=row["source"],
+            source_quality=row["source_quality"],
+            published_at=row["published_at"],
+            fetched_at=row["fetched_at"],
+            kind=row["kind"],
+            citation_url=row["citation_url"],
+            author=row["author"],
+            section=row["section"],
+            blocks=_deserialize_blocks(row["blocks"]),
+            read_status=row["read_status"],
+            page_count=row["page_count"],
+            exact_url_read=False,
+        )
+
     def search(self, query, limit=MAX_EVIDENCE_SOURCES, relaxed=False):
         terms = list(dict.fromkeys(re.findall(r"[\w]{2,}", query, re.UNICODE)))[:12]
         if not terms:
@@ -1759,21 +1813,90 @@ def _reddit_result(document, route):
                      fetch_ms=document.fetch_ms, extraction_ms=document.extraction_ms)
 
 
+@dataclass(frozen=True)
+class ReadFailure:
+    outcome: str
+    message: str
+
+
 def _read_failure(reason):
-    details = {
-        "reddit_removed": "The Reddit post was removed or deleted. I could not verify its contents.",
-        "reddit_no_body": "I could not read the Reddit post body. A title alone cannot verify the thread.",
-        "reddit_blocked": "Access to this Reddit thread was blocked.",
-        "reddit_rate_limit": "Reddit limited this request. Please try again later.",
-        "invalid_reddit_link": "Please send a public Reddit post or comment permalink.",
-    }
-    if reason in details:
-        return details[reason]
-    if "timeout" in reason or "deadline" in reason:
-        return "The page timed out before I could read it."
-    if reason in {"robots_denied", "page_blocked"}:
-        return f"Access to the page was blocked ({reason}). I could not verify its contents."
-    return "I could not read the requested page. No page content is available to cite."
+    reason = reason.reason if isinstance(reason, FetchError) else reason
+    if reason == "invalid_reddit_link":
+        return ReadFailure(
+            "unavailable",
+            "Please send a public Reddit post or comment permalink.",
+        )
+    if reason == "reddit_removed":
+        return ReadFailure(
+            "unavailable",
+            "The Reddit post was removed or deleted. I could not verify its contents.",
+        )
+    if reason in {
+        "reddit_no_body",
+        "no_article_body",
+        "no_readable_content",
+        "unsupported_content_type",
+    }:
+        return ReadFailure(
+            "metadata_only",
+            "The page opened, but its article body was not readable. "
+            "I did not verify its contents. Send the text or a file if you "
+            "would like me to read it.",
+        )
+    if reason == "robots_denied":
+        return ReadFailure(
+            "restricted",
+            "The site's robots policy disallows this reader, so the page "
+            "body was not fetched.",
+        )
+    if reason in {
+        "page_restricted",
+        "page_blocked",
+        "reddit_blocked",
+    }:
+        return ReadFailure(
+            "restricted",
+            "The permitted reader was blocked from accessing the page content. "
+            "I could not verify its contents.",
+        )
+    if reason in {
+        "rate_limited",
+        "reddit_rate_limit",
+        "robots_rate_limited",
+    }:
+        return ReadFailure(
+            "temporary_failure",
+            "The page is rate limiting this request. No article text was read.",
+        )
+    if reason == "robots_unavailable":
+        return ReadFailure(
+            "temporary_failure",
+            "The site's crawler policy could not be checked, so I did not "
+            "request the page.",
+        )
+    if reason == "page_not_found":
+        return ReadFailure(
+            "unavailable",
+            "The page returned not found or gone. No page content was read.",
+        )
+    if reason in {"page_temporary_failure", "reddit_temporary_failure"}:
+        return ReadFailure(
+            "temporary_failure",
+            "The publisher returned a temporary error. No page content was read.",
+        )
+    if (
+        "timeout" in reason
+        or "deadline" in reason
+    ):
+        return ReadFailure(
+            "temporary_failure",
+            "The page could not be read before the request deadline. "
+            "No article text is available to cite.",
+        )
+    return ReadFailure(
+        "unavailable",
+        "I could not read the requested page. No page content is available to cite.",
+    )
 
 
 class WebService:
@@ -1800,6 +1923,17 @@ class WebService:
                 ))
         service.provider = provider_instances[0] if provider_instances else None
         service.additional_providers = tuple(provider_instances[1:2])
+        service.fallback_provider = None
+        has_jina = any(isinstance(item, providers.Jina) for item in provider_instances)
+        jina_key = os.getenv("JINA_API_KEY", "").strip()
+        if not has_jina and jina_key:
+            service.fallback_provider = providers.Jina(
+                service.api,
+                index_path,
+                jina_key,
+                settings.JINA_SEARCH_MONTHLY_CALLS,
+                settings.JINA_SEARCH_MONTHLY_TOKENS,
+            )
         if settings.JINA_READER_HOSTS:
             service.reader = providers.Reader(service.api, settings.JINA_READER_HOSTS)
         token = os.getenv("REDDIT_ACCESS_TOKEN", "").strip()
@@ -1921,6 +2055,7 @@ class WebService:
         quality=0.8,
         timings=None,
         *, public=False, discussion=False, lead=False,
+        request_id=None, retry_deadline=None,
     ):
         normalized_url, _, _ = _normalize_url(url)
         read_timing = {
@@ -1939,8 +2074,13 @@ class WebService:
             if host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
                 if public:
                     raise FetchError("request_only")
-                payload, target = await reddit.load(
-                    self.fetcher, normalized_url, self.reddit_api, discussion,
+                payload, target, read_method = await reddit.load(
+                    self.fetcher,
+                    normalized_url,
+                    self.reddit_api,
+                    discussion,
+                    request_id=request_id,
+                    retry_deadline=retry_deadline,
                 )
                 read_timing["fetch_ms"] = (time.perf_counter() - fetch_started) * 1000
                 read_timing["stage"] = "extraction"
@@ -1955,17 +2095,53 @@ class WebService:
                     citation_url=url, blocks=blocks, author=author, section=section,
                     read_status=read_status,
                     fetch_ms=read_timing["fetch_ms"], extraction_ms=read_timing["extraction_ms"],
-                    exact_url_read=target == normalized_url,
+                    exact_url_read=(
+                        read_method == "public_page"
+                        and target == normalized_url
+                    ),
                 )
             fetch_timings = {}
-            try:
+
+            async def fetch_page():
                 if isinstance(self.fetcher, SafeFetcher):
-                    response = await self.fetcher.fetch(
-                        normalized_url,
-                        timings=fetch_timings,
+                    kwargs = {"timings": fetch_timings}
+                    if type(self.fetcher).fetch is SafeFetcher.fetch:
+                        kwargs["request_id"] = request_id
+                    return await self.fetcher.fetch(normalized_url, **kwargs)
+                return await self.fetcher.fetch(normalized_url)
+
+            try:
+                response = await fetch_page()
+                if response.status_code == 429:
+                    retry_after = retry_after_seconds(
+                        response.headers.get("retry-after")
                     )
-                else:
-                    response = await self.fetcher.fetch(normalized_url)
+                    deadline = (
+                        retry_deadline
+                        if retry_deadline is not None
+                        else time.monotonic() + 8.0
+                    )
+                    if (
+                        retry_after is not None
+                        and time.monotonic() + retry_after <= deadline
+                    ):
+                        logger.info(
+                            "Web rate limit retry (request_id=%s host=%s "
+                            "stage=fetch status=429 retry_after_seconds=%.1f).",
+                            request_id or "untracked",
+                            urlsplit(normalized_url).hostname or "unknown",
+                            retry_after,
+                        )
+                        await asyncio.sleep(retry_after)
+                        response = await fetch_page()
+                    if response.status_code == 429:
+                        raise FetchError(
+                            "rate_limited",
+                            status_code=429,
+                            retry_after=retry_after_seconds(
+                                response.headers.get("retry-after")
+                            ),
+                        )
             finally:
                 read_timing.update(fetch_timings)
                 read_timing["fetch_ms"] = (
@@ -1973,11 +2149,20 @@ class WebService:
                 ) * 1000
             final_host = urlsplit(response.url).hostname or ""
             if final_host == "reddit.com" or final_host.endswith(".reddit.com") or final_host == "redd.it":
-                raise FetchError("reddit_no_body")
-            if response.status_code in (401, 403, 429, 451):
-                raise FetchError("page_blocked")
+                raise FetchError("reddit_no_body", status_code=response.status_code)
+            if response.status_code in (401, 403, 451):
+                raise FetchError(
+                    "page_restricted",
+                    status_code=response.status_code,
+                )
             if response.status_code != 200:
-                raise FetchError("page_http_status")
+                    if response.status_code in {404, 410}:
+                        reason = "page_not_found"
+                    elif response.status_code >= 500:
+                        reason = "page_temporary_failure"
+                    else:
+                        reason = "page_http_status"
+                    raise FetchError(reason, status_code=response.status_code)
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type not in {
                 "text/html",
@@ -2061,7 +2246,8 @@ class WebService:
                 and normalized_url == canonical_normalized
             )
             from_reader = False
-            if (lead and content_type in {"text/html", "application/xhtml+xml"}
+            if (lead
+                    and content_type in {"text/html", "application/xhtml+xml"}
                     and _boilerplate(body, title)):
                 raw = response.body.decode("utf-8", "replace")
                 restricted = (
@@ -2071,24 +2257,76 @@ class WebService:
                 )
                 if (not restricted and self.reader and normalized_url == response.url
                         and "set-cookie" not in response.headers):
-                    body = await self.reader.read(normalized_url)
-                    from_reader = True
-                if not from_reader or _boilerplate(body, title):
+                    reader_started = time.perf_counter()
+                    read_timing["stage"] = "reader_fallback"
+                    try:
+                        reader_body = await self.reader.read(normalized_url)
+                    except (
+                        providers.ProviderError,
+                        httpx.HTTPError,
+                        asyncio.TimeoutError,
+                    ) as error:
+                        logger.info(
+                            "Reader fallback unavailable (request_id=%s host=%s "
+                            "stage=reader_fallback reason=%s).",
+                            request_id or "untracked",
+                            urlsplit(normalized_url).hostname or "unknown",
+                            type(error).__name__,
+                        )
+                        reader_body = ""
+                    finally:
+                        read_timing["fetch_ms"] += (
+                            time.perf_counter() - reader_started
+                        ) * 1000
+                    if (
+                        reader_body
+                        and not _boilerplate(reader_body, title)
+                        and not _BLOCKED_PAGE_PATTERN.search(reader_body)
+                        and not _PAYWALL_PATTERN.search(reader_body)
+                    ):
+                        body = reader_body
+                        from_reader = True
+                if not from_reader:
                     raise FetchError("no_readable_content")
-                if _BLOCKED_PAGE_PATTERN.search(body) or _PAYWALL_PATTERN.search(body):
-                    raise FetchError("page_blocked")
                 read_status = "partial_text"
                 blocks = ()
                 outbound_links = ()
             if read_status == "blocked":
-                raise FetchError("page_blocked")
+                raise FetchError(
+                    "page_restricted",
+                    status_code=response.status_code,
+                )
             if not body.strip():
-                raise FetchError("no_readable_content")
+                raise FetchError(
+                    "no_article_body",
+                    status_code=response.status_code,
+                )
+            if (
+                content_type in {"text/html", "application/xhtml+xml"}
+                and _boilerplate(body, title)
+            ):
+                raw = response.body.decode("utf-8", "replace")
+                restricted = (
+                    _BLOCKED_PAGE_PATTERN.search(raw)
+                    or _PAYWALL_PATTERN.search(raw)
+                    or re.search(
+                        r"(?i)paywall|log ?in|sign ?in|password|captcha|"
+                        r"forbidden|restricted",
+                        raw,
+                    )
+                )
+                raise FetchError(
+                    "page_restricted" if restricted else "no_article_body",
+                    status_code=response.status_code,
+                )
             if (
                 len(body) < 1000
                 and _BLOCKED_PAGE_PATTERN.search(body)
             ):
-                raise FetchError("page_blocked")
+                raise FetchError(
+                    "page_restricted",
+                    status_code=response.status_code,
+                )
             kind = (
                 "paywalled_excerpt"
                 if _PAYWALL_PATTERN.search(body)
@@ -2407,12 +2645,19 @@ class WebService:
         query,
         on_event=None,
         timings=None,
+        request_id=None,
     ):
         label = safe_link_domain(url)
         await self._notify_retrieval(on_event, "reading", label)
         try:
+            deadline = time.monotonic() + 3.0
             document = await asyncio.wait_for(
-                self._read_url(url, timings=timings),
+                self._read_url(
+                    url,
+                    timings=timings,
+                    request_id=request_id,
+                    retry_deadline=deadline,
+                ),
                 timeout=3.0,
             )
         except (FetchError, asyncio.TimeoutError):
@@ -2432,6 +2677,7 @@ class WebService:
         timeout,
         on_event=None,
         limit=MAX_FOLLOWED_SOURCES,
+        request_id=None,
     ):
         source_urls = [document.url for document in documents]
         indexed_links = await asyncio.to_thread(
@@ -2460,7 +2706,7 @@ class WebService:
             await self._notify_retrieval(on_event, "reading", label)
             try:
                 document = await asyncio.wait_for(
-                    self._read_url(url),
+                    self._read_url(url, request_id=request_id),
                     timeout=timeout,
                 )
             except (FetchError, asyncio.TimeoutError):
@@ -2853,12 +3099,17 @@ class WebService:
         deep_research=False,
         providers_to_use=None,
         fresh_query=None,
+        request_id=None,
     ):
         async def read(url):
             source = safe_link_domain(url)
             await self._notify_retrieval(on_event, "reading", source)
             try:
-                page = await self._read_url(url, lead=True)
+                page = await self._read_url(
+                    url,
+                    lead=True,
+                    request_id=request_id,
+                )
             except (Exception, asyncio.CancelledError):
                 await self._notify_retrieval(on_event, "unavailable", source)
                 raise
@@ -2875,6 +3126,7 @@ class WebService:
             guest,
             deep_research=deep_research,
             fresh_query=fresh_query or topic,
+            fallback_provider=getattr(self, "fallback_provider", None),
         )
 
     def _providers_for(self):
@@ -2946,18 +3198,119 @@ class WebService:
             label = safe_link_domain(route.url or "")
             read_timings = {}
             await self._notify_retrieval(on_event, "reading", label)
-            try:
-                document = await asyncio.wait_for(
-                    self._read_url(route.url, timings=read_timings,
-                                   discussion=wants_discussion(route.query)),
-                    timeout=GUEST_REFRESH_SECONDS if guest else 8.0,
+
+            async def indexed_copy(error_reason):
+                eligible = {
+                    "robots_denied",
+                    "page_restricted",
+                    "rate_limited",
+                    "robots_unavailable",
+                    "robots_timeout",
+                    "request_timeout",
+                    "fetch_deadline",
+                    "no_article_body",
+                    "no_readable_content",
+                }
+                if error_reason not in eligible:
+                    return None
+                feed_only = error_reason in {
+                    "robots_denied",
+                    "page_restricted",
+                    "no_article_body",
+                    "no_readable_content",
+                }
+                document = await asyncio.to_thread(
+                    self.index.exact_public_copy,
+                    route.url,
+                    feed_only,
                 )
-                await self._notify_retrieval(on_event, "read", label)
-                if document.kind == "reddit_post":
-                    return _reddit_result(document, route)
+                if document is None:
+                    return None
+                is_snippet = document.kind == "feed_excerpt"
+                partial = document.read_status != "full_text" or is_snippet
+                if is_snippet:
+                    read_result = "snippet_only"
+                    note = (
+                        "The URL could not be opened directly. I found a "
+                        "publisher feed excerpt for this exact URL, not the "
+                        "full article."
+                    )
+                elif partial:
+                    read_result = "partial_page"
+                    note = (
+                        "The URL could not be opened directly. I found a "
+                        "previously extracted partial copy of that exact page."
+                    )
+                else:
+                    read_result = "cached_exact_page"
+                    date = document.fetched_at[:10] if document.fetched_at else ""
+                    suffix = f" retrieved on {date}" if date else ""
+                    note = (
+                        "The URL could not be opened directly. I used a "
+                        f"previously extracted copy of that exact page{suffix}."
+                    )
                 excerpt = _evidence_excerpt(document, route.query)
                 result = WebResult(
                     (excerpt,),
+                    note,
+                    pages_read=1,
+                    independent_publishers=1,
+                    sources_supplied=1,
+                    exact_url_read=False,
+                    read_result=read_result,
+                )
+                await self._notify_retrieval(on_event, "read", label)
+                logger.info(
+                    "Web retrieval complete (request_id=%s, route=%s, "
+                    "stage=indexed_copy, read_result=%s, exact_url_read=False, "
+                    "pages_read=1, evidence_chars=%d).",
+                    request_id or route.request_id or "untracked",
+                    route.kind.value,
+                    read_result,
+                    len(result.evidence_message()),
+                )
+                return result
+
+            try:
+                timeout = GUEST_REFRESH_SECONDS if guest else 8.0
+                retry_deadline = time.monotonic() + timeout
+                document = await asyncio.wait_for(
+                    self._read_url(
+                        route.url,
+                        timings=read_timings,
+                        discussion=wants_discussion(route.query),
+                        request_id=request_id or route.request_id,
+                        retry_deadline=retry_deadline,
+                    ),
+                    timeout=timeout,
+                )
+                await self._notify_retrieval(on_event, "read", label)
+                if document.kind == "reddit_post":
+                    result = _reddit_result(document, route)
+                    return replace(
+                        result,
+                        read_result=(
+                            "exact_page"
+                            if document.exact_url_read
+                            else "resolved_page"
+                        ),
+                    )
+                excerpt = _evidence_excerpt(document, route.query)
+                read_result = (
+                    "exact_page"
+                    if document.exact_url_read
+                    else "resolved_page"
+                )
+                note = ""
+                if document.read_status != "full_text":
+                    read_result = "partial_page"
+                    note = (
+                        "Only part of this page was readable. This is not a "
+                        "summary of the full article."
+                    )
+                result = WebResult(
+                    (excerpt,),
+                    note,
                     fetch_ms=read_timings.get("fetch_ms", 0.0),
                     extraction_ms=read_timings.get(
                         "extraction_ms",
@@ -2968,12 +3321,13 @@ class WebService:
                     independent_publishers=1,
                     sources_supplied=1,
                     cache_hit=read_timings.get("cache_hit", False),
+                    read_result=read_result,
                 )
                 logger.info(
                     "Web retrieval complete (request_id=%s, route=%s, "
                     "dns_ms=%.1f, robots_ms=%.1f, network_ms=%.1f, "
                     "fetch_ms=%.1f, extraction_ms=%.1f, "
-                    "exact_url_read=%s, cache_hit=%s, "
+                    "read_result=%s, exact_url_read=%s, cache_hit=%s, "
                     "evidence_chars=%s).",
                     request_id or route.request_id or "untracked",
                     route.kind.value,
@@ -2982,17 +3336,17 @@ class WebService:
                     read_timings.get("network_ms", 0.0),
                     result.fetch_ms,
                     result.extraction_ms,
+                    result.read_result,
                     result.exact_url_read,
                     read_timings.get("cache_hit", False),
                     len(result.evidence_message()),
                 )
                 return result
             except asyncio.TimeoutError:
-                await self._notify_retrieval(
-                    on_event,
-                    "unavailable",
-                    label,
-                )
+                fallback = await indexed_copy("request_timeout")
+                if fallback is not None:
+                    return fallback
+                await self._notify_retrieval(on_event, "unavailable", label)
                 logger.info(
                     "Web retrieval unavailable (request_id=%s, route=%s, "
                     "stage=%s, reason=timeout, dns_ms=%.1f, "
@@ -3014,35 +3368,39 @@ class WebService:
                     "retrieval deadline; no page content is available to cite.",
                     fetch_ms=read_timings.get("fetch_ms", 0.0),
                     extraction_ms=read_timings.get("extraction_ms", 0.0),
+                    read_result="temporary_failure",
                 )
             except FetchError as error:
-                await self._notify_retrieval(
-                    on_event,
-                    "unavailable",
-                    label,
-                )
+                fallback = await indexed_copy(error.reason)
+                if fallback is not None:
+                    return fallback
+                await self._notify_retrieval(on_event, "unavailable", label)
                 logger.info(
                     "Web retrieval unavailable (request_id=%s, route=%s, "
-                    "stage=%s, reason=%s, dns_ms=%.1f, "
+                    "stage=%s, reason=%s, status=%s, dns_ms=%.1f, "
                     "robots_ms=%.1f, network_ms=%.1f, fetch_ms=%.1f, "
-                    "extraction_ms=%.1f, "
+                    "extraction_ms=%.1f, read_result=%s, "
                     "exact_url_read=False).",
                     request_id or route.request_id or "untracked",
                     route.kind.value,
                     read_timings.get("stage", "fetch"),
                     error.reason,
+                    error.status_code or "unavailable",
                     read_timings.get("dns_ms", 0.0),
                     read_timings.get("robots_ms", 0.0),
                     read_timings.get("network_ms", 0.0),
                     read_timings.get("fetch_ms", 0.0),
                     read_timings.get("extraction_ms", 0.0),
+                    _read_failure(error).outcome,
                 )
+                failure = _read_failure(error)
                 return WebResult(
                     (),
-                    _read_failure(error.reason),
+                    failure.message,
                     thread_url=_thread_reference(route.url),
                     fetch_ms=read_timings.get("fetch_ms", 0.0),
                     extraction_ms=read_timings.get("extraction_ms", 0.0),
+                    read_result=failure.outcome,
                 )
 
         query = route.query or ""
@@ -3054,6 +3412,7 @@ class WebService:
                 query,
                 on_event,
                 shared_link_timings,
+                request_id=request_id or route.request_id,
             )
         deep_research = route.kind == RouteKind.RESEARCH
         evidence_budget = (
@@ -3085,6 +3444,7 @@ class WebService:
                     deep_research=deep_research,
                     providers_to_use=active_providers,
                     fresh_query=query,
+                    request_id=request_id or route.request_id,
                 )
 
         logger.info(
@@ -3180,6 +3540,7 @@ class WebService:
                         if deep_research
                         else MAX_FOLLOWED_SOURCES
                     ),
+                    request_id=request_id or route.request_id,
                 )
                 if linked_documents:
                     groups.append([d for d in linked_documents if search.relevant(local_query, d)])

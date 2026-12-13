@@ -7,7 +7,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from services.fetch import FetchError, _normalize_url
+from services.fetch import (
+    FetchError,
+    SafeFetcher,
+    _normalize_url,
+    retry_after_seconds,
+)
 from services.providers import ProviderError, api_json
 
 _HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com",
@@ -149,7 +154,14 @@ class DataAPI:
             raise FetchError("reddit_blocked") from exc
 
 
-async def load(fetcher, url, api, discussion):
+async def load(
+    fetcher,
+    url,
+    api,
+    discussion,
+    request_id=None,
+    retry_deadline=None,
+):
     try:
         post_id, comment = ids(url)
     except FetchError:
@@ -157,20 +169,61 @@ async def load(fetcher, url, api, discussion):
         if not re.fullmatch(r"/r/[\w]+/s/[\w-]+/?", urlsplit(url).path):
             raise
         post_id = None
+    direct_error = None
+    try:
+        async def fetch_public():
+            if isinstance(fetcher, SafeFetcher):
+                if type(fetcher).fetch is SafeFetcher.fetch:
+                    return await fetcher.fetch(url, request_id=request_id)
+            return await fetcher.fetch(url)
+
+        response = await fetch_public()
+        if response.status_code == 429:
+            retry_after = retry_after_seconds(
+                response.headers.get("retry-after")
+            )
+            deadline = (
+                retry_deadline
+                if retry_deadline is not None
+                else asyncio.get_running_loop().time() + 8.0
+            )
+            if (
+                retry_after is not None
+                and asyncio.get_running_loop().time() + retry_after <= deadline
+            ):
+                await asyncio.sleep(retry_after)
+                response = await fetch_public()
+        if response.status_code in (401, 403, 451):
+            raise FetchError(
+                "reddit_blocked",
+                status_code=response.status_code,
+            )
+        if response.status_code == 429:
+            raise FetchError(
+                "reddit_rate_limit",
+                status_code=429,
+                retry_after=retry_after_seconds(
+                    response.headers.get("retry-after")
+                ),
+            )
+        if response.status_code != 200:
+            raise FetchError(
+                "reddit_temporary_failure",
+                status_code=response.status_code,
+            )
+        target = response.url
+        if post_id and ids(target) != (post_id, comment):
+            raise FetchError("reddit_blocked")
+        ids(target)
+        payload = decode(response.body)
+        _validate_public_payload(payload, post_id, discussion)
+        return payload, target, "public_page"
+    except FetchError as error:
+        direct_error = error
     if api and post_id:
-        return await api.load(post_id, comment, discussion), url
-    response = await fetcher.fetch(url)
-    if response.status_code in (401, 403, 451):
-        raise FetchError("reddit_blocked")
-    if response.status_code == 429:
-        raise FetchError("reddit_rate_limit")
-    if response.status_code != 200:
-        raise FetchError("reddit_no_body")
-    target = response.url
-    if post_id and ids(target) != (post_id, comment):
-        raise FetchError("reddit_blocked")
-    ids(target)
-    return response.body, target
+        payload = await api.load(post_id, comment, discussion)
+        return payload, url, "authorized_api"
+    raise direct_error
 
 
 def children(item):
@@ -178,6 +231,25 @@ def children(item):
         return []
     values = item["data"].get("children")
     return values[:40] if isinstance(values, list) else []
+
+
+def _validate_public_payload(payload, post_id, discussion):
+    if not isinstance(payload, list) or not payload:
+        raise FetchError("reddit_no_body")
+    post_children = children(payload[0])
+    post = post_children[0].get("data") if post_children else None
+    if not isinstance(post, dict):
+        raise FetchError("reddit_no_body")
+    returned_id = clean(post.get("id"))
+    if post_id and returned_id and returned_id != post_id:
+        raise FetchError("reddit_blocked")
+    body = clean(post.get("selftext") or post.get("body"))
+    if removed(body):
+        raise FetchError("reddit_removed")
+    if not body:
+        raise FetchError("reddit_no_body")
+    if discussion and (len(payload) < 2 or not any(comments(payload[1]))):
+        raise FetchError("reddit_no_body")
 
 
 def comments(listing, depth=0):

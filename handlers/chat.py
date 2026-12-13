@@ -95,20 +95,26 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     bot_username = context.bot.username
     mention_request = None
+    standalone_mention = False
     if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         if not bot_username:
             bot_username = await get_bot_username(context)
         mention_request = strip_bot_mention(
             update.message.text,
             bot_username,
+            update.message,
         )
+        standalone_mention = (
+            mention_request is not None
+            and not mention_request.strip(" \t\r\n.,!?;:")
+        )
+        if standalone_mention:
+            mention_request = ""
     request_text = (
         update.message.text
         if mention_request is None
         else mention_request
     )
-    standalone_mention = mention_request == ""
-
     chat_started = request.started
     request_id = request.id
     lock = conversation_lock(context, update)
