@@ -13,25 +13,40 @@ from telegram.ext import (
     filters,
 )
 
-from config.settings import required_env
+from config.settings import WEB_INDEX_PATH, required_env
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.reset import reset
 from handlers.start import start
 from runtime.reload import run_with_reload
 from services.model import create_client
+from services.web import WebService
 
 logger = logging.getLogger(__name__)
 
 
 async def _initialize(application):
-    application.bot_data["model_client"] = create_client()
+    model_client = create_client()
+    web_service = WebService(WEB_INDEX_PATH)
+    try:
+        await web_service.start()
+    except Exception:
+        await web_service.close()
+        await model_client.close()
+        raise
+    application.bot_data["model_client"] = model_client
+    application.bot_data["web_service"] = web_service
 
 
 async def _shutdown(application):
+    web_service = application.bot_data.pop("web_service", None)
     client = application.bot_data.pop("model_client", None)
-    if client is not None:
-        await client.close()
+    try:
+        if web_service is not None:
+            await web_service.close()
+    finally:
+        if client is not None:
+            await client.close()
 
 
 def build_application(bot_token):

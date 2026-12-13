@@ -2,28 +2,53 @@ import asyncio
 import base64
 import json
 import logging
+import re
 
+from telegram.constants import ChatType
 from telegram.error import TelegramError
 
 from config.settings import MAX_PROFILE_PHOTO_BYTES
 
 logger = logging.getLogger(__name__)
 
+_SELF_PROFILE_PHOTO = (
+    r"(?:my\s+(?:own\s+)?(?:profile\s+)?"
+    r"(?:photo|picture|image|avatar)|"
+    r"(?:photo|picture|image|avatar)\s+of\s+me)"
+)
+_REQUESTER_PHOTO_REQUEST = re.compile(
+    r"\b(?:analy[sz]e|describe|inspect|look at|review|"
+    r"what(?:'s| is)\b.{0,25}\b(?:in|on))\b"
+    rf"[\s\S]{{0,80}}\b{_SELF_PROFILE_PHOTO}\b"
+    rf"|\b{_SELF_PROFILE_PHOTO}\b"
+    r"[\s\S]{0,80}\b(?:analy[sz]e|describe|inspect|look at|review|show|"
+    r"contain)\b",
+    re.IGNORECASE,
+)
+_NEGATED_PHOTO_REQUEST = re.compile(
+    r"\b(?:don't|do not|never|not|without|no)\b"
+    r"[\s\S]{0,60}\b(?:profile\s+)?(?:photo|picture|image|avatar)\b"
+    r"|\b(?:profile\s+)?(?:photo|picture|image|avatar)\b"
+    r"[\s\S]{0,40}\b(?:don't|do not|never|not|without|no)\b",
+    re.IGNORECASE,
+)
+
 PROFILE_PHOTO_TOOL = {
     "type": "function",
     "function": {
         "name": "get_profile_photo",
         "description": (
-            "Retrieve a profile photo only when seeing it is necessary to "
-            "answer the user's request. Never call for routine text requests."
+            "Retrieve only the requesting user's own profile photo after "
+            "they explicitly ask for photo analysis. Never retrieve a "
+            "replied-to person's photo."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["requester", "replied_to"],
-                    "description": "Whose profile photo is relevant.",
+                    "enum": ["requester"],
+                    "description": "The requesting user only.",
                 },
             },
             "required": ["target"],
@@ -69,22 +94,24 @@ async def _profile_image_part(user_id, context):
     }
 
 
-def _profile_target(target, update, context):
-    if target == "requester":
-        return update.effective_user, "requester"
-
-    message = update.effective_message or update.guest_message
-    replied = getattr(message, "reply_to_message", None)
-    user = getattr(replied, "from_user", None)
-    if user is None:
-        external = getattr(message, "external_reply", None)
-        user = getattr(external, "sender_user", None)
-    if user is None or user.id in {
-        getattr(update.effective_user, "id", None),
-        getattr(context.bot, "id", None),
-    }:
-        return None, "replied-to person"
-    return user, "replied-to person"
+def requester_photo_consent(update):
+    if getattr(update, "guest_message", None) is not None:
+        return False
+    chat = getattr(update, "effective_chat", None)
+    if chat is None or chat.type != ChatType.PRIVATE:
+        return False
+    message = getattr(update, "effective_message", None)
+    if message is None or getattr(message, "business_connection_id", None):
+        return False
+    text = (
+        getattr(message, "text", None)
+        or getattr(message, "caption", None)
+        or ""
+    )
+    return bool(
+        _REQUESTER_PHOTO_REQUEST.search(text)
+        and not _NEGATED_PHOTO_REQUEST.search(text)
+    )
 
 
 async def execute_profile_photo_tool(tool_call, update, context):
@@ -102,12 +129,21 @@ async def execute_profile_photo_tool(tool_call, update, context):
         }
 
     target = arguments.get("target") if isinstance(arguments, dict) else None
-    if target not in {"requester", "replied_to"}:
+    if target != "requester":
         return {
-            "content": "The requested profile photo could not be identified.",
+            "content": "Only the requesting user's profile photo is available.",
         }
 
-    user, label = _profile_target(target, update, context)
+    if not requester_photo_consent(update):
+        return {
+            "content": (
+                "Profile photo lookup requires an explicit request in a "
+                "private chat."
+            ),
+        }
+
+    user = update.effective_user
+    label = "requester"
     if user is None:
         return {
             "content": f"No {label} profile photo is available in this update.",

@@ -1,0 +1,135 @@
+import re
+from dataclasses import dataclass
+from enum import Enum
+from urllib.parse import urlsplit
+
+from services.conversation import latest_request_text, reply_context
+
+
+class RouteKind(str, Enum):
+    CHAT = "CHAT"
+    READ_URL = "READ_URL"
+    SEARCH = "SEARCH"
+    RESEARCH = "RESEARCH"
+    IMAGE = "IMAGE"
+
+
+@dataclass(frozen=True)
+class Route:
+    kind: RouteKind
+    query: str = ""
+    url: str | None = None
+
+
+_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_REWRITE_PATTERN = re.compile(
+    r"\b(?:rewrite|rephrase|translate|proofread|"
+    r"fix (?:the )?grammar|correct (?:the )?spelling|polish)\b",
+    re.IGNORECASE,
+)
+_READ_PATTERN = re.compile(
+    r"\b(?:summari[sz]e|read|open|fetch|explain|check|verify|"
+    r"what (?:does|is) this (?:link|page|article|paper)|"
+    r"what does this say|"
+    r"what is this about)\b",
+    re.IGNORECASE,
+)
+_RESEARCH_PATTERN = re.compile(
+    r"\b(?:research|investigate|comprehensive|in depth|"
+    r"compare (?:the )?evidence|multiple independent sources)\b",
+    re.IGNORECASE,
+)
+_SEARCH_PATTERN = re.compile(
+    r"\b(?:search|look up|find (?:information|sources|news|out)|"
+    r"fact.?check|verify|check whether|can you confirm|"
+    r"is (?:this|that|it) (?:actually )?(?:true|correct|accurate)|"
+    r"latest|current|recent|today|tonight|"
+    r"this week|upcoming|price|prices|schedule|weather|exchange rate|"
+    r"opening hours|business hours|cost|costs|stock|score|status|forecast)\b",
+    re.IGNORECASE,
+)
+_IMAGE_PATTERN = re.compile(
+    r"\b(?:find|search for|show me|get me)\b[\s\S]{0,40}"
+    r"\b(?:images?|pictures?|photos?)\b"
+    r"|\b(?:images?|pictures?|photos?)\b[\s\S]{0,40}"
+    r"\b(?:find|search|show)\b",
+    re.IGNORECASE,
+)
+_REFERENCE_PATTERN = re.compile(r"\b(?:this|that|it|they|them)\b", re.I)
+_EMAIL_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_SECRET_PATTERN = re.compile(
+    r"\b(?:api[_ -]?key|access[_ -]?token|password|secret|authorization)"
+    r"\b\s*[:=]\s*[^\s&]+",
+    re.IGNORECASE,
+)
+_LONG_TOKEN_PATTERN = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
+
+
+def _extract_urls(text):
+    urls = []
+    for match in _URL_PATTERN.finditer(text or ""):
+        url = match.group(0).rstrip(".,;:!?)]}")
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def route_message(update, text, bot_username=None):
+    message = update.effective_message or update.guest_message
+    active_text = latest_request_text(text, bot_username)
+    reply_text = reply_context(message)
+
+    if active_text == "(The latest message only mentions the bot.)":
+        return Route(RouteKind.CHAT, active_text)
+    if _REWRITE_PATTERN.search(active_text):
+        return Route(RouteKind.CHAT, active_text)
+    if _IMAGE_PATTERN.search(active_text):
+        return Route(RouteKind.IMAGE, active_text)
+
+    current_urls = _extract_urls(text)
+    reply_urls = _extract_urls(reply_text)
+    url = (current_urls or reply_urls or [None])[0]
+
+    if url and _READ_PATTERN.search(active_text):
+        return Route(RouteKind.READ_URL, active_text, url)
+    if _RESEARCH_PATTERN.search(active_text):
+        return Route(RouteKind.RESEARCH, active_text, url)
+    if _SEARCH_PATTERN.search(active_text):
+        query = active_text
+        if (
+            reply_text
+            and _REFERENCE_PATTERN.search(active_text)
+            and not current_urls
+        ):
+            query = f"{active_text}\n{reply_text[:500]}"
+        return Route(RouteKind.SEARCH, query, url)
+    return Route(RouteKind.CHAT, active_text)
+
+
+def safe_research_label(text, bot_username=None):
+    label = latest_request_text(text, bot_username)
+    if label == "(The latest message only mentions the bot.)":
+        return "public sources"
+    label = _URL_PATTERN.sub(" ", label)
+    label = _SECRET_PATTERN.sub("", label)
+    label = _EMAIL_PATTERN.sub("", label)
+    label = re.sub(r"(?<!\w)@\w+", "", label)
+    label = _LONG_TOKEN_PATTERN.sub("", label)
+    label = re.sub(r"[\r\n\t<>]+", " ", label)
+    label = re.sub(r"\s+", " ", label).strip(" .,:;")
+    if not label:
+        return "public sources"
+    if len(label) > 64:
+        label = label[:64].rsplit(" ", 1)[0].rstrip(" .,:;")
+    return label or "public sources"
+
+
+def safe_link_domain(url):
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return "link"
+    host = host.strip(".").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host[:64] or "link"

@@ -11,11 +11,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
-from services.conversation import (
-    latest_request_text,
-    message_text,
-    reply_context,
-)
+from services.conversation import reply_context
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
@@ -24,43 +20,18 @@ from services.messaging import (
 )
 from services.formatting import format_answer
 from services.model import generate_answer, log_generation_error
-from services.profile import execute_profile_photo_tool
+from services.routing import RouteKind, route_message
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
 
 
-def guest_request_text(message, bot_username=None):
-    text = (
+def guest_request_text(message):
+    return (
         getattr(message, "text", None)
         or getattr(message, "caption", None)
         or ""
     )
-    if latest_request_text(text, bot_username) != (
-        "(The latest message only mentions the bot.)"
-    ):
-        return text
-
-    quote = getattr(message, "quote", None)
-    quote_text = (
-        getattr(quote, "text", None)
-        or getattr(quote, "rich_texts", None)
-    )
-    if isinstance(quote_text, (list, tuple)):
-        quote_text = "\n".join(
-            item if isinstance(item, str) else ""
-            for item in quote_text
-        )
-    if isinstance(quote_text, str) and quote_text:
-        return quote_text
-
-    replied = (
-        getattr(message, "reply_to_message", None)
-        or getattr(message, "external_reply", None)
-    )
-    if replied is not None:
-        return message_text(replied)
-    return reply_context(message)
 
 
 async def answer_guest_query(
@@ -178,10 +149,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "handlers, features, or how the bot works."
         )
     else:
-        request_text = guest_request_text(
-            guest_message,
-            getattr(context.bot, "username", None),
-        )
+        request_text = guest_request_text(guest_message)
 
     if not request_text.strip() and not reply_context(guest_message):
         logger.warning("Guest update did not contain usable text.")
@@ -197,14 +165,45 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"role": "system", "content": SYSTEM_PROMPT},
             await user_message(update, context, request_text),
         ]
+        route = route_message(
+            update,
+            request_text,
+            context.bot.username,
+        )
+        if route.kind != RouteKind.CHAT:
+            retrieval_started = time.perf_counter()
+            try:
+                web_result = await context.application.bot_data[
+                    "web_service"
+                ].retrieve(route, guest=True)
+                messages.append({
+                    "role": "evidence",
+                    "content": web_result.evidence_message(),
+                })
+                logger.info(
+                    "Guest web retrieval completed "
+                    "(route=%s, documents=%s, duration_ms=%.1f).",
+                    route.kind.value,
+                    len(web_result.documents),
+                    (time.perf_counter() - retrieval_started) * 1000,
+                )
+            except Exception as error:
+                logger.warning(
+                    "Guest web retrieval failed (route=%s, reason=%s).",
+                    route.kind.value,
+                    type(error).__name__,
+                )
+                messages.append({
+                    "role": "evidence",
+                    "content": (
+                        "Web retrieval failed. No source was read or "
+                        "verified. Do not invent citations or present "
+                        "current facts as verified."
+                    ),
+                })
         answer = await generate_answer(
             messages,
             context.application.bot_data["model_client"],
-            tool_handler=lambda call: execute_profile_photo_tool(
-                call,
-                update,
-                context,
-            ),
         )
     except Exception as error:
         log_generation_error(error)

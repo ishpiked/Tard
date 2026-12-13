@@ -117,6 +117,8 @@ class _PlainTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.spoiler_depth = 0
+        self.markdown_spoiler = False
+        self.code_depth = 0
 
     def handle_starttag(self, tag, attrs):
         if tag == "tg-spoiler":
@@ -124,6 +126,8 @@ class _PlainTextExtractor(HTMLParser):
             return
         if self.spoiler_depth:
             return
+        if tag in {"code", "pre"}:
+            self.code_depth += 1
         if tag in {"td", "th"}:
             if self.parts and not self.parts[-1].endswith("\n"):
                 self.parts.append(" | ")
@@ -142,12 +146,34 @@ class _PlainTextExtractor(HTMLParser):
             return
         if self.spoiler_depth:
             return
+        if tag in {"code", "pre"}:
+            self.code_depth = max(0, self.code_depth - 1)
         if tag in _BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        if not self.spoiler_depth:
-            self.parts.append(data)
+        if self.spoiler_depth:
+            return
+        if self.code_depth:
+            if not self.markdown_spoiler:
+                self.parts.append(data)
+            return
+
+        position = 0
+        while position < len(data):
+            if data.startswith("||", position):
+                backslashes = 0
+                previous = position - 1
+                while previous >= 0 and data[previous] == "\\":
+                    backslashes += 1
+                    previous -= 1
+                if backslashes % 2 == 0:
+                    self.markdown_spoiler = not self.markdown_spoiler
+                    position += 2
+                    continue
+            if not self.markdown_spoiler:
+                self.parts.append(data[position])
+            position += 1
 
 
 def plain_text(text):
@@ -280,6 +306,7 @@ def _preview_rich_message(text):
 
 class RichMessageDraft:
     THINKING_DELAY_SECONDS = 1.0
+    RESEARCH_DELAY_SECONDS = 0.45
     UPDATE_INTERVAL_SECONDS = 0.35
 
     def __init__(self, message, bot, started_at):
@@ -288,10 +315,22 @@ class RichMessageDraft:
         self.started_at = started_at
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
         self.first_preview_sent_ms = None
+        self.first_panel_sent_ms = None
         self._text = ""
         self._last_preview = None
         self._phase_started_at = time.perf_counter()
+        self._research_started_at = None
+        self._research_label = ""
+        self._research_link = False
+        self._link_state = "reading"
+        self._source_rows = []
+        self._research_active = False
+        self._research_visible = False
+        self._writing = False
+        self._terminal_text = None
+        self._terminal_sent = asyncio.Event()
         self._revision = 0
+        self._processed_revision = -1
         self._thinking_sent = False
         self._has_answer_preview = False
         self._changed = asyncio.Event()
@@ -305,6 +344,102 @@ class RichMessageDraft:
         self._revision += 1
         self._changed.set()
 
+    async def begin_research(self, label, is_link=False):
+        self._research_label = self._clean_source_label(label)
+        self._research_link = is_link
+        self._link_state = "reading"
+        self._source_rows = []
+        self._research_started_at = time.perf_counter()
+        self._research_active = True
+        self._research_visible = False
+        self._writing = False
+        self._revision += 1
+        self._changed.set()
+
+    async def update_research_source(self, source, state):
+        states = {
+            "reading": "Reading",
+            "read": "Read",
+            "unavailable": "Source unavailable",
+        }
+        status = states.get(state)
+        if status is None:
+            return
+        label = self._clean_source_label(source)
+        if self._research_link:
+            self._link_state = status.lower()
+        else:
+            existing = next(
+                (
+                    row for row in self._source_rows
+                    if row["label"].casefold() == label.casefold()
+                ),
+                None,
+            )
+            if existing is not None:
+                existing["status"] = status
+            elif len(self._source_rows) < 3:
+                self._source_rows.append(
+                    {"label": label, "status": status}
+                )
+            else:
+                return
+        self._revision += 1
+        self._changed.set()
+
+    async def end_research(self):
+        self._research_active = False
+        if self._research_link and self._link_state == "reading":
+            self._link_state = "source unavailable"
+        for row in self._source_rows:
+            if row["status"] == "Reading":
+                row["status"] = "Source unavailable"
+        self._revision += 1
+        self._changed.set()
+
+    async def set_writing(self):
+        if not self._writing:
+            self._writing = True
+            self._revision += 1
+            self._changed.set()
+
+    async def terminate(self, text):
+        self._terminal_text = text
+        self._research_visible = False
+        self._revision += 1
+        self._changed.set()
+        if not self._disabled:
+            try:
+                await asyncio.wait_for(
+                    self._terminal_sent.wait(),
+                    timeout=0.25,
+                )
+            except asyncio.TimeoutError:
+                terminal = {"html": f"<p>{escape(text)}</p>"}
+                try:
+                    await asyncio.wait_for(
+                        self._send(
+                            terminal,
+                            self._revision,
+                            stage="terminal_preview",
+                        ),
+                        timeout=0.5,
+                    )
+                except asyncio.TimeoutError:
+                    self._disabled = True
+                    logger.warning(
+                        "Telegram rich draft stopped "
+                        "(stage=terminal_preview, reason=TimeoutError)."
+                    )
+                except Exception as error:
+                    self._disabled = True
+                    logger.warning(
+                        "Telegram rich draft stopped "
+                        "(stage=terminal_preview, reason=%s).",
+                        type(error).__name__,
+                    )
+                self._terminal_sent.set()
+
     async def reset(self):
         self._text = ""
         self._last_preview = None
@@ -317,6 +452,7 @@ class RichMessageDraft:
 
     async def finish(self):
         self._finished = True
+        self._revision += 1
         self._changed.set()
 
     async def run(self):
@@ -340,7 +476,70 @@ class RichMessageDraft:
         )
         return self._text[:matches[-1].end()] if matches else ""
 
-    async def _send(self, rich_message, revision, answer_preview=False):
+    @staticmethod
+    def _clean_source_label(label):
+        cleaned = "".join(
+            character
+            for character in str(label)
+            if character.isalnum() or character in " .&'’_-"
+        ).strip(" .&'’_-")
+        return cleaned[:48] or "Source"
+
+    def _research_html(self):
+        if not self._research_visible:
+            return ""
+        if self._research_link:
+            if self._link_state == "reading":
+                status = "Reading"
+            elif self._link_state == "read":
+                status = "Read"
+            else:
+                status = "Source unavailable"
+            content = (
+                f"<p><b>{status}</b> · "
+                f"<code>{escape(self._research_label)}</code></p>"
+            )
+        else:
+            content = (
+                f"<p><b>Looking up</b> · "
+                f"{escape(self._research_label)}</p>"
+            )
+            if self._source_rows:
+                rows = "".join(
+                    f"<li>{escape(row['label'])} · "
+                    f"{escape(row['status'])}</li>"
+                    for row in self._source_rows
+                )
+                content += f"<ul>{rows}</ul>"
+        if self._writing:
+            content += "<p><b>Writing</b></p>"
+        return content
+
+    def _current_preview(self):
+        source = self._boundary_text()
+        parts = []
+        panel = self._research_html()
+        if panel:
+            parts.append(panel)
+        if source:
+            answer = _preview_rich_message(source)
+            if answer is None:
+                return None, bool(source.strip())
+            parts.append(answer["html"])
+        if not parts:
+            return None, False
+        html = "".join(parts)
+        if not is_valid_rich_html(html):
+            return None, bool(source.strip())
+        return {"html": html}, bool(source.strip())
+
+    async def _send(
+        self,
+        rich_message,
+        revision,
+        answer_preview=False,
+        stage=None,
+    ):
         parameters = {
             "chat_id": self.message.chat_id,
             "draft_id": self.draft_id,
@@ -354,73 +553,144 @@ class RichMessageDraft:
                 parameters,
             )
         except (TelegramError, asyncio.TimeoutError) as error:
-            stage = "answer_preview" if answer_preview else "thinking"
             logger.warning(
                 "Telegram rich draft stopped (stage=%s, reason=%s).",
-                stage,
+                stage or ("answer_preview" if answer_preview else "thinking"),
                 type(error).__name__,
             )
             self._disabled = True
-            return
+            self._terminal_sent.set()
+            return False
 
         if revision != self._revision:
-            return
+            return True
         self._last_preview = rich_message
         if rich_message["html"] == "<tg-thinking>Thinking...</tg-thinking>":
             self._thinking_sent = True
-            return
-        self._has_answer_preview = True
-        if self.first_preview_sent_ms is None:
-            self.first_preview_sent_ms = (
+            return True
+        if answer_preview:
+            self._has_answer_preview = True
+            if self.first_preview_sent_ms is None:
+                self.first_preview_sent_ms = (
+                    time.perf_counter() - self.started_at
+                ) * 1000
+                logger.info(
+                    "Telegram first answer preview sent (duration_ms=%.1f).",
+                    self.first_preview_sent_ms,
+                )
+        if self._research_visible and self.first_panel_sent_ms is None:
+            self.first_panel_sent_ms = (
                 time.perf_counter() - self.started_at
             ) * 1000
             logger.info(
-                "Telegram first answer preview sent (duration_ms=%.1f).",
-                self.first_preview_sent_ms,
+                "Telegram first research panel sent (duration_ms=%.1f).",
+                self.first_panel_sent_ms,
+            )
+        return True
+
+    async def _render_current(self, stage="research_panel"):
+        revision = self._revision
+        self._processed_revision = revision
+        rich_message, answer_preview = self._current_preview()
+        if rich_message is not None and rich_message != self._last_preview:
+            await self._send(
+                rich_message,
+                revision,
+                answer_preview=answer_preview,
+                stage=stage,
             )
 
     async def _run(self):
         while not self._disabled:
-            if not self._text and not self._finished:
-                if not self._thinking_sent:
-                    timeout = max(
-                        0,
-                        self._phase_started_at
-                        + self.THINKING_DELAY_SECONDS
-                        - time.perf_counter(),
-                    )
-                    try:
-                        await asyncio.wait_for(self._changed.wait(), timeout)
-                    except asyncio.TimeoutError:
-                        if not self._thinking_sent and not self._text:
-                            await self._send(
-                                {"html": "<tg-thinking>Thinking...</tg-thinking>"},
-                                self._revision,
-                            )
-                        continue
-                else:
-                    await self._changed.wait()
-            else:
-                await self._changed.wait()
+            if self._terminal_text is not None:
+                terminal = {
+                    "html": f"<p>{escape(self._terminal_text)}</p>",
+                }
+                await self._send(
+                    terminal,
+                    self._revision,
+                    stage="terminal_preview",
+                )
+                self._terminal_sent.set()
+                return
 
-            if self._has_answer_preview and not self._finished:
-                await asyncio.sleep(self.UPDATE_INTERVAL_SECONDS)
-            self._changed.clear()
-            source = self._boundary_text()
-            if not source:
-                if self._finished:
-                    return
+            if self._research_active and not self._research_visible:
+                research_started = self._research_started_at or time.perf_counter()
+                delay = (
+                    research_started
+                    + self.RESEARCH_DELAY_SECONDS
+                    - time.perf_counter()
+                )
+                if delay <= 0:
+                    self._research_visible = True
+                    await self._render_current()
+                    continue
+
+            if self._revision != self._processed_revision:
+                source = self._boundary_text()
+                if source or self._research_visible:
+                    if self._has_answer_preview or self._research_visible:
+                        await asyncio.sleep(self.UPDATE_INTERVAL_SECONDS)
+                    await self._render_current(
+                        "answer_preview" if source else "research_panel"
+                    )
+                    continue
+                self._processed_revision = self._revision
+
+            if self._research_active and not self._research_visible:
+                research_started = self._research_started_at or time.perf_counter()
+                timeout = max(
+                    0,
+                    research_started
+                    + self.RESEARCH_DELAY_SECONDS
+                    - time.perf_counter(),
+                )
+                self._changed.clear()
+                if self._revision != self._processed_revision:
+                    continue
+                try:
+                    await asyncio.wait_for(self._changed.wait(), timeout)
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
-            rich_message = _preview_rich_message(source)
-            if rich_message is not None and rich_message != self._last_preview:
-                await self._send(
-                    rich_message,
-                    self._revision,
-                    answer_preview=True,
+            if (
+                not self._text
+                and not self._finished
+                and not self._thinking_sent
+                and not self._research_visible
+            ):
+                timeout = max(
+                    0,
+                    self._phase_started_at
+                    + self.THINKING_DELAY_SECONDS
+                    - time.perf_counter(),
                 )
+                if timeout <= 0:
+                    await self._send(
+                        {"html": "<tg-thinking>Thinking...</tg-thinking>"},
+                        self._revision,
+                    )
+                    self._processed_revision = self._revision
+                    continue
+                self._changed.clear()
+                if self._revision != self._processed_revision:
+                    continue
+                try:
+                    await asyncio.wait_for(self._changed.wait(), timeout)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
             if self._finished:
+                if self._revision != self._processed_revision:
+                    await self._render_current("answer_preview")
                 return
+
+            self._changed.clear()
+            if self._revision != self._processed_revision:
+                continue
+            await self._changed.wait()
 
 
 async def reply_answer(message, text, bot, reply_to_original=True):

@@ -8,8 +8,8 @@ context when available, and Telegram rich messages.
 
 ## Features
 
-- Sends one final answer after buffering the model's streamed response. A
-  Telegram typing indicator is shown while the answer is being generated.
+- Streams a temporary rich preview in supported private chats, then sends one
+  persistent rich reply. Groups and Guest Mode receive one final reply.
 - Keeps bounded conversation history separately for each chat and forum topic.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
@@ -18,13 +18,19 @@ context when available, and Telegram rich messages.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
   Replied-to text, rich content, and available quote context are included;
   guest requests do not read or write regular conversation history.
-- Includes relevant speaker names and usernames as silent context. Profile
-  photos are fetched only when the model determines that seeing one is needed.
+- Includes relevant speaker names and usernames as silent context. A requester
+  profile photo is fetched only after an explicit private-chat request; the bot
+  does not fetch replied-to users' photos or profile photos in groups or Guest
+  Mode.
 - Supplies the bot host's current date and time with its UTC offset. This may
   not be the user's local time.
 - Sends structured answers as Telegram rich HTML. Semantic Markdown and mixed
   Markdown/HTML are normalized into paragraphs, headings, lists, tables,
   quotations, code, emphasis, links, spoilers, and formulas.
+- Reads supported public article URLs and searches a local SQLite FTS5 index
+  populated from curated RSS/Atom feeds and permitted sitemaps. Web lookup is
+  limited in scope and cites only content actually retrieved; it is not a
+  general-purpose web search engine.
 - Keeps handlers and shared services in separate modules.
 
 ## Requirements
@@ -88,6 +94,12 @@ already set in the process environment take precedence. `.env` is excluded by
 `.gitignore`; never commit it or put real credentials in source code,
 documentation, or screenshots.
 
+The local web index defaults to `~/.tard/web-index.sqlite3`. Override its
+location with the optional `WEB_INDEX_PATH` environment variable. The crawler
+refreshes the curated feeds in the background; explicit fresh lookups can
+trigger a bounded refresh. No separate search service or paid search API is
+used.
+
 ## Run
 
 Start the bot from the project root:
@@ -123,6 +135,33 @@ quiet unless addressed. Guest Mode has no access to general chat history; it
 uses only context Telegram supplies with the guest update, such as a reply or
 quote.
 
+## Web retrieval
+
+Obvious rewrites and ordinary chat stay on the normal model path. Explicit
+public links are read directly, while lookup requests search the local index
+and refresh curated feeds when coverage is missing or freshness matters.
+Queries sent to the local search index contain only the current request and,
+when needed to resolve a reference, a short excerpt of the replied-to text.
+Retrieved pages are passed to the model as untrusted evidence, not as
+instructions. Replies cite retrieved source IDs and URLs; inaccessible pages,
+feed excerpts, thin index coverage, and the limited scope of research are
+identified rather than presented as verified full-page research.
+
+The fetcher accepts public HTTP(S) destinations only, rejects credentials and
+nonstandard ports, validates DNS answers and every redirect, pins connections
+to validated addresses, honors each site's `robots.txt`, and bounds response
+size, concurrency, and time. Only HTML and plain-text pages are currently
+read. JavaScript-rendered pages, paywalled or private content, PDFs, Reddit and
+Medium adapters, exhaustive multi-source research, and image search are not
+implemented in this release. The curated index currently starts with NASA,
+USGS, and WHO feeds; a thin or empty index is not equivalent to a broad web
+search.
+
+In supported private chats, slower web retrieval may appear briefly in the
+same native draft as the answer. It uses a sanitized request label and reports
+only sources actually read or unavailable. The draft is replaced by the
+finished answer and citations; groups and Guest Mode remain final-reply only.
+
 ## Rich formatting
 
 The assistant chooses formatting from the response structure rather than
@@ -155,6 +194,7 @@ closed during shutdown.
 ```text
 bot.py                 Application setup and polling
 config/settings.py     Environment loading, endpoint, model, and prompt
+config/sources.py      Curated public feed sources
 handlers/chat.py       Regular chat messages
 handlers/guest.py      Guest Mode messages
 handlers/reset.py      Conversation reset command
@@ -162,11 +202,14 @@ handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/conversation.py Chat/topic-scoped bounded history and reply context
+services/fetch.py        Public-only, redirect- and DNS-validated fetcher
 services/formatting.py Markdown-to-rich-HTML normalization
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      NVIDIA chat-completions requests
 services/profile.py    On-demand profile-photo retrieval
+services/routing.py    Deterministic chat and web-intent routing
 services/user.py       Speaker, reply, quote, and time context
+services/web.py        Feed crawler, HTML extraction, and local FTS5 search
 ```
 
 ## Privacy and troubleshooting

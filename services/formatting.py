@@ -11,7 +11,7 @@ _INLINE_PATTERN = re.compile(
     r"u|ul)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
     r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
-    r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
+    r"|(?P<spoiler>\|\|(?P<spoiler_text>[\s\S]+?)\|\|)"
     r"|(?P<mark>==(?P<mark_text>.+?)==)"
     r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
     r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
@@ -43,11 +43,29 @@ def _safe_link(url):
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
 
 
+def _escape_inline_text(text):
+    return escape(text).replace("\n", "<br/>")
+
+
 def _inline(text):
+    masked = _mask_code_for_links(text)
+    spoiler_markers = [
+        match.start() for match in re.finditer(r"\|\|", masked)
+    ]
+    if len(spoiler_markers) % 2:
+        # An unmatched delimiter is ambiguous; fail closed for this inline block.
+        safe_text = []
+        position = 0
+        for marker in spoiler_markers:
+            safe_text.append(text[position:marker])
+            position = marker + 2
+        safe_text.append(text[position:])
+        return f"<tg-spoiler>{_inline(''.join(safe_text))}</tg-spoiler>"
+
     output = []
     position = 0
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(escape(text[position:match.start()]))
+        output.append(_escape_inline_text(text[position:match.start()]))
         groups = match.groupdict()
 
         if groups["code"] is not None:
@@ -84,7 +102,7 @@ def _inline(text):
 
         position = match.end()
 
-    output.append(escape(text[position:]))
+    output.append(_escape_inline_text(text[position:]))
     return "".join(output)
 
 
@@ -234,7 +252,7 @@ def _render_markdown(text, streaming=False):
                 )
                 index += 1
             blocks.append(
-                f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
+                f"<blockquote>{_inline(chr(10).join(quote_lines))}"
                 "</blockquote>"
             )
             continue
@@ -259,7 +277,7 @@ def _render_markdown(text, streaming=False):
         ):
             paragraph.append(lines[index])
             index += 1
-        rendered_paragraph = "<br/>".join(_inline(item) for item in paragraph)
+        rendered_paragraph = _inline("\n".join(paragraph))
         if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
             blocks.append(rendered_paragraph)
         else:

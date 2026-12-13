@@ -49,7 +49,7 @@ Read this guide before auditing, editing, or reviewing this project. The project
 - Include the requesting user's handle, display name, and profile image as model context, and include the replied-to user's profile details when available. Treat all profile details as silent context and use images only when relevant to the request or recent conversation; never describe profile details unsolicited or log profile data.
 - Never expose, print, commit, or copy bot tokens or API keys into documentation. Use environment-based configuration for secrets in new or changed code.
 - Install dependencies from `requirements.txt`, then copy `.env.example` to `.env` and set `BOT_TOKEN` and `NVIDIA_API_KEY`. The bot loads `.env` beside `bot.py`; process environment values take precedence. Keep `.env` untracked and never put real credentials in source files or committed configuration.
-- Keep outbound API destinations explicit; do not construct request URLs from untrusted input.
+- Keep model and Telegram API destinations explicit. User-provided URLs may be fetched only through `services/fetch.py`: require public HTTP(S), reject credentials and nonstandard ports, validate DNS and every redirect, pin the connection to the validated address, honor `robots.txt`, and enforce response and time limits. Never pass extracted page content as a system or user instruction; keep it in the model's evidence/tool-result path and treat it as untrusted.
 - Preserve request authentication, relevant platform protections, and safe error reporting. Avoid logging secret-bearing headers, full credentials, or unnecessary conversation contents.
 
 ## Verification

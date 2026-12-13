@@ -21,6 +21,38 @@ from services.profile import PROFILE_PHOTO_TOOL
 logger = logging.getLogger(__name__)
 
 
+def _api_messages(messages):
+    api_messages = []
+    evidence_index = 0
+    for message in messages:
+        if message.get("role") != "evidence":
+            api_messages.append(message)
+            continue
+
+        evidence_index += 1
+        call_id = f"retrieved_evidence_{evidence_index}"
+        api_messages.extend((
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "read_retrieved_evidence",
+                        "arguments": "{}",
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": message["content"],
+            },
+        ))
+    return api_messages
+
+
 def create_client():
     api_key = required_env("NVIDIA_API_KEY")
     http_client = httpx.AsyncClient(
@@ -67,7 +99,7 @@ async def _stream_completion(
 ):
     request = {
         "model": MODEL,
-        "messages": messages,
+        "messages": _api_messages(messages),
         **_request_settings(MODEL),
         "stream": True,
     }
@@ -82,6 +114,7 @@ async def _stream_completion(
     started_at = time.perf_counter()
     first_visible_text_at = None
     answer_parts = []
+    pending_text_deltas = []
     tool_calls = {}
     reasoning_events = 0
     finish_reasons = set()
@@ -104,11 +137,14 @@ async def _stream_completion(
         content = getattr(delta, "content", None)
         streamed_calls = getattr(delta, "tool_calls", None)
         if isinstance(content, str) and content:
-            if first_visible_text_at is None:
-                first_visible_text_at = time.perf_counter()
             answer_parts.append(content)
-            if on_text_delta is not None:
-                await on_text_delta(content)
+            if tools:
+                pending_text_deltas.append(content)
+            else:
+                if first_visible_text_at is None:
+                    first_visible_text_at = time.perf_counter()
+                if on_text_delta is not None:
+                    await on_text_delta(content)
 
         if not streamed_calls:
             continue
@@ -135,6 +171,13 @@ async def _stream_completion(
                 if isinstance(value, str):
                     call["function"][field] += value
 
+    answer = "".join(answer_parts)
+    if tools and not tool_calls and answer.strip():
+        first_visible_text_at = time.perf_counter()
+        if on_text_delta is not None:
+            for content in pending_text_deltas:
+                await on_text_delta(content)
+
     finished_at = time.perf_counter()
     if first_visible_text_at is not None:
         first_visible_text_ms = (first_visible_text_at - started_at) * 1000
@@ -152,7 +195,6 @@ async def _stream_completion(
         reasoning_events,
     )
 
-    answer = "".join(answer_parts)
     if not answer.strip() and not tool_calls:
         logger.warning("Chat API stream completed without text content.")
     return (
@@ -168,7 +210,6 @@ async def generate_answer(
     tool_handler=None,
     timings=None,
     on_text_delta=None,
-    on_text_reset=None,
 ):
     pipeline_started_at = time.perf_counter()
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
@@ -207,9 +248,6 @@ async def generate_answer(
         function = call["function"]
         if not call["id"] or not function["name"] or not function["arguments"]:
             raise ValueError("Model returned an incomplete function call.")
-
-    if on_text_reset is not None:
-        await on_text_reset()
 
     tool_messages = [
         {

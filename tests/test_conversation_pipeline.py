@@ -165,6 +165,41 @@ class FormattingTests(unittest.TestCase):
             "Spoiler",
         )
 
+    def test_multiline_and_unfinished_spoilers_stay_hidden(self):
+        source = "Visible ||hidden\nstill hidden|| afterwards"
+        rendered = format_answer(source)
+        preview = _preview_rich_message(source)
+        unfinished = format_answer("Visible ||unfinished\nsecret")
+        list_spoiler = format_answer(
+            "- Visible ||hidden\n- still hidden|| afterwards"
+        )
+
+        self.assertIn(
+            "<tg-spoiler>hidden<br/>still hidden</tg-spoiler>",
+            rendered,
+        )
+        self.assertEqual(preview["html"], rendered)
+        self.assertNotIn("hidden", plain_text(rendered))
+        for boundary in range(1, len(source) + 1):
+            partial = _preview_rich_message(source[:boundary])
+            if partial is not None:
+                self.assertNotIn(
+                    "hidden",
+                    plain_text(partial["html"]),
+                    f"Unmasked spoiler at chunk boundary {boundary}.",
+                )
+        self.assertIn("<tg-spoiler>", unfinished)
+        self.assertNotIn("unfinished", plain_text(unfinished))
+        self.assertNotIn("hidden", plain_text(list_spoiler))
+        self.assertNotIn(
+            "secret",
+            plain_text("Visible ||unfinished\nsecret"),
+        )
+        self.assertEqual(
+            plain_text("<pre><code>literal || tokens</code></pre>"),
+            "literal || tokens",
+        )
+
     def test_streaming_formatter_handles_partial_syntax_safely(self):
         examples = (
             "**bold text**",
@@ -458,6 +493,205 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         failed_history = failed_context.chat_data["conversation_histories"][(7, 12)]
         self.assertEqual(failed_history, [])
 
+    async def test_web_lookup_uses_separate_evidence_and_keeps_history_clean(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        web_service = SimpleNamespace(
+            retrieve=AsyncMock(return_value=SimpleNamespace(
+                documents=(object(),),
+                evidence_message=lambda: "retrieved page evidence",
+            )),
+        )
+        context.application.bot_data["web_service"] = web_service
+        update = self.make_update("What is the latest launch schedule?")
+        observed = {}
+
+        async def generate(messages, client, **kwargs):
+            observed["messages"] = messages
+            return "The schedule is not confirmed."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await chat(update, context)
+
+        web_service.retrieve.assert_awaited_once()
+        self.assertEqual(observed["messages"][-1]["role"], "evidence")
+        self.assertEqual(
+            observed["messages"][-1]["content"],
+            "retrieved page evidence",
+        )
+        history = context.chat_data["conversation_histories"][(7, 12)]
+        self.assertEqual(len(history), 1)
+        self.assertNotIn(
+            "retrieved page evidence",
+            history[0]["user"]["content"],
+        )
+
+    async def test_research_panel_uses_real_events_and_is_not_persisted(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        context.application.bot_data["web_service"] = SimpleNamespace()
+        update = self.make_update("What is the latest football result?")
+        retrieval_state = {}
+        panel_started = asyncio.Event()
+        original_request = bot.do_api_request
+
+        async def capture_panel(endpoint, parameters):
+            await original_request(endpoint, parameters)
+            if (
+                endpoint == "sendRichMessageDraft"
+                and "FC Barcelona · Reading"
+                in parameters["rich_message"]["html"]
+            ):
+                panel_started.set()
+
+        bot.do_api_request = capture_panel
+
+        async def retrieve(route, on_event=None):
+            retrieval_state["kind"] = route.kind
+            retrieval_state["callback"] = on_event is not None
+            if on_event is None:
+                return SimpleNamespace(
+                    documents=(),
+                    evidence_message=lambda: "no sources",
+                )
+            await on_event("reading", "FC Barcelona")
+            await asyncio.wait_for(panel_started.wait(), timeout=1)
+            await on_event("read", "FC Barcelona")
+            for source in ("La Liga", "UEFA", "Hidden fourth source"):
+                await on_event("reading", source)
+            return SimpleNamespace(
+                documents=(object(),),
+                evidence_message=lambda: "retrieved evidence",
+            )
+
+        context.application.bot_data["web_service"].retrieve = retrieve
+
+        async def generate(messages, client, **kwargs):
+            await kwargs["on_text_delta"]("Barcelona won the match. ")
+            await asyncio.sleep(0.02)
+            return "Barcelona won the match, according to [S1]."
+
+        with (
+            patch.object(RichMessageDraft, "RESEARCH_DELAY_SECONDS", 0.005),
+            patch.object(RichMessageDraft, "UPDATE_INTERVAL_SECONDS", 0.002),
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await chat(update, context)
+
+        self.assertTrue(retrieval_state["callback"])
+        drafts = [
+            item for item in bot.rich_payloads
+            if item["endpoint"] == "sendRichMessageDraft"
+        ]
+        frames = [
+            item["parameters"]["rich_message"]["html"]
+            for item in drafts
+        ]
+        self.assertTrue(
+            any("FC Barcelona · Reading" in frame for frame in frames),
+            repr(frames),
+        )
+        self.assertTrue(any("FC Barcelona · Read" in frame for frame in frames))
+        self.assertTrue(any("<b>Writing</b>" in frame for frame in frames))
+        self.assertTrue(any("Barcelona won the match." in frame for frame in frames))
+        self.assertTrue(all(
+            frame.count("<li>") <= 3
+            for frame in frames
+        ))
+        self.assertFalse(any("Hidden fourth source" in frame for frame in frames))
+        self.assertEqual(
+            len({
+                item["parameters"]["draft_id"]
+                for item in drafts
+            }),
+            1,
+        )
+        final = [
+            item for item in bot.rich_payloads
+            if item["endpoint"] == "sendRichMessage"
+        ]
+        self.assertEqual(len(final), 1)
+        final_html = final[0]["parameters"]["rich_message"]["html"]
+        self.assertNotIn("Looking up", final_html)
+        self.assertNotIn("FC Barcelona", final_html)
+        self.assertNotIn("Writing", final_html)
+        history = context.chat_data["conversation_histories"][(7, 12)]
+        self.assertEqual(
+            history[0]["assistant"]["content"],
+            "Barcelona won the match, according to [S1].",
+        )
+        self.assertEqual(update.message.replies, [])
+
+    async def test_fast_research_skips_the_panel(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        context.application.bot_data["web_service"] = SimpleNamespace(
+            retrieve=AsyncMock(return_value=SimpleNamespace(
+                documents=(),
+                evidence_message=lambda: "no sources",
+            )),
+        )
+        update = self.make_update("What is the latest weather update?")
+
+        with (
+            patch.object(RichMessageDraft, "RESEARCH_DELAY_SECONDS", 0.05),
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="A quick answer.")),
+        ):
+            await chat(update, context)
+
+        self.assertFalse(any(
+            item["endpoint"] == "sendRichMessageDraft"
+            for item in bot.rich_payloads
+        ))
+
+    async def test_cancelled_research_replaces_the_draft_with_terminal_text(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        context.application.bot_data["web_service"] = SimpleNamespace()
+        update = self.make_update("What is the latest football result?")
+        waiting = asyncio.Event()
+
+        async def retrieve(route, on_event=None):
+            await on_event("reading", "FC Barcelona")
+            waiting.set()
+            await asyncio.Future()
+
+        context.application.bot_data["web_service"].retrieve = retrieve
+        task = None
+
+        with (
+            patch.object(RichMessageDraft, "RESEARCH_DELAY_SECONDS", 0.005),
+            patch.object(RichMessageDraft, "UPDATE_INTERVAL_SECONDS", 0.002),
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="unused")),
+        ):
+            task = asyncio.create_task(chat(update, context))
+            await asyncio.wait_for(waiting.wait(), timeout=1)
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        drafts = [
+            item["parameters"]["rich_message"]["html"]
+            for item in bot.rich_payloads
+            if item["endpoint"] == "sendRichMessageDraft"
+        ]
+        self.assertTrue(any("Research cancelled." in frame for frame in drafts))
+        self.assertFalse(any(
+            item["endpoint"] == "sendRichMessage"
+            for item in bot.rich_payloads
+        ))
+
     async def test_same_scope_requests_are_serialized(self):
         bot = self.SendingBot()
         context = self.make_context(bot)
@@ -471,7 +705,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
-            on_text_reset=None,
         ):
             observed_messages.append(messages)
             await asyncio.sleep(0.01)
@@ -505,7 +738,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
-            on_text_reset=None,
         ):
             await on_text_delta("Hello ")
             await asyncio.sleep(0.01)
@@ -564,7 +796,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
-            on_text_reset=None,
         ):
             await on_text_delta("A partial answer.")
             return "The final answer."
@@ -607,7 +838,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
-            on_text_reset=None,
         ):
             await on_text_delta("A partial answer. ")
             await draft_attempted.wait()
@@ -650,7 +880,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             tool_handler=None,
             timings=None,
             on_text_delta=None,
-            on_text_reset=None,
         ):
             await on_text_delta("Answer ")
             await draft_started.wait()
@@ -669,25 +898,51 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             ["sendRichMessage"],
         )
 
-    async def test_tool_follow_up_resets_discarded_draft_text(self):
+    async def test_stalled_typing_does_not_delay_final_delivery(self):
+        typing_started = asyncio.Event()
+        typing_cancelled = asyncio.Event()
         bot = self.SendingBot()
         context = self.make_context(bot)
-        update = self.make_update("take a look")
+        update = self.make_update("hello")
 
-        async def generate(
-            messages,
-            client,
-            tool_handler=None,
-            timings=None,
-            on_text_delta=None,
-            on_text_reset=None,
+        async def stalled_typing(*args, **kwargs):
+            typing_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                typing_cancelled.set()
+
+        async def generate(*args, **kwargs):
+            await typing_started.wait()
+            return "Final answer."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch(
+                "handlers.chat._show_typing",
+                side_effect=stalled_typing,
+            ),
+            patch("handlers.chat.generate_answer", side_effect=generate),
         ):
-            await on_text_delta("Discarded first pass. ")
-            await asyncio.sleep(0.01)
-            await on_text_reset()
-            await on_text_delta("Final follow-up. ")
-            await asyncio.sleep(0.4)
-            return "Final follow-up."
+            await asyncio.wait_for(chat(update, context), timeout=0.2)
+
+        await asyncio.sleep(0)
+        self.assertTrue(typing_cancelled.is_set())
+        self.assertEqual(
+            [call["endpoint"] for call in bot.rich_payloads],
+            ["sendRichMessage"],
+        )
+
+    async def test_group_does_not_offer_profile_photo_tool(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        update = self.make_update("What is in my photo?")
+        update.effective_chat.type = ChatType.GROUP
+        received_tool_handlers = []
+
+        async def generate(messages, client, tool_handler=None, **kwargs):
+            received_tool_handlers.append(tool_handler)
+            return "Text answer."
 
         with (
             patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
@@ -696,17 +951,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         ):
             await chat(update, context)
 
-        drafts = [
-            call for call in bot.rich_payloads
-            if call["endpoint"] == "sendRichMessageDraft"
-        ]
-        self.assertGreaterEqual(len(drafts), 2)
-        final_draft_html = drafts[-1]["parameters"]["rich_message"]["html"]
-        self.assertEqual(
-            plain_text(final_draft_html).strip(),
-            "Final follow-up.",
-        )
-        self.assertNotIn("Discarded first pass", final_draft_html)
+        self.assertEqual(received_tool_handlers, [None])
 
     async def test_partial_delivery_failure_does_not_commit_history(self):
         class FailSecondSendBot(self.SendingBot):
@@ -729,7 +974,8 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         ):
             await chat(update, context)
 
-        self.assertEqual(len(bot.rich_payloads), 2)
+        self.assertEqual(len(bot.rich_payloads), 3)
+        self.assertIn("draft_id", bot.rich_payloads[-1])
         self.assertEqual(
             context.chat_data["conversation_histories"][(7, 12)],
             [],
@@ -740,6 +986,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
     class StreamResponse:
         def __init__(self, events):
             self.events = events
+            self.completed = False
 
         def __aiter__(self):
             return self._iterate()
@@ -747,6 +994,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         async def _iterate(self):
             for event in self.events:
                 yield objectify(event)
+            self.completed = True
 
     class StreamClient:
         def __init__(self, events):
@@ -754,12 +1002,15 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                 events if events and isinstance(events[0], list) else [events]
             )
             self.payloads = []
+            self.responses = []
             self.chat = SimpleNamespace(completions=self)
 
         async def create(self, **payload):
             self.payloads.append(payload)
             index = min(len(self.payloads) - 1, len(self.event_batches) - 1)
-            return ModelTests.StreamResponse(self.event_batches[index])
+            response = ModelTests.StreamResponse(self.event_batches[index])
+            self.responses.append(response)
+            return response
 
     async def test_client_uses_nvidia_base_url_and_environment_key(self):
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
@@ -841,30 +1092,46 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             ],
         ])
         deltas = []
-        resets = []
         tool_handler = AsyncMock(return_value={"content": "tool result"})
 
         async def capture(text):
             deltas.append(text)
-
-        async def reset():
-            resets.append(len(deltas))
 
         answer = await generate_answer(
             [{"role": "user", "content": "question"}],
             client,
             tool_handler=tool_handler,
             on_text_delta=capture,
-            on_text_reset=reset,
         )
 
         self.assertEqual(answer, "Actual answer.")
         self.assertEqual(
             deltas,
-            ["Discarded first pass. ", "Actual answer."],
+            ["Actual answer."],
         )
-        self.assertEqual(resets, [1])
         tool_handler.assert_awaited_once()
+
+    async def test_tool_enabled_answer_flushes_after_route_is_known(self):
+        client = self.StreamClient([
+            {"choices": [{"delta": {"content": "Visible "}}]},
+            {"choices": [{"delta": {"content": "answer."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ])
+        deltas = []
+
+        async def capture(text):
+            self.assertTrue(client.responses[0].completed)
+            deltas.append(text)
+
+        answer = await generate_answer(
+            [{"role": "user", "content": "Analyze my photo."}],
+            client,
+            tool_handler=AsyncMock(),
+            on_text_delta=capture,
+        )
+
+        self.assertEqual(answer, "Visible answer.")
+        self.assertEqual(deltas, ["Visible ", "answer."])
 
     async def test_openai_sdk_stream_sends_nvidia_parameters(self):
         captured_requests = []
@@ -1040,6 +1307,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=18),
             effective_message=FakeMessage("what is in my photo?"),
+            effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
             guest_message=None,
         )
 
@@ -1075,6 +1343,79 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             if message["role"] == "tool"
         ]
         self.assertIn("No requester profile photo", tool_messages[0]["content"])
+
+    async def test_profile_photo_consent_and_target_are_enforced(self):
+        from services.profile import (
+            execute_profile_photo_tool,
+            requester_photo_consent,
+        )
+
+        private_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=18),
+            effective_message=FakeMessage("What is in my photo?"),
+            effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
+            guest_message=None,
+        )
+        group_update = SimpleNamespace(
+            effective_user=private_update.effective_user,
+            effective_message=FakeMessage("What is in my photo?"),
+            effective_chat=SimpleNamespace(type=ChatType.GROUP),
+            guest_message=None,
+        )
+        guest_update = SimpleNamespace(
+            effective_user=private_update.effective_user,
+            effective_message=None,
+            effective_chat=SimpleNamespace(type=ChatType.GROUP),
+            guest_message=FakeMessage("What is in my photo?"),
+        )
+        self.assertTrue(requester_photo_consent(private_update))
+        self.assertFalse(requester_photo_consent(group_update))
+        self.assertFalse(requester_photo_consent(guest_update))
+        self.assertFalse(requester_photo_consent(
+            SimpleNamespace(
+                effective_user=private_update.effective_user,
+                effective_message=FakeMessage("Tell me about this person."),
+                effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
+                guest_message=None,
+            )
+        ))
+        self.assertFalse(requester_photo_consent(
+            SimpleNamespace(
+                effective_user=private_update.effective_user,
+                effective_message=FakeMessage("Do not analyze my photo."),
+                effective_chat=SimpleNamespace(type=ChatType.PRIVATE),
+                guest_message=None,
+            )
+        ))
+
+        photo_bot = SimpleNamespace(
+            get_user_profile_photos=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=photo_bot)
+        result = await execute_profile_photo_tool(
+            {
+                "name": "get_profile_photo",
+                "arguments": '{"target":"replied_to"}',
+            },
+            private_update,
+            context,
+        )
+        self.assertIn("Only the requesting user", result["content"])
+        photo_bot.get_user_profile_photos.assert_not_awaited()
+        for update in (group_update, guest_update):
+            result = await execute_profile_photo_tool(
+                {
+                    "name": "get_profile_photo",
+                    "arguments": '{"target":"requester"}',
+                },
+                update,
+                context,
+            )
+            self.assertIn(
+                "explicit request in a private chat",
+                result["content"],
+            )
+        photo_bot.get_user_profile_photos.assert_not_awaited()
 
     async def test_tool_call_delta_does_not_count_as_first_answer_text(self):
         client = self.StreamClient([[
@@ -1304,7 +1645,8 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             client.payloads[0]["messages"][1]["content"],
         )
         self.assertIn(
-            "Latest message from Alex:\nWhat is 6 times 7?",
+            "Latest message from Alex:\n"
+            "(The latest message only mentions the bot.)",
             client.payloads[0]["messages"][1]["content"],
         )
         call = self.request.calls[-1]
@@ -1319,6 +1661,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             if request_call["url"].endswith("/answerGuestQuery")
         ]), 1)
         self.assertEqual(context.chat_data, {})
+        self.assertNotIn("tools", client.payloads[0])
 
     async def test_direct_group_guest_mention_uses_guest_answer_api(self):
         client = ModelTests.StreamClient([
@@ -1553,7 +1896,11 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 raise BadRequest("rejected")
 
         bot = RejectingBot()
-        await send_answer(message, "One ||spoiler secret|| answer.", bot)
+        await send_answer(
+            message,
+            "One ||spoiler\nsecret|| answer.",
+            bot,
+        )
         self.assertEqual(bot.rich_calls, 1)
         self.assertEqual(len(message.replies), 1)
         self.assertNotIn("spoiler secret", message.replies[0])
