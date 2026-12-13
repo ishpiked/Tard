@@ -65,24 +65,23 @@ BOT_TOKEN=your_telegram_bot_token
 NVIDIA_API_KEY=your_nvidia_api_key
 ```
 
-The model and generation settings below are optional. These defaults use
-Nemotron Ultra with thinking enabled and a 4,096-token output ceiling:
+The model and generation settings below are optional. By default, Tard uses
+Step 5 Preview with thinking enabled and a 4,096-token output ceiling:
 
 ```dotenv
-NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_MODEL=stepfun-ai/step-5-preview
 NVIDIA_TEMPERATURE=1
 NVIDIA_TOP_P=0.95
 NVIDIA_MAX_TOKENS=4096
 NVIDIA_ENABLE_THINKING=true
 ```
 
-`NVIDIA_MODEL` can also be set to `stepfun-ai/step-5-preview`. Step 5 Preview
-does not support disabling reasoning; setting `NVIDIA_ENABLE_THINKING=false`
-with that model is rejected explicitly. Nemotron supports either value. Increase
-`NVIDIA_MAX_TOKENS` if the bot's workload needs longer output, or disable
-thinking for a lower-latency Nemotron configuration. These settings apply to
-the whole bot process; the bot does not classify messages or make an extra
-model call to choose them per request.
+Set `NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b` to use Nemotron Ultra
+instead. The same generation settings apply to either configured model.
+Step 5 Preview requires thinking enabled, so setting
+`NVIDIA_ENABLE_THINKING=false` while using Step 5 is rejected during startup.
+The model is selected once from configuration; Tard does not route individual
+messages or make an extra model call to choose a model.
 
 Keep the real values private. The bot loads `.env` beside `bot.py`, and values
 already set in the process environment take precedence. `.env` is excluded by

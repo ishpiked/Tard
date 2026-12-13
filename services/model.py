@@ -11,6 +11,7 @@ from config.settings import (
     MAX_TOKENS,
     MODEL,
     NEMOTRON_MODEL,
+    STEP5_MODEL,
     TEMPERATURE,
     TOP_P,
     required_env,
@@ -34,10 +35,18 @@ def create_client():
     )
 
 
-async def _stream_completion(messages, client, tools=None):
-    request = {
-        "model": MODEL,
-        "messages": messages,
+def _request_settings(model):
+    if model == STEP5_MODEL:
+        return {
+            "temperature": TEMPERATURE,
+            "top_p": TOP_P,
+            "max_tokens": MAX_TOKENS,
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        }
+
+    settings = {
         "temperature": TEMPERATURE,
         "top_p": TOP_P,
         "max_tokens": MAX_TOKENS,
@@ -46,6 +55,19 @@ async def _stream_completion(messages, client, tools=None):
                 "enable_thinking": ENABLE_THINKING,
             },
         },
+    }
+    return settings
+
+
+async def _stream_completion(
+    messages,
+    client,
+    tools=None,
+):
+    request = {
+        "model": MODEL,
+        "messages": messages,
+        **_request_settings(MODEL),
         "stream": True,
     }
     if tools:

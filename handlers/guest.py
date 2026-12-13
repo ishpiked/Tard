@@ -145,11 +145,12 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            await user_message(update, context, request_text),
+        ]
         answer = await generate_answer(
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                await user_message(update, context, request_text),
-            ],
+            messages,
             context.application.bot_data["model_client"],
             tool_handler=lambda call: execute_profile_photo_tool(
                 call,

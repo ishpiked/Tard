@@ -50,7 +50,7 @@ def _bool_setting(name, default):
     raise ValueError(f"{name} must be true or false.")
 
 
-MODEL = os.environ.get("NVIDIA_MODEL", NEMOTRON_MODEL).strip()
+MODEL = os.environ.get("NVIDIA_MODEL", STEP5_MODEL).strip()
 TEMPERATURE = _float_setting("NVIDIA_TEMPERATURE", 1.0, 0.0, 2.0)
 TOP_P = _float_setting("NVIDIA_TOP_P", 0.95, 0.0, 1.0)
 MAX_TOKENS = _int_setting("NVIDIA_MAX_TOKENS", 4096, 1)

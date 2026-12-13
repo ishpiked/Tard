@@ -402,7 +402,12 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         second = self.make_update("follow up")
         observed_messages = []
 
-        async def generate(messages, client, tool_handler=None, timings=None):
+        async def generate(
+            messages,
+            client,
+            tool_handler=None,
+            timings=None,
+        ):
             observed_messages.append(messages)
             await asyncio.sleep(0.01)
             return f"answer {len(observed_messages)}"
@@ -525,7 +530,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                     "id": "chatcmpl-test",
                     "object": "chat.completion.chunk",
                     "created": 1,
-                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "model": "stepfun-ai/step-5-preview",
                     "choices": [{
                         "index": 0,
                         "delta": {"content": "SDK answer."},
@@ -536,7 +541,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                     "id": "chatcmpl-test",
                     "object": "chat.completion.chunk",
                     "created": 1,
-                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "model": "stepfun-ai/step-5-preview",
                     "choices": [{
                         "index": 0,
                         "delta": {},
@@ -564,10 +569,11 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             max_retries=0,
         )
         try:
-            answer = await generate_answer(
-                [{"role": "user", "content": "ssup"}],
-                client,
-            )
+            with patch("services.model.MODEL", "stepfun-ai/step-5-preview"):
+                answer = await generate_answer(
+                    [{"role": "user", "content": "ssup"}],
+                    client,
+                )
         finally:
             await client.close()
 
@@ -584,7 +590,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                 for key in ("model", "temperature", "top_p", "max_tokens", "stream")
             },
             {
-                "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                "model": "stepfun-ai/step-5-preview",
                 "temperature": TEMPERATURE,
                 "top_p": TOP_P,
                 "max_tokens": MAX_TOKENS,
@@ -619,6 +625,27 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             request["extra_body"]["chat_template_kwargs"],
             {"enable_thinking": False},
+        )
+
+    async def test_default_step_uses_requested_settings_and_supported_tools(self):
+        client = self.StreamClient([
+            {"choices": [{"delta": {"content": "Step answer."}}]},
+        ])
+        with patch("services.model.MODEL", "stepfun-ai/step-5-preview"):
+            await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                client,
+                tool_handler=AsyncMock(),
+            )
+        request = client.payloads[0]
+        self.assertEqual(request["model"], "stepfun-ai/step-5-preview")
+        self.assertEqual(request["temperature"], 1.0)
+        self.assertEqual(request["top_p"], 0.95)
+        self.assertEqual(request["max_tokens"], 4096)
+        self.assertTrue(request["tools"])
+        self.assertEqual(
+            request["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": True},
         )
 
     async def test_profile_photo_failure_does_not_break_text_response(self):
@@ -668,7 +695,13 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
 
         from services.profile import execute_profile_photo_tool
 
-        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+        with (
+            patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}),
+            patch(
+                "services.model.MODEL",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+            ),
+        ):
             answer = await generate_answer(
                 [{"role": "user", "content": "What is in my photo?"}],
                 client,

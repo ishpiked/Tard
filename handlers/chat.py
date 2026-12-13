@@ -52,6 +52,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             history = conversation_history(context, update)
             prior_messages = history_messages(history)
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                *prior_messages,
+                message_context,
+            ]
             logger.info(
                 "Conversation context built (duration_ms=%.1f, prior_turns=%s).",
                 (time.perf_counter() - context_started) * 1000,
@@ -59,11 +64,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await _show_typing(context, update.effective_chat.id)
             answer = await generate_answer(
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *prior_messages,
-                    message_context,
-                ],
+                messages,
                 context.application.bot_data["model_client"],
                 tool_handler=lambda call: execute_profile_photo_tool(
                     call,
