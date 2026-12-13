@@ -1,5 +1,8 @@
 import argparse
+import asyncio
 import logging
+import hashlib
+from pathlib import Path
 import os
 import sys
 
@@ -18,6 +21,8 @@ from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.reset import reset
 from handlers.start import start
+from handlers.zone import set_zone
+from runtime.updates import OrderedUpdates, UpdateQueue
 from runtime.reload import run_with_reload
 from services.model import create_client
 from services.web import WebService
@@ -25,7 +30,20 @@ from services.web import WebService
 logger = logging.getLogger(__name__)
 
 
+def _build_id():
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    files = [root / "bot.py"]
+    for folder in ("config", "handlers", "runtime", "services"):
+        files.extend(sorted((root / folder).glob("*.py")))
+    for file in files:
+        digest.update(file.read_bytes())
+    return digest.hexdigest()[:16]
+
+
 async def _initialize(application):
+    logger.info("Telegram connected username=@%s build=%s", application.bot.username,
+                await asyncio.to_thread(_build_id))
     model_client = create_client()
     web_service = WebService(WEB_INDEX_PATH)
     try:
@@ -53,6 +71,8 @@ def build_application(bot_token):
     app = (
         Application.builder()
         .token(bot_token)
+        .update_queue(UpdateQueue())
+        .concurrent_updates(OrderedUpdates())
         .post_init(_initialize)
         .post_shutdown(_shutdown)
         .build()
@@ -66,6 +86,7 @@ def build_application(bot_token):
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("timezone", set_zone))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
     )

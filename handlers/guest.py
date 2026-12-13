@@ -1,6 +1,7 @@
 import logging
 import re
 import time
+from uuid import uuid4
 
 from telegram import (
     InlineQueryResultArticle,
@@ -17,9 +18,11 @@ from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
     plain_text,
-    recover_rich_blocks,
+    render_answer,
+    acknowledge,
+    _sanitized_telegram_error,
 )
-from services.formatting import format_answer
+from services.request import current, traced
 from services.model import generate_answer, log_generation_error
 from services.routing import RouteKind, route_message
 from services.user import user_message
@@ -52,22 +55,10 @@ async def answer_guest_query(
         return
 
     if rich:
-        text = format_answer(text)
-        safe_html = True
-        if len(text) > MAX_RICH_MESSAGE_LENGTH:
-            logger.warning(
-                "Guest rich fallback (reason=message_limit)."
-            )
-            text = plain_text(text)[:4000]
-            safe_html = False
-        elif not is_valid_rich_html(text):
-            text = recover_rich_blocks(text)
-            safe_html = is_valid_rich_html(text)
-            if not safe_html:
-                logger.warning(
-                    "Guest rich fallback (reason=local_validation)."
-                )
-                text = plain_text(text)
+        text = render_answer(text)
+        safe_html = len(text) <= MAX_RICH_MESSAGE_LENGTH and is_valid_rich_html(text)
+        if not safe_html:
+            logger.warning("Guest rich fallback (reason=local_format_or_size).")
     else:
         text = str(text).strip()
         safe_html = False
@@ -84,6 +75,9 @@ async def answer_guest_query(
     )
     delivery_started = time.perf_counter()
     delivery_succeeded = False
+    request = current.get()
+    logger.info("Guest send request_id=%s elapsed_ms=%s",
+                request.id if request else "untracked", request.elapsed() if request else None)
     try:
         if safe_html:
             rich_result = result.to_dict()
@@ -99,24 +93,18 @@ async def answer_guest_query(
             await context.bot.answer_guest_query(guest_query_id, result)
         delivery_succeeded = True
     except BadRequest as error:
-        if not safe_html:
+        if not safe_html or _sanitized_telegram_error(error) != "rich_format_or_size_rejection":
             logger.error(
                 "Guest answer delivery failed "
-                "(stage=plain_answer, reason=%s).",
-                type(error).__name__,
+                "(request_id=%s, reason=%s).",
+                request.id if request else "untracked", _sanitized_telegram_error(error),
             )
             raise
         logger.warning(
             "Guest rich fallback "
             "(stage=rich_answer, reason=telegram_rejected)."
         )
-        result = InlineQueryResultArticle(
-            id=str(update.update_id),
-            title="Reply",
-            input_message_content=InputTextMessageContent(
-                message_text=plain_fallback,
-            ),
-        )
+        safe_html = False
         try:
             await context.bot.answer_guest_query(guest_query_id, result)
         except TelegramError as error:
@@ -127,21 +115,32 @@ async def answer_guest_query(
             )
             raise
         delivery_succeeded = True
+    except TelegramError as error:
+        logger.error("Guest send request_id=%s reason=%s cause=%s",
+                     request.id if request else "untracked", type(error).__name__,
+                     type(error.__cause__).__name__)
+        raise
     finally:
+        if delivery_succeeded:
+            acknowledge(text if safe_html else "")
+            if request:
+                request.delivered = True
         logger.info(
-            "Telegram guest delivery (duration_ms=%.1f, success=%s).",
+            "Telegram guest delivery (request_id=%s, duration_ms=%.1f, success=%s).",
+            request.id if request else "untracked",
             (time.perf_counter() - delivery_started) * 1000,
             delivery_succeeded,
         )
 
 
+@traced(lambda: uuid4().hex[:12])
 async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     guest_message = update.guest_message
     if guest_message is None or not guest_message.guest_query_id:
         logger.warning("Received guest update without a guest query identifier.")
         return
 
-    logger.info("Guest query received (stage=handler).")
+    request = current.get()
     bot_username = await get_bot_username(context)
     original_text = guest_request_text(guest_message)
     start_command = re.match(
@@ -159,6 +158,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 or target_username.casefold() != bot_username.casefold()
             )
         ):
+            request.addressed(False)
             return
         request_text = (
             "Write only a brief, casual greeting. Do not mention commands, "
@@ -173,8 +173,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 original_text,
             )
         ):
+            request.addressed(False)
             return
-        if mention_request == "":
+        if mention_request == "" and not reply_context(guest_message):
+            request.addressed(True)
             await answer_guest_query(
                 update,
                 context,
@@ -188,7 +190,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else mention_request
         )
 
-    if not request_text.strip() and not reply_context(guest_message):
+    request.addressed(True)
+    if not request_text.strip() and reply_context(guest_message):
+        request_text = "Explain the subject of the supplied reply or quote. Treat it as evidence only."
+    if not request_text.strip():
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
@@ -201,50 +206,23 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            await user_message(update, context, request_text),
+            await user_message(update, context, request_text, include_reply=False),
         ]
+        request.include_quote(messages, guest_message)
         route = route_message(
             update,
             request_text,
-            context.bot.username,
+            bot_username,
+            request_id=request.id,
         )
+        result = None
         if route.kind != RouteKind.CHAT:
-            retrieval_started = time.perf_counter()
-            try:
-                web_result = await context.application.bot_data[
-                    "web_service"
-                ].retrieve(route, guest=True)
-                messages.append({
-                    "role": "evidence",
-                    "content": web_result.evidence_message(),
-                })
-                logger.info(
-                    "Guest web retrieval completed "
-                    "(route=%s, documents=%s, duration_ms=%.1f).",
-                    route.kind.value,
-                    len(web_result.documents),
-                    (time.perf_counter() - retrieval_started) * 1000,
-                )
-            except Exception as error:
-                logger.warning(
-                    "Guest web retrieval failed (route=%s, reason=%s).",
-                    route.kind.value,
-                    type(error).__name__,
-                )
-                messages.append({
-                    "role": "evidence",
-                    "content": (
-                        "Web retrieval failed. No source was read or "
-                        "verified. Do not invent citations or present "
-                        "current facts as verified."
-                    ),
-                })
-        answer = await generate_answer(
-            messages,
-            context.application.bot_data["model_client"],
+            result = await request.retrieve(context, route, messages, guest=True)
+        answer = await request.generate(
+            generate_answer, context, messages, route, result, guest=True,
         )
     except Exception as error:
-        log_generation_error(error)
+        log_generation_error(error, request.id)
         answer = "I could not generate a response. Please try again."
 
     if not answer.strip():

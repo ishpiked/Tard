@@ -33,6 +33,7 @@ from services.profile import (
     requester_photo_consent,
 )
 from services.user import user_message
+from services.request import current, traced
 
 logger = logging.getLogger(__name__)
 BARE_MENTION_REPLY = "I’m here. What do you need?"
@@ -82,10 +83,14 @@ def _cancel_background_task(task, stage):
         task.cancel()
 
 
+@traced(lambda: uuid4().hex[:12])
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.guest_message is not None:
         return
-    if not await is_addressed(update, context):
+    request = current.get()
+    accepted = await is_addressed(update, context)
+    request.addressed(accepted)
+    if not accepted:
         return
 
     bot_username = context.bot.username
@@ -104,8 +109,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     standalone_mention = mention_request == ""
 
-    chat_started = time.perf_counter()
-    request_id = uuid4().hex[:12]
+    chat_started = request.started
+    request_id = request.id
     lock = conversation_lock(context, update)
     async with lock:
         context_started = time.perf_counter()
@@ -117,15 +122,13 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         route = None
         research_panel_active = False
         research_completed = False
-        research_state = {
-            "background_pending": False,
-            "cancelled": False,
-        }
+        web_result = None
         try:
             message_context = await user_message(
                 update,
                 context,
                 request_text,
+                include_reply=False,
             )
             history = conversation_history(context, update)
             prior_messages = history_messages(history)
@@ -134,6 +137,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 *prior_messages,
                 message_context,
             ]
+            request.include_quote(messages, update.message)
             route = route_message(
                 update,
                 request_text,
@@ -162,6 +166,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         type(error).__name__,
                     )
                     return
+                request.delivered = delivered
                 if delivered:
                     record_turn(history, message_context, BARE_MENTION_REPLY)
                 return
@@ -209,6 +214,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     and route.kind in {
                         RouteKind.READ_URL,
                         RouteKind.SEARCH,
+                        RouteKind.HEADLINES,
                         RouteKind.RESEARCH,
                     }
                 )
@@ -225,37 +231,17 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await preview.begin_research(label, is_link=is_link)
 
                 async def on_retrieval_event(state, source):
-                    nonlocal research_completed
-                    if state == "complete":
-                        research_state["background_pending"] = False
-                        research_completed = research_panel_active
-                        if preview is not None:
-                            await preview.end_research()
-                        return
-                    if research_panel_active and preview is not None:
+                    if research_panel_active:
                         await preview.update_research_source(source, state)
 
-                try:
-                    web_result = await context.application.bot_data[
-                        "web_service"
-                    ].retrieve(
-                        route,
-                        request_id=request_id,
-                        on_event=(
-                            on_retrieval_event
-                            if research_panel_active
-                            else None
-                        ),
-                    )
-                    research_state["background_pending"] = getattr(
-                        web_result,
-                        "background_refresh_pending",
-                        False,
-                    )
-                    messages.append({
-                        "role": "evidence",
-                        "content": web_result.evidence_message(),
-                    })
+                web_result = await request.retrieve(
+                    context, route, messages,
+                    on_event=on_retrieval_event if research_panel_active else None,
+                )
+                if research_panel_active:
+                    await preview.end_research()
+                    research_completed = True
+                if web_result is not None:
                     retrieval_timings.update({
                         "fetch_ms": getattr(web_result, "fetch_ms", 0.0),
                         "extraction_ms": getattr(
@@ -291,35 +277,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         retrieval_timings["evidence_chars"],
                         (time.perf_counter() - retrieval_started) * 1000,
                     )
-                except asyncio.CancelledError:
-                    research_state["cancelled"] = True
-                    raise
-                except Exception as error:
-                    logger.warning(
-                        "Web retrieval failed "
-                        "(request_id=%s, route=%s, reason=%s).",
-                        request_id,
-                        route.kind.value,
-                        type(error).__name__,
-                    )
-                    messages.append({
-                        "role": "evidence",
-                        "content": (
-                            "Web retrieval failed. No source was read or "
-                            "verified. Do not invent citations or present "
-                            "current facts as verified."
-                        ),
-                    })
-                finally:
-                    if (
-                        research_panel_active
-                        and preview is not None
-                        and not research_state["background_pending"]
-                        and not research_state["cancelled"]
-                    ):
-                        await preview.end_research()
-                        research_completed = True
-
             async def on_text_delta(text):
                 if text.strip():
                     answer_started.set()
@@ -335,13 +292,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     update,
                     context,
                 )
-            answer = await generate_answer(
-                messages,
-                context.application.bot_data["model_client"],
+            answer = await request.generate(
+                generate_answer, context, messages, route, web_result,
                 tool_handler=tool_handler,
                 timings=model_timings,
                 on_text_delta=on_text_delta,
-                request_id=request_id,
             )
             _cancel_background_task(typing_task, "typing")
             _cancel_background_task(preview_task, "answer_preview")
@@ -386,6 +341,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.bot,
                 request_id=request_id,
             )
+            request.delivered = delivered
             if not delivered:
                 if preview is not None:
                     await preview.terminate("Answer delivery failed.")

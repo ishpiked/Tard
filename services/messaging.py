@@ -10,6 +10,7 @@ from telegram import ReplyParameters
 from telegram.error import BadRequest, TelegramError
 
 from services.formatting import format_answer
+from services.request import current
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +353,7 @@ async def reply_plain_answer(
                     _sanitized_telegram_error(error),
                 )
                 return False
+        acknowledge()
         is_first_chunk = False
         chunk_index += 1
     return True
@@ -400,7 +402,14 @@ def _split_rich_answer(text):
     current = ""
     for block in _top_level_blocks(text):
         if len(block) > MAX_RICH_MESSAGE_LENGTH:
-            return None
+            if current:
+                chunks.append(current)
+                current = ""
+            readable = plain_text(block)
+            while readable:
+                part, readable = _plain_chunk(readable)
+                chunks.append(f"<p>{escape(part)}</p>")
+            continue
         if current and len(current) + len(block) > MAX_RICH_MESSAGE_LENGTH:
             chunks.append(current)
             current = ""
@@ -429,10 +438,73 @@ def recover_rich_blocks(text):
     return "".join(recovered)
 
 
-def _preview_rich_message(text):
-    html = format_answer(text, streaming=True)
+class _Citations(HTMLParser):
+    """Discard model destinations, then create anchors from request metadata."""
+
+    def __init__(self, sources):
+        super().__init__()
+        self.sources = sources
+        self.parts = []
+        self.code = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            return
+        if tag in ("pre", "code"):
+            self.code += 1
+        self.parts.append(self.get_starttag_text())
+
+    def handle_startendtag(self, tag, attrs):
+        if tag != "a":
+            self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        if tag in ("pre", "code"):
+            self.code = max(0, self.code - 1)
+        if tag != "a":
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, text):
+        if self.code:
+            self.parts.append(escape(text))
+            return
+        text = re.sub(r"(?i)\b(?:https?://|www\.)\S+", "", text)
+        self.parts.append(re.sub(r"\[(S\d+)\]|\b(S\d+)\b", self.link, escape(text)))
+
+    def link(self, match):
+        key = match.group(1) or match.group(2)
+        url = self.sources.get(key, "")
+        if not url.startswith(("https://", "http://")):
+            return ""
+        return f'<a href="{escape(url, quote=True)}">[{key}]</a>'
+
+
+def render_answer(text, streaming=False):
+    html = format_answer(text, streaming=streaming)
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
+    request = current.get()
+    if request and request.sources is not None:
+        parser = _Citations(request.sources)
+        parser.feed(html)
+        parser.close()
+        html = "".join(parser.parts)
+    return html
+
+
+def acknowledge(html="", draft=False):
+    request = current.get()
+    if request is None:
+        return
+    if request.first_ms is None:
+        request.first_ms = request.elapsed()
+    if not draft:
+        request.cited.update(re.findall(r'<a href="[^"]+">\[(S\d+)\]</a>', html)
+                             if request.sources else ())
+
+
+def _preview_rich_message(text):
+    html = render_answer(text, streaming=True)
     if not is_valid_rich_html(html):
         return None
     if len(html) > MAX_RICH_MESSAGE_LENGTH:
@@ -713,6 +785,8 @@ class RichMessageDraft:
             self._terminal_sent.set()
             return False
 
+        if answer_preview:
+            acknowledge(draft=True)
         if revision != self._revision:
             return True
         self._last_preview = rich_message
@@ -799,10 +873,11 @@ class RichMessageDraft:
                 self._changed.clear()
                 if self._revision != self._processed_revision:
                     continue
+                timer = asyncio.get_running_loop().call_later(timeout, self._changed.set)
                 try:
-                    await asyncio.wait_for(self._changed.wait(), timeout)
-                except asyncio.TimeoutError:
-                    pass
+                    await self._changed.wait()
+                finally:
+                    timer.cancel()
                 continue
 
             if (
@@ -827,10 +902,11 @@ class RichMessageDraft:
                 self._changed.clear()
                 if self._revision != self._processed_revision:
                     continue
+                timer = asyncio.get_running_loop().call_later(timeout, self._changed.set)
                 try:
-                    await asyncio.wait_for(self._changed.wait(), timeout)
-                except asyncio.TimeoutError:
-                    pass
+                    await self._changed.wait()
+                finally:
+                    timer.cancel()
                 continue
 
             if self._finished:
@@ -899,6 +975,7 @@ async def reply_answer(
             parameters.pop("reply_parameters", None)
             try:
                 await bot.do_api_request("sendRichMessage", parameters)
+                acknowledge(text)
                 return True
             except (BadRequest, asyncio.TimeoutError, TelegramError) as retry_error:
                 retry_reason = _sanitized_telegram_error(retry_error)
@@ -946,13 +1023,12 @@ async def reply_answer(
                 request_id,
             )
         return False
+    acknowledge(text)
     return True
 
 
 async def send_answer(message, answer, bot, request_id=None):
-    answer = format_answer(answer)
-    if not is_valid_rich_html(answer):
-        answer = recover_rich_blocks(answer)
+    answer = render_answer(answer)
     chunks = _split_rich_answer(answer)
     if chunks is None:
         logger.warning(

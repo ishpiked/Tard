@@ -665,7 +665,7 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
                 feed_sources=(),
                 fetcher=FakeFetcher(),
             )
-            service._schedule_document_index = lambda *args, **kwargs: None
+            service.index.initialize()
             route = Route(
                 RouteKind.READ_URL,
                 query="Summarize this",
@@ -705,11 +705,12 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
                 route,
                 request_id="read-request-2",
             )
-            self.assertTrue(cached.cache_hit)
+            self.assertFalse(cached.cache_hit)
             self.assertTrue(cached.exact_url_read)
-            self.assertEqual(cached.fetch_ms, 0)
-            self.assertEqual(cached.extraction_ms, 0)
-            self.assertEqual(len(service.fetcher.calls), 1)
+            self.assertEqual(len(service.fetcher.calls), 2)
+            self.assertEqual(service.index.pages_indexed_count(), 0)
+            self.assertIsNone(service.index.claim_next_discovery())
+            self.assertFalse(service._cache)
             await service.close()
 
     async def test_blocked_page_is_not_returned_as_evidence(self):
@@ -921,7 +922,6 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 *tuple(service._inflight.values()),
                 return_exceptions=True,
             )
-            await asyncio.gather(*tuple(service._background_tasks))
             await service.close()
 
     async def test_search_returns_without_waiting_for_background_crawl(self):
@@ -1208,14 +1208,13 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                         len(set(result.read_domains)),
                     )
                     self.assertEqual(
-                        result.sources_cited,
+                        result.sources_supplied,
                         len(result.documents),
                     )
                 await asyncio.gather(
                     *tuple(service._inflight.values()),
                     return_exceptions=True,
                 )
-                await asyncio.gather(*tuple(service._background_tasks))
             finally:
                 if service._refresh_task is not None:
                     await asyncio.gather(
@@ -1224,10 +1223,6 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     )
                 await asyncio.gather(
                     *tuple(service._inflight.values()),
-                    return_exceptions=True,
-                )
-                await asyncio.gather(
-                    *tuple(service._background_tasks),
                     return_exceptions=True,
                 )
                 await service.close()

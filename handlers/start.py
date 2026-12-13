@@ -29,12 +29,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "how the bot works. Use the current time context to make "
                 "the greeting naturally time appropriate if it fits. Do "
                 "not mention the timestamp or assume the user's timezone.",
+                include_reply=False,
             ),
         )
-        answer = await generate_answer([
+        answer = await asyncio.wait_for(generate_answer([
             {"role": "system", "content": SYSTEM_PROMPT},
             message_context,
-        ], context.application.bot_data["model_client"])
+        ], context.application.bot_data["model_client"]), timeout=30)
         if not answer.strip():
             await update.message.reply_text(
                 "I could not generate a welcome message. Please try again."

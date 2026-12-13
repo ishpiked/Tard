@@ -31,7 +31,7 @@ context when available, and Telegram rich messages.
   quotations, code, emphasis, links, spoilers, and formulas.
 - Reads supported public article URLs and searches a local SQLite FTS5 index.
   Discovery starts from diverse regional, multilingual, official, and
-  specialist feeds, permitted sitemaps, indexed-page links, URLs users share,
+  specialist feeds, permitted sitemaps, indexed-page links,
   and public Common Crawl URL metadata. Common Crawl URL discovery can add
   hosts beyond the seed list. Discovery is bounded and does not search the
   entire web.
@@ -129,6 +129,7 @@ Stop the bot with `Ctrl+C`.
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
+| `/timezone Asia/Kolkata` | Sets an IANA timezone for this requester until restart. Defaults to UTC. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
@@ -140,11 +141,25 @@ quote.
 
 ## Web retrieval
 
+A bare URL opens the reader. Direct reads, including links followed during
+a request, bypass the shared page cache and never populate the index or
+discovery queue. Chat history can retain the original request and answer.
+The first startup migrates legacy data using configured publisher names,
+quality and completed crawl records. It removes unverified rows and their
+FTS entries and rebuilds the frontier from retained links. Legacy records
+cannot establish every historical write with certainty.
+
+Broad news questions use publication timestamps from the requester's local
+midnight to now. Thin or stale coverage triggers a bounded feed refresh and
+a second query. Missing coverage returns an explicit status. Source IDs are
+resolved against the current retrieval at rendering time. A valid link does
+not establish that the model interpreted the source correctly.
+
 Obvious rewrites and ordinary chat stay on the normal model path. Explicit
 public links are read directly; lookup requests search the local index and
 schedule a bounded background refresh when coverage is missing or freshness
 matters. New pages can be discovered from permitted sitemaps, links on pages
-already indexed, URLs shared by users, and host-scoped URL metadata from
+already indexed, and host-scoped URL metadata from
 Common Crawl's public crawl index. The crawl frontier is capped and limits its
 depth and per-cycle work. Search can broaden weak matches with bounded query
 variants and read a small number of linked source pages, including original
@@ -185,10 +200,9 @@ report the specific failure reason.
 The fetcher accepts public HTTP(S) destinations only, rejects credentials and
 nonstandard ports, validates DNS answers and every redirect, pins connections
 to validated addresses, honors each site's `robots.txt`, and bounds response
-size, concurrency, and time. Only HTML and plain-text pages are currently
-read. JavaScript-rendered pages, paywalled or private content, PDFs, Reddit and
-Medium adapters, exhaustive multi-source research, and image search are not
-implemented in this release. The curated feeds are discovery seeds only; a
+size, concurrency, and time. PDF extraction runs in a separate process with a
+256 MiB memory limit, a 32 page extraction limit and a 1.75 second timeout.
+The curated feeds are discovery seeds only; a
 thin or empty index is not equivalent to broad web search. Common Crawl is
 used only for bounded host-scoped URL discovery, not as a full-text search
 backend.
@@ -211,12 +225,22 @@ formats.
 The sender validates rich HTML before calling Telegram. Unsupported tags and
 unsafe attributes are rejected; buttons and media embeds are not generated.
 When one formatted block is malformed, that block is reduced to readable text
-while valid blocks are retained. Telegram rejections fall back to plain text,
-and long answers are split at complete block boundaries. The bot intentionally
+while valid blocks are retained. Only confirmed format or size failures allow plain
+fallback. Ambiguous guest timeouts are never retried. Ordinary long answers
+are split at complete block boundaries. Guest replies have one result. The bot intentionally
 does not use italic formatting. Markdown conversion covers common structures
 and is not a full Markdown implementation.
 
 ## Model and request behavior
+
+Polling queues up to 64 updates and dispatches up to 16 concurrently.
+Requests in the same chat and message thread execute in order. Retrieval
+and model deadlines are 10 and 90 seconds respectively, or 3 and 6 seconds
+in Guest Mode. Guest Mode requires an unprotected group and guest queries
+enabled in BotFather. Console events share a request ID. Retrieval duration
+excludes waiting for prior turns. First answer and final acknowledgment times
+start at update dispatch and include any subsequent wait. Telegram API
+acknowledgments cannot measure when a client actually displays the text.
 
 The model endpoint and name are configured in
 [`config/settings.py`](config/settings.py). The asynchronous OpenAI SDK client

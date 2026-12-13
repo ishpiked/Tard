@@ -248,6 +248,8 @@ class SafeFetcher:
                             "User-Agent": _USER_AGENT,
                         },
                     )
+                    # Pinned IP clients must never replay another request's cookies.
+                    request.headers.pop("cookie", None)
                     request.extensions["sni_hostname"] = host
 
                     async def send_and_read():

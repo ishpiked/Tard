@@ -2,6 +2,7 @@ import logging
 import re
 from dataclasses import dataclass
 from enum import Enum
+from datetime import timezone, tzinfo
 from urllib.parse import urlsplit
 
 from services.conversation import latest_request_text, reply_context
@@ -12,6 +13,7 @@ logger = logging.getLogger(__name__)
 class RouteKind(str, Enum):
     CHAT = "CHAT"
     READ_URL = "READ_URL"
+    HEADLINES = "HEADLINES"
     SEARCH = "SEARCH"
     RESEARCH = "RESEARCH"
     IMAGE = "IMAGE"
@@ -23,6 +25,7 @@ class Route:
     query: str = ""
     url: str | None = None
     request_id: str | None = None
+    zone: tzinfo = timezone.utc
 
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -92,6 +95,10 @@ def route_message(update, text, bot_username=None, request_id=None):
         route = Route(RouteKind.CHAT, active_text, request_id=request_id)
         _log_route(route)
         return route
+    if _URL_PATTERN.fullmatch(active_text):
+        route = Route(RouteKind.READ_URL, active_text, _extract_urls(active_text)[0], request_id)
+        _log_route(route)
+        return route
     if _REWRITE_PATTERN.search(active_text):
         route = Route(RouteKind.CHAT, active_text, request_id=request_id)
         _log_route(route)
@@ -111,6 +118,14 @@ def route_message(update, text, bot_username=None, request_id=None):
         return route
     if _RESEARCH_PATTERN.search(active_text):
         route = Route(RouteKind.RESEARCH, active_text, url, request_id)
+        _log_route(route)
+        return route
+    if re.fullmatch(
+        r"(?:(?:what(?:['\u2019]s| is| are)|give me|show me|tell me|any|the|top|"
+        r"latest|breaking|world|today(?:['\u2019]s)?)\s+)*(?:news|headlines)"
+        r"(?:\s+(?:today|right now|please))?[?!.]*", active_text, re.I,
+    ):
+        route = Route(RouteKind.HEADLINES, active_text, request_id=request_id)
         _log_route(route)
         return route
     if _SEARCH_PATTERN.search(active_text):

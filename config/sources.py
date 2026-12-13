@@ -102,4 +102,10 @@ CURATED_FEEDS = (
         quality=0.85,
         topics=("Spanish", "regional", "multilingual"),
     ),
+    FeedSource("npr", "NPR World", "https://feeds.npr.org/1004/rss.xml",
+               0.85, ("world", "news")),
+    FeedSource("dw", "DW World", "https://rss.dw.com/rdf/rss-en-world",
+               0.85, ("world", "news")),
+    FeedSource("aljazeera", "Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml",
+               0.85, ("world", "news")),
 )
