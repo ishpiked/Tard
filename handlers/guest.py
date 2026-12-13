@@ -7,11 +7,15 @@ from telegram import (
     InputTextMessageContent,
     Update,
 )
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
-from services.conversation import reply_context
+from services.conversation import (
+    latest_request_text,
+    message_text,
+    reply_context,
+)
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
@@ -26,12 +30,37 @@ from services.user import user_message
 logger = logging.getLogger(__name__)
 
 
-def guest_request_text(message):
-    return (
+def guest_request_text(message, bot_username=None):
+    text = (
         getattr(message, "text", None)
         or getattr(message, "caption", None)
         or ""
     )
+    if latest_request_text(text, bot_username) != (
+        "(The latest message only mentions the bot.)"
+    ):
+        return text
+
+    quote = getattr(message, "quote", None)
+    quote_text = (
+        getattr(quote, "text", None)
+        or getattr(quote, "rich_texts", None)
+    )
+    if isinstance(quote_text, (list, tuple)):
+        quote_text = "\n".join(
+            item if isinstance(item, str) else ""
+            for item in quote_text
+        )
+    if isinstance(quote_text, str) and quote_text:
+        return quote_text
+
+    replied = (
+        getattr(message, "reply_to_message", None)
+        or getattr(message, "external_reply", None)
+    )
+    if replied is not None:
+        return message_text(replied)
+    return reply_context(message)
 
 
 async def answer_guest_query(
@@ -92,11 +121,17 @@ async def answer_guest_query(
         else:
             await context.bot.answer_guest_query(guest_query_id, result)
         delivery_succeeded = True
-    except BadRequest:
+    except BadRequest as error:
         if not safe_html:
+            logger.error(
+                "Guest answer delivery failed "
+                "(stage=plain_answer, reason=%s).",
+                type(error).__name__,
+            )
             raise
         logger.warning(
-            "Guest rich fallback (reason=telegram_rejected)."
+            "Guest rich fallback "
+            "(stage=rich_answer, reason=telegram_rejected)."
         )
         result = InlineQueryResultArticle(
             id=str(update.update_id),
@@ -105,7 +140,15 @@ async def answer_guest_query(
                 message_text=plain_fallback,
             ),
         )
-        await context.bot.answer_guest_query(guest_query_id, result)
+        try:
+            await context.bot.answer_guest_query(guest_query_id, result)
+        except TelegramError as error:
+            logger.error(
+                "Guest answer delivery failed "
+                "(stage=plain_fallback, reason=%s).",
+                type(error).__name__,
+            )
+            raise
         delivery_succeeded = True
     finally:
         logger.info(
@@ -121,6 +164,8 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Received guest update without a guest query identifier.")
         return
 
+    logger.info("Guest query received (stage=handler).")
+
     if (
         guest_message.text
         and re.match(
@@ -133,7 +178,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "handlers, features, or how the bot works."
         )
     else:
-        request_text = guest_request_text(guest_message)
+        request_text = guest_request_text(
+            guest_message,
+            getattr(context.bot, "username", None),
+        )
 
     if not request_text.strip() and not reply_context(guest_message):
         logger.warning("Guest update did not contain usable text.")
@@ -169,6 +217,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await answer_guest_query(update, context, answer)
     except Exception as error:
         logger.error(
-            "Telegram guest answer delivery failed (%s).",
+            "Telegram guest answer delivery failed "
+            "(stage=answer_guest_query, reason=%s).",
             type(error).__name__,
         )

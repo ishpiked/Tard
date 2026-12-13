@@ -63,6 +63,7 @@ async def _stream_completion(
     messages,
     client,
     tools=None,
+    on_text_delta=None,
 ):
     request = {
         "model": MODEL,
@@ -106,6 +107,8 @@ async def _stream_completion(
             if first_visible_text_at is None:
                 first_visible_text_at = time.perf_counter()
             answer_parts.append(content)
+            if on_text_delta is not None:
+                await on_text_delta(content)
 
         if not streamed_calls:
             continue
@@ -164,6 +167,7 @@ async def generate_answer(
     client,
     tool_handler=None,
     timings=None,
+    on_text_delta=None,
 ):
     pipeline_started_at = time.perf_counter()
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
@@ -171,6 +175,7 @@ async def generate_answer(
         messages,
         client,
         tools,
+        on_text_delta,
     )
     if not tool_calls or tool_handler is None:
         finished_at = time.perf_counter()
@@ -242,6 +247,7 @@ async def generate_answer(
     answer, _, first_visible_text_at = await _stream_completion(
         followup_messages,
         client,
+        on_text_delta=on_text_delta,
     )
     finished_at = time.perf_counter()
     if timings is not None:

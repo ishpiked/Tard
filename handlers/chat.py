@@ -1,8 +1,9 @@
+import asyncio
 import logging
 import time
 
 from telegram import Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ChatType
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
@@ -14,7 +15,7 @@ from services.conversation import (
     history_messages,
     record_turn,
 )
-from services.messaging import send_answer
+from services.messaging import RichMessageDraft, send_answer
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool
 from services.user import user_message
@@ -35,7 +36,18 @@ async def _show_typing(context, chat_id):
         )
 
 
+async def _keep_typing(context, chat_id, answer_started):
+    while not answer_started.is_set():
+        await _show_typing(context, chat_id)
+        try:
+            await asyncio.wait_for(answer_started.wait(), timeout=4)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.guest_message is not None:
+        return
     if not await is_addressed(update, context):
         return
 
@@ -62,17 +74,57 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (time.perf_counter() - context_started) * 1000,
                 len(prior_messages) // 2,
             )
-            await _show_typing(context, update.effective_chat.id)
-            answer = await generate_answer(
-                messages,
-                context.application.bot_data["model_client"],
-                tool_handler=lambda call: execute_profile_photo_tool(
-                    call,
-                    update,
-                    context,
-                ),
-                timings=model_timings,
+            answer_started = asyncio.Event()
+            generation_started_at = time.perf_counter()
+            message = update.effective_message
+            preview = None
+            if (
+                update.guest_message is None
+                and update.effective_chat.type == ChatType.PRIVATE
+                and message.business_connection_id is None
+            ):
+                preview = RichMessageDraft(
+                    message,
+                    context.bot,
+                    generation_started_at,
+                )
+            preview_task = (
+                asyncio.create_task(preview.run())
+                if preview is not None
+                else None
             )
+            typing_task = asyncio.create_task(
+                _keep_typing(
+                    context,
+                    update.effective_chat.id,
+                    answer_started,
+                )
+            )
+
+            async def on_text_delta(text):
+                if text.strip():
+                    answer_started.set()
+                if preview is not None:
+                    await preview.add_text(text)
+
+            try:
+                answer = await generate_answer(
+                    messages,
+                    context.application.bot_data["model_client"],
+                    tool_handler=lambda call: execute_profile_photo_tool(
+                        call,
+                        update,
+                        context,
+                    ),
+                    timings=model_timings,
+                    on_text_delta=on_text_delta,
+                )
+            finally:
+                answer_started.set()
+                await typing_task
+                if preview is not None:
+                    await preview.finish()
+                    await preview_task
         except Exception as error:
             log_generation_error(error)
             await update.message.reply_text("Something went wrong. Try again.")
@@ -91,11 +143,18 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             logger.info(
                 "Chat end-to-end (duration_ms=%.1f, "
-                "model_first_answer_text_ms=%s).",
+                "model_first_answer_text_ms=%s, "
+                "telegram_first_preview_sent_ms=%s).",
                 (time.perf_counter() - chat_started) * 1000,
                 (
                     "%.1f" % model_timings["first_visible_text_ms"]
                     if model_timings.get("first_visible_text_ms") is not None
+                    else "unavailable"
+                ),
+                (
+                    "%.1f" % preview.first_preview_sent_ms
+                    if preview is not None
+                    and preview.first_preview_sent_ms is not None
                     else "unavailable"
                 ),
             )

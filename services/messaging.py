@@ -1,10 +1,13 @@
+import asyncio
 import logging
 import re
+import secrets
+import time
 from html import escape
 from html.parser import HTMLParser
 
 from telegram import ReplyParameters
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 
 from services.formatting import format_answer
 
@@ -242,6 +245,109 @@ def recover_rich_blocks(text):
             "Rich block degraded (reason=local_validation)."
         )
     return "".join(recovered)
+
+
+def _preview_rich_message(text):
+    preview_text = plain_text(format_answer(text))
+    for marker in ("**", "__", "~~", "||", "==", "`"):
+        marker_positions = [
+            match.start()
+            for match in re.finditer(re.escape(marker), preview_text)
+        ]
+        if len(marker_positions) % 2:
+            marker_at = marker_positions[-1]
+            preview_text = (
+                preview_text[:marker_at]
+                + preview_text[marker_at + len(marker):]
+            )
+    if not preview_text:
+        return None
+
+    paragraphs = re.split(r"\n{2,}", preview_text)
+    html = "".join(
+        f"<p>{escape(paragraph).replace(chr(10), '<br/>')}</p>"
+        for paragraph in paragraphs
+        if paragraph.strip()
+    )
+    if len(html) > MAX_RICH_MESSAGE_LENGTH:
+        preview_text = preview_text[:MAX_RICH_MESSAGE_LENGTH // 8]
+        paragraphs = re.split(r"\n{2,}", preview_text)
+        html = "".join(
+            f"<p>{escape(paragraph).replace(chr(10), '<br/>')}</p>"
+            for paragraph in paragraphs
+            if paragraph.strip()
+        )
+    return {"html": html} if html else None
+
+
+class RichMessageDraft:
+    def __init__(self, message, bot, started_at):
+        self.message = message
+        self.bot = bot
+        self.started_at = started_at
+        self.draft_id = secrets.randbelow(2**31 - 1) + 1
+        self.first_preview_sent_ms = None
+        self._text = ""
+        self._last_preview = None
+        self._changed = asyncio.Event()
+        self._finished = False
+
+    async def add_text(self, text):
+        self._text += text
+        self._changed.set()
+
+    async def finish(self):
+        self._finished = True
+        self._changed.set()
+
+    async def run(self):
+        while True:
+            await self._changed.wait()
+            if self.first_preview_sent_ms is not None and not self._finished:
+                await asyncio.sleep(0.4)
+            self._changed.clear()
+            current_text = self._text
+            rich_message = _preview_rich_message(current_text)
+            if rich_message is not None and rich_message != self._last_preview:
+                parameters = {
+                    "chat_id": self.message.chat_id,
+                    "draft_id": self.draft_id,
+                    "rich_message": rich_message,
+                }
+                if self.message.message_thread_id is not None:
+                    parameters["message_thread_id"] = (
+                        self.message.message_thread_id
+                    )
+                try:
+                    await self.bot.do_api_request(
+                        "sendRichMessageDraft",
+                        parameters,
+                    )
+                except TelegramError as error:
+                    stage = (
+                        "first_preview"
+                        if self.first_preview_sent_ms is None
+                        else "update"
+                    )
+                    logger.warning(
+                        "Telegram rich draft stopped (stage=%s, reason=%s).",
+                        stage,
+                        type(error).__name__,
+                    )
+                    return
+
+                self._last_preview = rich_message
+                if self.first_preview_sent_ms is None:
+                    self.first_preview_sent_ms = (
+                        time.perf_counter() - self.started_at
+                    ) * 1000
+                    logger.info(
+                        "Telegram first preview sent (duration_ms=%.1f).",
+                        self.first_preview_sent_ms,
+                    )
+
+            if self._finished and self._text == current_text:
+                return
 
 
 async def reply_answer(message, text, bot, reply_to_original=True):

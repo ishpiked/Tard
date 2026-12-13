@@ -45,7 +45,7 @@ def build_application(bot_token):
 
     app.add_handler(
         MessageHandler(
-            filters.UpdateType.GUEST_MESSAGE & filters.TEXT,
+            filters.UpdateType.GUEST_MESSAGE,
             guest_chat,
         )
     )
