@@ -569,6 +569,11 @@ class RichMessageDraft:
         self._changed.set()
 
     async def update_research_source(self, source, state):
+        if state == "query":
+            self._research_label = self._clean_source_label(source)
+            self._revision += 1
+            self._changed.set()
+            return
         states = {
             "reading": "Reading",
             "read": "Read",

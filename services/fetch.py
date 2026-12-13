@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -204,10 +205,21 @@ class SafeFetcher:
             raise FetchError("non_public_destination")
         return addresses
 
-    async def _request_once(self, url, max_bytes):
+    async def _request_once(self, url, max_bytes, timings=None):
         normalized, host, port = _normalize_url(url)
         parsed = urlsplit(normalized)
-        addresses = await self._resolve_public(host, port)
+        if timings is not None:
+            timings["stage"] = "dns"
+        dns_started = time.perf_counter()
+        try:
+            addresses = await self._resolve_public(host, port)
+        finally:
+            if timings is not None:
+                timings["dns_ms"] = timings.get("dns_ms", 0.0) + (
+                    time.perf_counter() - dns_started
+                ) * 1000
+        if timings is not None:
+            timings["stage"] = "fetch"
         host_limit = self._host_semaphore(host)
         host_header = f"[{host}]" if ":" in host else host
         default_port = 80 if parsed.scheme == "http" else 443
@@ -253,8 +265,10 @@ class SafeFetcher:
                     request.extensions["sni_hostname"] = host
 
                     async def send_and_read():
-                        response = await client.send(request, stream=True)
+                        request_started = time.perf_counter()
+                        response = None
                         try:
+                            response = await client.send(request, stream=True)
                             content_encoding = response.headers.get(
                                 "content-encoding",
                                 "identity",
@@ -286,7 +300,12 @@ class SafeFetcher:
                                 body=bytes(body),
                             )
                         finally:
-                            await response.aclose()
+                            if response is not None:
+                                await response.aclose()
+                            if timings is not None:
+                                timings["network_ms"] = timings.get(
+                                    "network_ms", 0.0
+                                ) + (time.perf_counter() - request_started) * 1000
 
                     try:
                         return await asyncio.wait_for(
@@ -400,7 +419,7 @@ class SafeFetcher:
         parser, sitemaps = await self._robots_policy(url)
         return parser, sitemaps
 
-    async def _fetch_redirects(self, url, max_bytes, check_robots):
+    async def _fetch_redirects(self, url, max_bytes, check_robots, timings=None):
         current, _, _ = _normalize_url(url)
         visited = set()
         for _ in range(MAX_REDIRECTS + 1):
@@ -408,11 +427,25 @@ class SafeFetcher:
                 raise FetchError("redirect_loop")
             visited.add(current)
             if check_robots:
-                parser, _ = await self._robots_policy(current)
+                if timings is not None:
+                    timings["stage"] = "robots"
+                robots_started = time.perf_counter()
+                try:
+                    parser, _ = await self._robots_policy(current)
+                finally:
+                    if timings is not None:
+                        timings["robots_ms"] = timings.get(
+                            "robots_ms", 0.0
+                        ) + (time.perf_counter() - robots_started) * 1000
                 if not parser.can_fetch(_USER_AGENT, current):
                     raise FetchError("robots_denied")
 
-            response = await self._request_once(current, max_bytes)
+            if timings is None:
+                response = await self._request_once(current, max_bytes)
+            else:
+                response = await self._request_once(
+                    current, max_bytes, timings
+                )
             if response.status_code not in _REDIRECT_STATUSES:
                 return response
             location = response.headers.get("location")
@@ -421,13 +454,14 @@ class SafeFetcher:
             current, _, _ = _normalize_url(urljoin(current, location))
         raise FetchError("too_many_redirects")
 
-    async def fetch(self, url, max_bytes=MAX_RESPONSE_BYTES):
+    async def fetch(self, url, max_bytes=MAX_RESPONSE_BYTES, timings=None):
         try:
             return await asyncio.wait_for(
                 self._fetch_redirects(
                     url,
                     max_bytes=max_bytes,
                     check_robots=True,
+                    timings=timings,
                 ),
                 timeout=FETCH_DEADLINE_SECONDS,
             )

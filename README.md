@@ -141,6 +141,75 @@ quote.
 
 ## Web retrieval
 
+### Topic search
+
+Set `SEARCH_PROVIDER` in the untracked `.env` file and restart the bot.
+Choose `mwmbl`, `jina`, or `mwmbl,jina` to enable at most two discovery
+providers; the default is `off`.
+
+| SEARCH_PROVIDER | Behavior |
+| --- | --- |
+| `off` (default) | SQLite FTS5 plus background feed and crawl refreshes; no broad search provider. |
+| `mwmbl` | [Mwmbl anonymous API](https://developer.mwmbl.org/), no key or automatic billing. One request per second per process. IP quotas apply. |
+| `jina` | [Jina Search](https://docs.jina.ai/) with explicit opt in and monthly limits. |
+| `mwmbl,jina` | Run both enabled providers concurrently within the same retrieval deadline. Jina remains opt in and quota capped. |
+
+An explicit search uses enabled broad-web providers even when the local index
+has a hit. Weak or stale local matches also trigger discovery. Feed and crawl
+refreshes run only in the background, never as part of a live request. News
+and sports requests use the current local index; feed entries and search
+results are leads, never evidence. Tard reads provider results with its safe
+reader and cites only relevant, readable pages for that request. Direct URLs,
+quoted context, history and detected sensitive queries stay out of external
+search. Filtering cannot recognize every personal detail. Only use public
+topics with search enabled. No provider request runs for ordinary conversation.
+Discovery is bounded to one shared 5.8-second deadline, with a single
+cleaner-query retry when evidence is weak. Tard tries query phrasings in
+parallel for local index matching, and reads up to four pages for a fast
+lookup or eight for deep research, preferring four independent publishers
+when corroboration is useful. Guest requests use one query and up to four
+pages within 2.2 seconds. Search snippets are discarded. An independent
+index has coverage gaps and time-sensitive claims still need supporting
+evidence.
+
+`RSS_DISCOVERY_ENABLED=false` disables feed refreshes. Set
+`WEB_CRAWLER_ENABLED=false` to disable the background crawler as well. With
+`SEARCH_PROVIDER=off` and both settings false, requests use only already
+indexed pages and clearly report when they cannot verify relevant evidence.
+Failing feeds are persisted in a per-source backoff, starting at two refresh
+intervals and growing exponentially up to 24 hours; a successful feed read
+clears its backoff.
+
+Jina Search requires `JINA_API_KEY`, positive `JINA_SEARCH_MONTHLY_CALLS`
+and a `JINA_SEARCH_MONTHLY_TOKENS` budget of at least 10000. All three are
+required in addition to selecting `jina`. Each attempt reserves 10000 tokens
+and one call in SQLite before sending. Search requests ask for five results
+without page content. Failed attempts consume the reservation.
+Counters are per index file and UTC month. Restoring or replacing that file
+can reset them. This caps reserved tokens, not currency or other API clients.
+Use a separately limited account for provider side billing controls.
+
+Optional anonymous Jina Reader is off unless `JINA_READER_HOSTS` lists exact
+trusted public hostnames, separated by commas. Only unredirected public HTTPS
+provider leads with boilerplate qualify after a permitted fetch. User links,
+query strings and detected restricted pages never qualify. Reader gets no
+API key, chat context, cookies or credentials.
+
+### Reddit
+
+Post and comment permalinks use the guarded public reader. Where authorized,
+set both `REDDIT_ACCESS_TOKEN` and `REDDIT_USER_AGENT` for the fixed OAuth
+[Reddit Data API](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki).
+Use an approved registered client and a descriptive agent. Rotate expiring
+tokens outside the bot and restart it. Access failures do not trigger proxy
+fallback. The original post needs a readable body. Ask about the discussion
+in the next turn to fetch up to five individually cited comments in that
+chat and thread. Guest requests must supply the link or reply context again.
+A comment permalink targets that comment. Removed or inaccessible content
+produces a status instead of a summary.
+
+### Index and evidence
+
 A bare URL opens the reader. Direct reads, including links followed during
 a request, bypass the shared page cache and never populate the index or
 discovery queue. Chat history can retain the original request and answer.
@@ -150,15 +219,16 @@ FTS entries and rebuilds the frontier from retained links. Legacy records
 cannot establish every historical write with certainty.
 
 Broad news questions use publication timestamps from the requester's local
-midnight to now. Thin or stale coverage triggers a bounded feed refresh and
-a second query. Missing coverage returns an explicit status. Source IDs are
-resolved against the current retrieval at rendering time. A valid link does
-not establish that the model interpreted the source correctly.
+midnight to now. Headlines are read from the local index only; background
+feed and crawl refreshes never delay or extend a live request. Missing
+coverage returns an explicit status. Source IDs are resolved against the
+current retrieval at rendering time. A valid link does not establish that
+the model interpreted the source correctly.
 
 Obvious rewrites and ordinary chat stay on the normal model path. Explicit
-public links are read directly; lookup requests search the local index and
-schedule a bounded background refresh when coverage is missing or freshness
-matters. New pages can be discovered from permitted sitemaps, links on pages
+public links are read directly; lookup requests search the local index and,
+when enabled, the configured broad-web providers. The periodic background
+crawler discovers pages from permitted sitemaps, links on pages
 already indexed, and host-scoped URL metadata from
 Common Crawl's public crawl index. The crawl frontier is capped and limits its
 depth and per-cycle work. Search can broaden weak matches with bounded query
@@ -169,10 +239,10 @@ non-exhaustive.
 
 Weak matches use a relaxed ranked FTS5 fallback after strict all-words
 matching. Multiple query phrasings run concurrently within the same retrieval
-budget. Simple lookups stay on the fast path. Deep research may wait briefly
-for fresh crawl results and starts with a budget of up to eight relevant pages,
-with a preference for up to four independent publishers when corroboration
-matters. Syndicated duplicates are not counted as independent publishers.
+budget. Simple lookups stay on the fast path. Deep research starts with a
+budget of up to eight relevant pages, with a preference for up to four
+independent publishers when corroboration matters. Syndicated duplicates are
+not counted as independent publishers.
 
 Queries sent to the local search index contain only the current request and,
 when needed to resolve a reference, a short excerpt of the replied-to text.
@@ -236,7 +306,16 @@ and is not a full Markdown implementation.
 Polling queues up to 64 updates and dispatches up to 16 concurrently.
 Requests in the same chat and message thread execute in order. Retrieval
 and model deadlines are 10 and 90 seconds respectively, or 3 and 6 seconds
-in Guest Mode. Guest Mode requires an unprotected group and guest queries
+in Guest Mode. Ordinary topic searches limit synthesis to 20 seconds outside
+Guest Mode. Simple headline synthesis has a separate 5 second deadline
+(2.5 for guests), then falls back to cited titles. Startup logs the checkout
+SHA and a source fingerprint. The SHA alone excludes uncommitted changes.
+Discovery logs report provider attempts, leads and extracted pages. The
+request summary separates retrieval, generation and final delivery times.
+Direct page reads also log DNS, robots, network and extraction timings.
+Headline fallbacks include each story's title, publisher, publication date
+and individual citation.
+Guest Mode requires an unprotected group and guest queries
 enabled in BotFather. Console events share a request ID. Retrieval duration
 excludes waiting for prior turns. First answer and final acknowledgment times
 start at update dispatch and include any subsequent wait. Telegram API
@@ -261,6 +340,9 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
+services/search.py     Topic selection, lead ranking and retry
+services/providers.py  External API clients and quota enforcement
+services/reddit.py     Thread links, public HTML and authorized API
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/fetch.py        Public-only, redirect- and DNS-validated fetcher
 services/formatting.py Markdown-to-rich-HTML normalization

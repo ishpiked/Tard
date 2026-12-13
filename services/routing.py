@@ -26,6 +26,7 @@ class Route:
     url: str | None = None
     request_id: str | None = None
     zone: tzinfo = timezone.utc
+    local_only: bool = False
 
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -47,10 +48,14 @@ _RESEARCH_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SEARCH_PATTERN = re.compile(
-    r"\b(?:search|look up|find (?:information|sources|news|out)|"
+    r"\b(?:search|google (?!(?:is|was|maps|drive|chrome)\b)\w+|browse (?:the )?(?:internet|web)|look up|find (?:information|sources|news|out)|"
     r"fact.?check|verify|check whether|can you confirm|"
     r"is (?:this|that|it) (?:actually )?(?:true|correct|accurate)|"
-    r"latest|current|recent|today|tonight|"
+    r"latest|current|recent|today|tonight|right now|yesterday|last night|"
+    r"scorecard|standings|who won|next match|next launch|live updates?|"
+    r"newest|most recent|as of now|release date|trending|breaking news|"
+    r"news (?:on|about|from|in)|(?:tech|sports|world|local) news|"
+    r"who is (?:the )?(?:president|prime minister|ceo|mayor)|"
     r"this week|upcoming|price|prices|schedule|weather|exchange rate|"
     r"opening hours|business hours|cost|costs|stock|score|status|forecast|"
     r"noticias?|actualidad|buscar|busca(?:r)? información|"
@@ -86,7 +91,17 @@ def _extract_urls(text):
     return urls
 
 
-def route_message(update, text, bot_username=None, request_id=None):
+_DISCUSSION = re.compile(
+    r"\b(?:comments?|commenters?|discussion|replies|thread|what (?:do|did) people say)\b",
+    re.I,
+)
+
+
+def wants_discussion(text):
+    return bool(_DISCUSSION.search(_URL_PATTERN.sub("", text)))
+
+
+def route_message(update, text, bot_username=None, request_id=None, previous_thread=None):
     message = update.effective_message or update.guest_message
     active_text = latest_request_text(text, bot_username)
     reply_text = reply_context(message)
@@ -99,7 +114,7 @@ def route_message(update, text, bot_username=None, request_id=None):
         route = Route(RouteKind.READ_URL, active_text, _extract_urls(active_text)[0], request_id)
         _log_route(route)
         return route
-    if _REWRITE_PATTERN.search(active_text):
+    if _REWRITE_PATTERN.search(_URL_PATTERN.sub("", active_text)):
         route = Route(RouteKind.CHAT, active_text, request_id=request_id)
         _log_route(route)
         return route
@@ -110,9 +125,16 @@ def route_message(update, text, bot_username=None, request_id=None):
 
     current_urls = _extract_urls(text)
     reply_urls = _extract_urls(reply_text)
-    url = (current_urls or reply_urls or [None])[0]
+    references_reply = (
+        _READ_PATTERN.search(active_text) or wants_discussion(active_text)
+        or _REFERENCE_PATTERN.search(active_text)
+    )
+    url = (current_urls or (reply_urls if references_reply else []) or [None])[0]
 
-    if url and _READ_PATTERN.search(active_text):
+    if not url and previous_thread and wants_discussion(active_text):
+        url = previous_thread
+    if url and (_READ_PATTERN.search(active_text) or wants_discussion(active_text)
+                or re.search(r"(?:reddit\.com|redd\.it)/", url, re.I)):
         route = Route(RouteKind.READ_URL, active_text, url, request_id)
         _log_route(route)
         return route
@@ -128,6 +150,13 @@ def route_message(update, text, bot_username=None, request_id=None):
         route = Route(RouteKind.HEADLINES, active_text, request_id=request_id)
         _log_route(route)
         return route
+    if re.fullmatch(
+        r"(?:hi|hey|hello|how are you|what['\u2019]s up|how['\u2019]s it going|good (?:morning|evening))"
+        r"(?: today| tonight)?[!?. ]*", active_text, re.I,
+    ):
+        route = Route(RouteKind.CHAT, active_text, request_id=request_id)
+        _log_route(route)
+        return route
     if _SEARCH_PATTERN.search(active_text):
         query = active_text
         if (
@@ -136,7 +165,7 @@ def route_message(update, text, bot_username=None, request_id=None):
             and not current_urls
         ):
             query = f"{active_text}\n{reply_text[:500]}"
-        route = Route(RouteKind.SEARCH, query, url, request_id)
+        route = Route(RouteKind.SEARCH, query, url, request_id, local_only=query != active_text)
         _log_route(route)
         return route
     route = Route(RouteKind.CHAT, active_text, request_id=request_id)

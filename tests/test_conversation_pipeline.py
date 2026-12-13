@@ -496,6 +496,45 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         failed_history = failed_context.chat_data["conversation_histories"][(7, 12)]
         self.assertEqual(failed_history, [])
 
+    async def test_mixed_request_burst_gets_one_final_outcome_per_request(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        context.application.bot_data["web_service"] = SimpleNamespace(
+            retrieve=AsyncMock(return_value=SimpleNamespace(
+                documents=(),
+                evidence_message=lambda: "No verified headlines.",
+            )),
+        )
+        updates = [
+            self.make_update("first"),
+            self.make_update("What is the news today?"),
+            self.make_update("third"),
+        ]
+        generator = AsyncMock(side_effect=("First answer.", "Third answer."))
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", generator),
+        ):
+            await asyncio.gather(*(chat(update, context) for update in updates))
+
+        self.assertEqual(
+            [payload["endpoint"] for payload in bot.rich_payloads],
+            ["sendRichMessage"] * 3,
+        )
+        replies = [
+            payload["parameters"]["rich_message"]["html"]
+            for payload in bot.rich_payloads
+        ]
+        self.assertIn("First answer.", replies[0])
+        headlines = replies[1]
+        self.assertIn("couldn’t verify", headlines)
+        self.assertIn("Third answer.", replies[2])
+        self.assertEqual(generator.await_count, 2)
+        history = context.chat_data["conversation_histories"][(7, 12)]
+        self.assertEqual(len(history), 3)
+
     async def test_bare_group_mention_uses_fixed_reply_and_keeps_routing(self):
         bot = self.SendingBot()
         context = self.make_context(bot)

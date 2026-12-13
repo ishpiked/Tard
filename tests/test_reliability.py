@@ -49,23 +49,21 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(index.search("Confidential"))
             self.assertIsNone(index.claim_next_discovery())
 
-    async def test_headline_refresh(self):
+    async def test_headlines_use_the_index_without_refreshing_live(self):
         with tempfile.TemporaryDirectory() as folder:
             service = WebService(Path(folder) / "test.db", CURATED_FEEDS[:1])
             service.index.initialize()
-
-            async def refresh(*args):
-                now = datetime.now(timezone.utc)
-                for i, delta in enumerate((0, 0, -2, 2)):
-                    stamp = (now + timedelta(days=delta)).isoformat()
-                    service.index.upsert(Document(
-                        "Same" if not delta else str(delta), "Story", f"https://example.org/{i}",
-                        "News", 1, stamp, now.isoformat(), "article",
-                    ))
-
-            service._crawl_feed = AsyncMock(side_effect=refresh)
+            now = datetime.now(timezone.utc)
+            for i, delta in enumerate((0, 0, -2, 2)):
+                stamp = (now + timedelta(days=delta)).isoformat()
+                service.index.upsert(Document(
+                    "Same" if not delta else str(delta), "Story", f"https://example.org/{i}",
+                    "News", 1, stamp, now.isoformat(), "article",
+                ))
+            service._crawl_feed = AsyncMock()
             result = await service.retrieve(Route(RouteKind.HEADLINES))
             self.assertEqual([d.title for d in result.documents], ["Same"])
+            service._crawl_feed.assert_not_awaited()
             await service.close()
             generator = AsyncMock()
             self.assertEqual(await Request("test").generate(

@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import os
 import sys
+import subprocess
 
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -41,11 +42,21 @@ def _build_id():
     return digest.hexdigest()[:16]
 
 
+def _commit():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent,
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable"
+
+
 async def _initialize(application):
-    logger.info("Telegram connected username=@%s build=%s", application.bot.username,
-                await asyncio.to_thread(_build_id))
+    logger.info("Telegram connected username=@%s sha=%s build=%s", application.bot.username,
+                await asyncio.to_thread(_commit), await asyncio.to_thread(_build_id))
     model_client = create_client()
-    web_service = WebService(WEB_INDEX_PATH)
+    web_service = WebService.configured(WEB_INDEX_PATH)
     try:
         await web_service.start()
     except Exception:

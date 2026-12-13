@@ -5,6 +5,7 @@ import sys
 import ipaddress
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -16,6 +17,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from config import settings
+from services import providers, reddit, search
+from services.routing import wants_discussion
 from config.sources import CURATED_FEEDS
 from services.fetch import FetchError, SafeFetcher, _normalize_url
 from services.routing import Route, RouteKind, safe_link_domain
@@ -55,8 +59,28 @@ _SKIP_TAGS = {
     "aside", "button", "canvas", "footer", "form", "header", "iframe",
     "nav", "noscript", "script", "style", "svg", "template",
 }
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+_CHROME_CLASS_PATTERN = re.compile(
+    r"(?:^|[\s_-])(?:share[-_]nodes?|social[-_]share|social[-_]links?|"
+    r"share[-_]toolbar|player[-_]controls?|(?:audio|video)[-_](?:player|controls?)|"
+    r"breadcrumbs?)(?:$|[\s_-])",
+    re.I,
+)
+_CHROME_TEXT_PATTERN = re.compile(
+    r"(?i)\b(?:show navigation menu|share[- ]nodes|player controls|"
+    r"skip to content|listen to this story|play video|pause video)\b"
+)
+_CHROME_LINE_PATTERN = re.compile(
+    r"^(?:show navigation menu|share-nodes|share nodes|player controls|"
+    r"skip to content|listen to this story|play video|pause video)$",
+    re.I,
+)
 _FRESH_PATTERN = re.compile(
     r"\b(?:latest|current|recent|today|tonight|this week|upcoming|now|"
+    r"yesterday|scorecard|prices?|forecast|weather|standings|newest|trending|"
     r"últim[oa]s?|actualidad|hoy|esta semana|récent(?:e|es)?|"
     r"aujourd'hui|cette semaine|aktuell|heute|diese woche|"
     r"recentes|hoje|esta semana)\b",
@@ -101,7 +125,6 @@ MAX_SEARCH_VARIANTS = 4
 MAX_FOLLOWED_SOURCES = 2
 DEEP_RESEARCH_PAGE_BUDGET = 8
 DEEP_RESEARCH_PUBLISHER_TARGET = 4
-DEEP_RESEARCH_FRESH_WAIT_SECONDS = 1.5
 FAST_LOOKUP_PAGE_BUDGET = 4
 
 
@@ -135,6 +158,7 @@ class ContentBlock:
     section: str = ""
     page: int = 0
     author: str = ""
+    permalink: str = ""
 
 
 def _deserialize_blocks(value):
@@ -180,6 +204,9 @@ class WebResult:
     extraction_ms: float = 0.0
     exact_url_read: bool = False
     cache_hit: bool = False
+    thread_url: str = ""
+    provider_status: str = ""
+    provider_calls: int = 0
 
     def evidence_message(self):
         payload = {
@@ -196,7 +223,9 @@ class WebResult:
                     "author": document.author or "unavailable",
                     "section": document.section or "unavailable",
                     "read_status": document.read_status,
+                    "kind": document.kind,
                     "access": (
+                        "Reader excerpt only" if document.kind == "reader_excerpt" else
                         "feed excerpt only"
                         if document.kind == "feed_excerpt"
                         else (
@@ -253,15 +282,16 @@ class _TextExtractor(HTMLParser):
         if tag in {"article", "main"}:
             self._main_depth += 1
         if self._skip_depth:
-            if tag in _SKIP_TAGS:
+            if tag not in _VOID_HTML_TAGS:
                 self._skip_stack.append(tag)
-                self._skip_depth += 1
+                self._skip_depth = len(self._skip_stack)
             return
         if tag == "a" and attrs.get("href") and len(self.links) < 256:
             self.links.append(attrs["href"])
-        if tag in _SKIP_TAGS:
-            self._skip_stack.append(tag)
-            self._skip_depth = 1
+        if _is_chrome_element(tag, attrs):
+            if tag not in _VOID_HTML_TAGS:
+                self._skip_stack = [tag]
+                self._skip_depth = 1
             return
         if tag in _BLOCK_TAGS:
             self.body_parts.append("\n")
@@ -274,9 +304,10 @@ class _TextExtractor(HTMLParser):
         if tag in {"article", "main"} and self._main_depth:
             self._main_depth -= 1
         if self._skip_depth:
-            if self._skip_stack and self._skip_stack[-1] == tag:
-                self._skip_stack.pop()
-                self._skip_depth -= 1
+            if tag in self._skip_stack:
+                index = len(self._skip_stack) - 1 - self._skip_stack[::-1].index(tag)
+                del self._skip_stack[index:]
+                self._skip_depth = len(self._skip_stack)
             return
         if tag in _BLOCK_TAGS:
             self.body_parts.append("\n")
@@ -294,9 +325,10 @@ class _TextExtractor(HTMLParser):
 
 def _clean_text(value):
     lines = []
+    value = _CHROME_TEXT_PATTERN.sub("", value)
     for line in value.replace("\xa0", " ").splitlines():
         line = re.sub(r"\s+", " ", line).strip()
-        if line:
+        if line and not _CHROME_LINE_PATTERN.fullmatch(line):
             lines.append(line)
     return "\n".join(lines)[:MAX_DOCUMENT_CHARS]
 
@@ -424,13 +456,14 @@ class _ReaderExtractor(HTMLParser):
             }:
                 self._jsonld_depth += 1
         if self._skip_depth:
-            if tag in _SKIP_TAGS:
+            if tag not in _VOID_HTML_TAGS:
                 self._skip_stack.append(tag)
-                self._skip_depth += 1
+                self._skip_depth = len(self._skip_stack)
             return
-        if tag in _SKIP_TAGS:
-            self._skip_stack.append(tag)
-            self._skip_depth = 1
+        if _is_chrome_element(tag, attrs):
+            if tag not in _VOID_HTML_TAGS:
+                self._skip_stack = [tag]
+                self._skip_depth = 1
             return
         if tag == "a" and attrs.get("href") and len(self.links) < 256:
             self._link_href = attrs["href"]
@@ -475,9 +508,10 @@ class _ReaderExtractor(HTMLParser):
                     pass
                 self._jsonld_parts = []
         if self._skip_depth:
-            if self._skip_stack and self._skip_stack[-1] == tag:
-                self._skip_stack.pop()
-                self._skip_depth -= 1
+            if tag in self._skip_stack:
+                index = len(self._skip_stack) - 1 - self._skip_stack[::-1].index(tag)
+                del self._skip_stack[index:]
+                self._skip_depth = len(self._skip_stack)
             return
 
         if tag == "a" and getattr(self, "_link_href", ""):
@@ -657,91 +691,57 @@ def _extract_reader_document(body, base_url):
 
 
 def _extract_reddit_thread(payload, canonical_url):
-    try:
-        listings = json.loads(payload)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(listings, list) or len(listings) < 1:
-        return None
-    post_children = (
-        listings[0].get("data", {}).get("children", [])
-        if isinstance(listings[0], dict)
-        else []
-    )
-    if not post_children:
-        return None
-    post = post_children[0].get("data", {})
-    title = _clean_text(post.get("title", "") or "Reddit thread")
-    author = _clean_text(post.get("author", "") or "")
-    section = _clean_text(post.get("subreddit_name_prefixed", "") or "Reddit")
+    listings = reddit.decode(payload)
+    if not isinstance(listings, list) or not listings:
+        raise FetchError("reddit_no_body")
+    entries = reddit.children(listings[0])
+    post = entries[0].get("data") if entries and isinstance(entries[0], dict) else None
+    if not isinstance(post, dict):
+        raise FetchError("reddit_no_body")
+    post_id, target = reddit.ids(canonical_url)
+    if post.get("id", post_id) != post_id:
+        raise FetchError("reddit_no_body")
+    if post.get("subreddit_type") in {"private", "premium"}:
+        raise FetchError("reddit_blocked")
+    title = reddit.clean(post.get("title"))[:500] or "Reddit post"
+    author = reddit.clean(post.get("author"))[:100]
+    section = reddit.clean(post.get("subreddit_name_prefixed"))[:100] or "Reddit"
+    text = reddit.clean(post.get("selftext"))
+    if post.get("removed_by_category") or reddit.removed(text):
+        raise FetchError("reddit_removed")
+    if not text:
+        raise FetchError("reddit_no_body")
+    url = reddit.permalink(post.get("permalink"), post_id)
+    if not url:
+        url = (f"https://www.reddit.com/comments/{post_id}/" if target
+               else reddit.permalink(canonical_url, post_id))
+    partial = len(text) > MAX_DOCUMENT_CHARS
     blocks = [
-        ContentBlock(
-            kind="heading",
-            text=title,
-            level=1,
-            section=section,
-            author=author,
-        )
+        ContentBlock("heading", title, level=1, section=section, author=author),
+        ContentBlock("post", text[:MAX_DOCUMENT_CHARS], section=section, author=author),
     ]
-    post_text = _clean_text(post.get("selftext", "") or "")
-    if post_text:
-        blocks.append(ContentBlock(
-            kind="post",
-            text=post_text,
-            section=section,
-            author=author,
-        ))
-    post_url = post.get("url_overridden_by_dest") or post.get("url") or ""
-    if post_url:
-        blocks.append(ContentBlock(
-            kind="link",
-            text=post_url,
-            section=section,
-        ))
-
-    def add_comments(children, depth=0):
-        if not isinstance(children, list):
-            return
-        for child in children:
-            if not isinstance(child, dict):
-                continue
-            comment = child.get("data")
-            if child.get("kind") == "t1" and isinstance(comment, dict):
-                text = _clean_text(comment.get("body", "") or "")
-                if text:
-                    blocks.append(ContentBlock(
-                        kind="comment",
-                        text=text,
-                        level=min(depth + 1, 8),
-                        section=section,
-                        author=_clean_text(comment.get("author", "") or ""),
-                    ))
-                replies = comment.get("replies")
-                if isinstance(replies, dict):
-                    add_comments(
-                        replies.get("data", {}).get("children", []),
-                        depth + 1,
-                    )
-
     if len(listings) > 1:
-        comments = (
-            listings[1].get("data", {}).get("children", [])
-            if isinstance(listings[1], dict)
-            else []
-        )
-        add_comments(comments)
+        for item, body, depth in reddit.comments(listings[1]):
+            comment_id = reddit.clean(item.get("id"))
+            link = item.get("permalink")
+            if not comment_id and link:
+                try:
+                    _, comment_id = reddit.ids(urljoin(url, link))
+                except (FetchError, ValueError, TypeError):
+                    continue
+            if target and target != comment_id:
+                continue
+            permalink = reddit.permalink(link, post_id, comment_id) if comment_id else ""
+            if comment_id and not permalink and re.fullmatch("[a-z0-9]+", comment_id):
+                permalink = f"https://www.reddit.com/comments/{post_id}/_/{comment_id}/"
+            blocks.append(ContentBlock("comment", body, level=depth + 1, section=section,
+                                       author=reddit.clean(item.get("author"))[:100],
+                                       permalink=permalink))
+            if len(blocks) >= 7:
+                break
     body = "\n".join(block.text for block in blocks)
-    return (
-        title,
-        body,
-        canonical_url,
-        "",
-        tuple(blocks),
-        author,
-        section,
-        "full_text" if len(blocks) > 1 else "metadata_only",
-        (),
-    )
+    status = "partial_text" if partial else "full_text"
+    return title, body, url, "", tuple(blocks), author, section, status, ()
 
 
 def _extract_pdf_document(body, base_url):
@@ -839,6 +839,15 @@ def _local_name(tag):
     return tag.rsplit("}", 1)[-1].lower()
 
 
+def _is_chrome_element(tag, attrs):
+    if tag in _SKIP_TAGS:
+        return True
+    classes = " ".join(
+        (attrs.get("class", ""), attrs.get("id", ""), attrs.get("role", ""))
+    )
+    return bool(_CHROME_CLASS_PATTERN.search(classes))
+
+
 def _element_text(element):
     return _clean_text(" ".join(element.itertext()))
 
@@ -847,7 +856,8 @@ def _strip_markup(value):
     parser = _TextExtractor()
     parser.feed(value)
     parser.close()
-    return _clean_text(" ".join(parser.body_parts))
+    text = _clean_text(" ".join(parser.body_parts))
+    return _clean_text(_CHROME_TEXT_PATTERN.sub("", text))
 
 
 def _parse_feed(body, feed_url):
@@ -878,7 +888,8 @@ def _parse_feed(body, feed_url):
             elif name not in fields:
                 fields[name] = child
 
-        title = _element_text(fields["title"]) if "title" in fields else ""
+        raw_title = _element_text(fields["title"]) if "title" in fields else ""
+        title = _clean_headline_title(raw_title)
         body_field = next(
             (
                 fields[name]
@@ -913,6 +924,40 @@ def _parse_feed(body, feed_url):
         if len(entries) >= MAX_FEED_ENTRIES:
             break
     return entries
+
+
+def _clean_headline_title(value):
+    title = _clean_text(value)
+    title = _CHROME_TEXT_PATTERN.sub("", title)
+    title = re.sub(r"^(?:\s*[|:·-]\s*)+", "", title)
+    title = re.sub(r"(?:\s*[|:·-]\s*){2,}", " | ", title)
+    title = re.sub(
+        r"(?i)^\s*(?:show navigation menu|share-nodes)\s*[|:·-]\s*",
+        "",
+        title,
+    )
+    title = re.sub(
+        r"(?i)\s*[|:·-]\s*(?:bbc news|bbc world|the guardian|npr|"
+        r"dw news|al jazeera|rfi|el país)\s*$",
+        "",
+        title,
+    )
+    title = _clean_text(title).strip(" |:·-")
+    if not title or _CHROME_LINE_PATTERN.fullmatch(title):
+        return ""
+    return title[:500]
+
+
+def _headline_document(document):
+    title = _clean_headline_title(document.title)
+    if not title:
+        return None
+    return replace(
+        document,
+        title=title,
+        body=title,
+        blocks=(ContentBlock(kind="headline", text=title, section=document.section),),
+    )
 
 
 def _parse_sitemap(body, sitemap_url):
@@ -1120,10 +1165,15 @@ def _weak_search_results(query, documents):
         if _FRESH_PATTERN.search(query)
         else timedelta(days=7)
     )
-    return any(
-        _document_is_stale(document, max_age)
-        for document in documents
-    )
+    for document in documents:
+        if _document_is_stale(document, max_age):
+            return True
+        published = _normalize_date(document.published_at)
+        if _FRESH_PATTERN.search(query) and (
+            not published or datetime.fromisoformat(published) < datetime.now(timezone.utc) - max_age
+        ):
+            return True
+    return False
 
 
 def _merge_search_groups(groups, limit=MAX_EVIDENCE_SOURCES):
@@ -1240,12 +1290,61 @@ class LocalIndex:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_backoff (
+                    source_key TEXT PRIMARY KEY,
+                    failure_count INTEGER NOT NULL,
+                    retry_after REAL NOT NULL
+                )
+                """
+            )
 
             connection.execute("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)")
             if connection.execute(
                 "INSERT OR IGNORE INTO migrations VALUES ('crawler_only')"
             ).rowcount:
                 self._audit_legacy(connection, feeds)
+
+    def source_is_available(self, source_key):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            row = connection.execute(
+                "SELECT retry_after FROM source_backoff WHERE source_key=?",
+                (source_key,),
+            ).fetchone()
+        return row is None or row[0] <= time.time()
+
+    def record_source_failure(self, source_key):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute("PRAGMA busy_timeout=2000")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT failure_count FROM source_backoff WHERE source_key=?",
+                (source_key,),
+            ).fetchone()
+            failures = (row[0] if row else 0) + 1
+            delay = min(
+                24 * 60 * 60,
+                INDEX_REFRESH_SECONDS * (2 ** min(failures, 6)),
+            )
+            connection.execute(
+                """
+                INSERT INTO source_backoff(source_key, failure_count, retry_after)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    failure_count=excluded.failure_count,
+                    retry_after=excluded.retry_after
+                """,
+                (source_key, failures, time.time() + delay),
+            )
+        return delay
+
+    def clear_source_failure(self, source_key):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            connection.execute(
+                "DELETE FROM source_backoff WHERE source_key=?",
+                (source_key,),
+            )
 
     @staticmethod
     def _audit_legacy(db, feeds):
@@ -1615,7 +1714,61 @@ class LocalIndex:
             )
 
 
+def _boilerplate(body, title):
+    text = body.replace(title, "").strip() if title else body.strip()
+    text = re.sub(r"(?i)\b(?:home|menu|privacy policy|cookie settings|accept all|navigation|"
+                  r"contact us|skip to content|all rights reserved|loading|terms of use)\b", "", text)
+    return len(re.findall(r"\w", text)) < 50
+
+
+def _thread_reference(url):
+    try:
+        post_id, _ = reddit.ids(url)
+        return f"https://www.reddit.com/comments/{post_id}/"
+    except FetchError:
+        return ""
+
+
+def _reddit_result(document, route):
+    partial_post = document.read_status == "partial_text"
+    post = _evidence_excerpt(document, "summary")
+    docs = [replace(post, blocks=post.blocks[:2])]
+    _, target = reddit.ids(route.url) if "/s/" not in route.url else (None, None)
+    note = "Original Reddit post only. No discussion was read."
+    if partial_post:
+        note = "Partial original post text. No discussion was read."
+    if wants_discussion(route.query) or target:
+        seen = set()
+        for block in document.blocks:
+            if block.kind != "comment" or not block.permalink or block.permalink in seen:
+                continue
+            seen.add(block.permalink)
+            docs.append(Document(
+                "Comment on " + post.title, block.text, block.permalink, "Reddit", 0.4,
+                "", post.fetched_at, "reddit_comment", author=block.author,
+                citation_url=block.permalink, read_status="partial_text",
+            ))
+        if len(docs) == 1:
+            return WebResult((), "I could read the post but could not verify the requested comments.",
+                             thread_url=document.url)
+        note = "Partial thread. S1 is the author's post. Subsequent sources are individual commenters' claims."
+        if partial_post:
+            note += " The original post text is truncated."
+    return WebResult(tuple(docs), note, thread_url=document.url, sources_supplied=len(docs),
+                     pages_read=1, independent_publishers=1, exact_url_read=document.exact_url_read,
+                     fetch_ms=document.fetch_ms, extraction_ms=document.extraction_ms)
+
+
 def _read_failure(reason):
+    details = {
+        "reddit_removed": "The Reddit post was removed or deleted. I could not verify its contents.",
+        "reddit_no_body": "I could not read the Reddit post body. A title alone cannot verify the thread.",
+        "reddit_blocked": "Access to this Reddit thread was blocked.",
+        "reddit_rate_limit": "Reddit limited this request. Please try again later.",
+        "invalid_reddit_link": "Please send a public Reddit post or comment permalink.",
+    }
+    if reason in details:
+        return details[reason]
     if "timeout" in reason or "deadline" in reason:
         return "The page timed out before I could read it."
     if reason in {"robots_denied", "page_blocked"}:
@@ -1624,21 +1777,63 @@ def _read_failure(reason):
 
 
 class WebService:
-    def __init__(self, index_path, feed_sources=CURATED_FEEDS, fetcher=None):
+    @classmethod
+    def configured(cls, index_path):
+        configured_providers = []
+        for provider_name in settings.SEARCH_PROVIDERS:
+            if provider_name == "mwmbl":
+                configured_providers.append(providers.Mwmbl)
+            elif provider_name == "jina":
+                configured_providers.append(providers.Jina)
+        service = cls(index_path)
+        provider_instances = []
+        for provider_class in configured_providers:
+            if provider_class is providers.Mwmbl:
+                provider_instances.append(provider_class(service.api))
+            else:
+                provider_instances.append(provider_class(
+                    service.api,
+                    index_path,
+                    os.getenv("JINA_API_KEY", "").strip(),
+                    settings.JINA_SEARCH_MONTHLY_CALLS,
+                    settings.JINA_SEARCH_MONTHLY_TOKENS,
+                ))
+        service.provider = provider_instances[0] if provider_instances else None
+        service.additional_providers = tuple(provider_instances[1:2])
+        if settings.JINA_READER_HOSTS:
+            service.reader = providers.Reader(service.api, settings.JINA_READER_HOSTS)
+        token = os.getenv("REDDIT_ACCESS_TOKEN", "").strip()
+        if token and settings.REDDIT_USER_AGENT:
+            service.reddit_api = reddit.DataAPI(service.api, token, settings.REDDIT_USER_AGENT)
+        return service
+
+    def __init__(self, index_path, feed_sources=CURATED_FEEDS, fetcher=None, provider=None):
         self.index = LocalIndex(index_path)
         self.feed_sources = tuple(feed_sources)
+        self.rss_enabled = settings.RSS_DISCOVERY_ENABLED
         self.fetcher = fetcher or SafeFetcher()
+        self.api = providers.api_client()
+        provider_instances = (
+            tuple(provider)
+            if isinstance(provider, (tuple, list))
+            else (provider,)
+        )
+        provider_instances = tuple(
+            item for item in provider_instances if item is not None
+        )[:2]
+        self.provider = provider_instances[0] if provider_instances else None
+        self.additional_providers = tuple(provider_instances[1:])
+        self.reader = None
+        self.reddit_api = None
         self._cache = {}
         self._inflight = {}
         self._request_lock = asyncio.Lock()
         self._crawl_lock = asyncio.Lock()
         self._crawler_task = None
         self._pdf_slots = asyncio.Semaphore(2)
-        self._refresh_task = None
         self._sitemap_checked_hosts = set()
         self._commoncrawl_collection = None
         self._commoncrawl_collection_checked_at = 0.0
-        self._last_crawl = 0.0
 
     @staticmethod
     def _observe_task(task):
@@ -1653,7 +1848,8 @@ class WebService:
 
     async def start(self):
         await asyncio.to_thread(self.index.initialize, self.feed_sources)
-        self._crawler_task = asyncio.create_task(self._crawl_loop())
+        if settings.WEB_CRAWLER_ENABLED:
+            self._crawler_task = asyncio.create_task(self._crawl_loop())
 
     async def close(self):
         if self._crawler_task is not None:
@@ -1662,18 +1858,13 @@ class WebService:
                 await self._crawler_task
             except asyncio.CancelledError:
                 pass
-        if self._refresh_task is not None and not self._refresh_task.done():
-            self._refresh_task.cancel()
-            try:
-                await self._refresh_task
-            except asyncio.CancelledError:
-                pass
         requests = list(self._inflight.values())
         for task in requests:
             if not task.done():
                 task.cancel()
         if requests:
             await asyncio.gather(*requests, return_exceptions=True)
+        await self.api.aclose()
         await self.fetcher.close()
 
     async def _deduplicated(self, key, operation):
@@ -1729,30 +1920,60 @@ class WebService:
         source="web page",
         quality=0.8,
         timings=None,
-        *, public=False,
+        *, public=False, discussion=False, lead=False,
     ):
         normalized_url, _, _ = _normalize_url(url)
         read_timing = {
             "fetch_ms": 0.0,
             "extraction_ms": 0.0,
+            "dns_ms": 0.0,
+            "robots_ms": 0.0,
+            "network_ms": 0.0,
+            "stage": "fetch",
             "cache_hit": False,
         }
 
         async def read():
             fetch_started = time.perf_counter()
             host = (urlsplit(normalized_url).hostname or "").casefold()
-            fetch_url = normalized_url
-            is_reddit = (
-                host == "reddit.com"
-                or host.endswith(".reddit.com")
-            )
-            if is_reddit and not normalized_url.lower().endswith(".json"):
-                parts = urlsplit(normalized_url)
-                fetch_url = parts._replace(path=parts.path.rstrip("/") + ".json").geturl()
-            response = await self.fetcher.fetch(fetch_url)
-            read_timing["fetch_ms"] = (
-                time.perf_counter() - fetch_started
-            ) * 1000
+            if host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
+                if public:
+                    raise FetchError("request_only")
+                payload, target = await reddit.load(
+                    self.fetcher, normalized_url, self.reddit_api, discussion,
+                )
+                read_timing["fetch_ms"] = (time.perf_counter() - fetch_started) * 1000
+                read_timing["stage"] = "extraction"
+                extraction_started = time.perf_counter()
+                title, _, url, _, blocks, author, section, read_status, _ = await asyncio.to_thread(
+                    _extract_reddit_thread, payload, target,
+                )
+                read_timing["extraction_ms"] = (time.perf_counter() - extraction_started) * 1000
+                read_timing["stage"] = "complete"
+                return Document(
+                    title, blocks[1].text, url, "Reddit", 0.6, "", _utc_now(), "reddit_post",
+                    citation_url=url, blocks=blocks, author=author, section=section,
+                    read_status=read_status,
+                    fetch_ms=read_timing["fetch_ms"], extraction_ms=read_timing["extraction_ms"],
+                    exact_url_read=target == normalized_url,
+                )
+            fetch_timings = {}
+            try:
+                if isinstance(self.fetcher, SafeFetcher):
+                    response = await self.fetcher.fetch(
+                        normalized_url,
+                        timings=fetch_timings,
+                    )
+                else:
+                    response = await self.fetcher.fetch(normalized_url)
+            finally:
+                read_timing.update(fetch_timings)
+                read_timing["fetch_ms"] = (
+                    time.perf_counter() - fetch_started
+                ) * 1000
+            final_host = urlsplit(response.url).hostname or ""
+            if final_host == "reddit.com" or final_host.endswith(".reddit.com") or final_host == "redd.it":
+                raise FetchError("reddit_no_body")
             if response.status_code in (401, 403, 429, 451):
                 raise FetchError("page_blocked")
             if response.status_code != 200:
@@ -1762,10 +1983,10 @@ class WebService:
                 "text/html",
                 "application/xhtml+xml",
                 "text/plain",
-                "application/json",
                 "application/pdf",
             }:
                 raise FetchError("unsupported_content_type")
+            read_timing["stage"] = "extraction"
             extraction_started = time.perf_counter()
             if content_type == "application/pdf":
                 (
@@ -1782,26 +2003,6 @@ class WebService:
                     response.body,
                     response.url,
                 )
-                outbound_links = ()
-            elif content_type == "application/json":
-                reddit = await asyncio.to_thread(
-                    _extract_reddit_thread,
-                    response.body,
-                    response.url.removesuffix(".json"),
-                )
-                if reddit is None:
-                    raise FetchError("no_readable_content")
-                (
-                    title,
-                    body,
-                    canonical,
-                    published,
-                    blocks,
-                    author,
-                    section,
-                    read_status,
-                    raw_links,
-                ) = reddit
                 outbound_links = ()
             elif content_type == "text/plain":
                 title, body, canonical, published = await asyncio.to_thread(
@@ -1859,9 +2060,29 @@ class WebService:
                 normalized_url == final_normalized
                 and normalized_url == canonical_normalized
             )
+            from_reader = False
+            if (lead and content_type in {"text/html", "application/xhtml+xml"}
+                    and _boilerplate(body, title)):
+                raw = response.body.decode("utf-8", "replace")
+                restricted = (
+                    read_status == "blocked" or _BLOCKED_PAGE_PATTERN.search(raw)
+                    or _PAYWALL_PATTERN.search(raw)
+                    or re.search(r"(?i)paywall|log ?in|sign ?in|password|captcha|forbidden|restricted", raw)
+                )
+                if (not restricted and self.reader and normalized_url == response.url
+                        and "set-cookie" not in response.headers):
+                    body = await self.reader.read(normalized_url)
+                    from_reader = True
+                if not from_reader or _boilerplate(body, title):
+                    raise FetchError("no_readable_content")
+                if _BLOCKED_PAGE_PATTERN.search(body) or _PAYWALL_PATTERN.search(body):
+                    raise FetchError("page_blocked")
+                read_status = "partial_text"
+                blocks = ()
+                outbound_links = ()
             if read_status == "blocked":
                 raise FetchError("page_blocked")
-            if not body:
+            if not body.strip():
                 raise FetchError("no_readable_content")
             if (
                 len(body) < 1000
@@ -1873,14 +2094,17 @@ class WebService:
                 if _PAYWALL_PATTERN.search(body)
                 else "article"
             )
+            if from_reader:
+                kind = "reader_excerpt"
             if kind == "paywalled_excerpt":
                 read_status = "partial_text"
+            read_timing["stage"] = "complete"
             host = urlsplit(canonical).hostname or "unknown source"
             return Document(
                 title=title or urlsplit(canonical).hostname or "Untitled page",
                 body=body,
                 url=canonical,
-                citation_url=response.url if not is_reddit else normalized_url,
+                citation_url=response.url,
                 source=source if source != "web page" else host,
                 source_quality=quality,
                 published_at=published,
@@ -1960,7 +2184,7 @@ class WebService:
                     max_bytes=1024 * 1024,
                 )
                 if response.status_code != 200:
-                    continue
+                    raise FetchError("sitemap_http_status")
                 sitemap_type, entries = await asyncio.to_thread(
                     _parse_sitemap,
                     response.body,
@@ -1974,7 +2198,7 @@ class WebService:
                         max_bytes=1024 * 1024,
                     )
                     if response.status_code != 200:
-                        continue
+                        raise FetchError("sitemap_http_status")
                     sitemap_type, entries = await asyncio.to_thread(
                         _parse_sitemap,
                         response.body,
@@ -2318,7 +2542,7 @@ class WebService:
                 fetched_at=_utc_now(),
                 kind="feed_excerpt",
                 read_status="partial_text",
-                citation_url=source.url,
+                citation_url=entry["url"],
             )
         else:
             if not document.published_at:
@@ -2329,6 +2553,14 @@ class WebService:
         return document
 
     async def _crawl_feed(self, source, on_event=None):
+        if (
+            not self.rss_enabled
+            or not await asyncio.to_thread(
+                self.index.source_is_available,
+                source.key,
+            )
+        ):
+            return 0
         await self._notify_retrieval(on_event, "reading", source.title)
         try:
             response = await self.fetcher.fetch(source.url)
@@ -2339,13 +2571,32 @@ class WebService:
                 response.body,
                 response.url,
             )
-        except FetchError:
+        except (FetchError, asyncio.TimeoutError) as error:
+            delay = await asyncio.to_thread(
+                self.index.record_source_failure,
+                source.key,
+            )
+            reason = (
+                error.reason
+                if isinstance(error, FetchError)
+                else "timeout"
+            )
+            logger.info(
+                "Feed source backed off (source=%s, reason=%s, retry_after_seconds=%d).",
+                source.key,
+                reason,
+                delay,
+            )
             await self._notify_retrieval(
                 on_event,
                 "unavailable",
                 source.title,
             )
             raise
+        await asyncio.to_thread(
+            self.index.clear_source_failure,
+            source.key,
+        )
         await self._notify_retrieval(on_event, "read", source.title)
         if not entries:
             return 0
@@ -2369,10 +2620,29 @@ class WebService:
         return count
 
     async def _crawl_sitemap(self, source, on_event=None):
+        backoff_key = f"{source.key}:sitemap"
+        if (
+            not self.rss_enabled
+            or not await asyncio.to_thread(
+                self.index.source_is_available,
+                backoff_key,
+            )
+        ):
+            return 0
         await self._notify_retrieval(on_event, "reading", source.title)
         try:
             _, sitemap_urls = await self.fetcher.robots_sitemaps(source.url)
-        except FetchError:
+        except FetchError as error:
+            delay = await asyncio.to_thread(
+                self.index.record_source_failure,
+                backoff_key,
+            )
+            logger.info(
+                "Sitemap source backed off (source=%s, reason=%s, retry_after_seconds=%d).",
+                backoff_key,
+                error.reason,
+                delay,
+            )
             await self._notify_retrieval(
                 on_event,
                 "unavailable",
@@ -2380,6 +2650,10 @@ class WebService:
             )
             return 0
         if not sitemap_urls:
+            await asyncio.to_thread(
+                self.index.clear_source_failure,
+                backoff_key,
+            )
             await self._notify_retrieval(
                 on_event,
                 "unavailable",
@@ -2422,6 +2696,10 @@ class WebService:
                     if sitemap_type != "urlset":
                         continue
                 page_urls = entries
+                await asyncio.to_thread(
+                    self.index.clear_source_failure,
+                    backoff_key,
+                )
                 for page_url in page_urls[:3]:
                     label = safe_link_domain(page_url)
                     await self._notify_retrieval(
@@ -2454,21 +2732,44 @@ class WebService:
                         depth=0,
                     )
                     count += 1
-            except FetchError:
+            except FetchError as error:
+                delay = await asyncio.to_thread(
+                    self.index.record_source_failure,
+                    backoff_key,
+                )
+                logger.info(
+                    "Sitemap source backed off (source=%s, reason=%s, retry_after_seconds=%d).",
+                    backoff_key,
+                    error.reason,
+                    delay,
+                )
                 continue
+        if count:
+            await asyncio.to_thread(
+                self.index.clear_source_failure,
+                backoff_key,
+            )
         return count
 
     async def crawl_once(self, on_event=None):
+        if not settings.WEB_CRAWLER_ENABLED:
+            return 0
         async with self._crawl_lock:
-            results = await asyncio.gather(
-                *(
-                    self._crawl_feed(source, on_event)
-                    for source in self.feed_sources
-                ),
-                return_exceptions=True,
-            )
+            if self.rss_enabled:
+                results = await asyncio.gather(
+                    *(
+                        self._crawl_feed(source, on_event)
+                        for source in self.feed_sources
+                    ),
+                    return_exceptions=True,
+                )
+            else:
+                results = []
             total = 0
-            for source, result in zip(self.feed_sources, results):
+            for source, result in zip(
+                self.feed_sources if self.rss_enabled else (),
+                results,
+            ):
                 if isinstance(result, Exception):
                     await self._notify_retrieval(
                         on_event,
@@ -2482,7 +2783,7 @@ class WebService:
                     )
                 else:
                     total += result
-            if total == 0:
+            if total == 0 and self.rss_enabled:
                 sitemap_results = await asyncio.gather(
                     *(
                         self._crawl_sitemap(
@@ -2497,7 +2798,15 @@ class WebService:
                     value for value in sitemap_results
                     if isinstance(value, int)
                 )
-            for source in self.feed_sources:
+            available_sources = [
+                source for source in self.feed_sources
+                if self.rss_enabled
+                and await asyncio.to_thread(
+                    self.index.source_is_available,
+                    source.key,
+                )
+            ]
+            for source in available_sources:
                 try:
                     await asyncio.wait_for(
                         self._discover_site_sitemaps(
@@ -2510,12 +2819,14 @@ class WebService:
                     continue
             total += await self._crawl_frontier(on_event)
             await asyncio.to_thread(self.index.prune)
-            self._last_crawl = time.monotonic()
             logger.info("Open-web discovery cycle completed (pages=%s).", total)
             return total
 
     async def _search(self, query, relaxed=False, limit=MAX_EVIDENCE_SOURCES):
-        return await asyncio.to_thread(self.index.search, query, limit, relaxed)
+        rows = await asyncio.to_thread(self.index.search, query, limit, relaxed)
+        return [doc for doc in rows if doc.body.strip() and not _thread_reference(doc.url)
+                and doc.read_status in {"full_text", "partial_text"}
+                and search.relevant(query, doc)]
 
     async def _crawl_loop(self):
         while True:
@@ -2533,34 +2844,85 @@ class WebService:
                 )
             await asyncio.sleep(INDEX_REFRESH_SECONDS)
 
-    def _schedule_refresh(self):
-        task = self._refresh_task
-        if task is None or task.done():
-            task = asyncio.create_task(self.crawl_once())
-            task.add_done_callback(self._observe_task)
-            self._refresh_task = task
-        return task
+    async def _discover(
+        self,
+        topic,
+        guest,
+        on_event,
+        usage,
+        deep_research=False,
+        providers_to_use=None,
+        fresh_query=None,
+    ):
+        async def read(url):
+            source = safe_link_domain(url)
+            await self._notify_retrieval(on_event, "reading", source)
+            try:
+                page = await self._read_url(url, lead=True)
+            except (Exception, asyncio.CancelledError):
+                await self._notify_retrieval(on_event, "unavailable", source)
+                raise
+            await self._notify_retrieval(on_event, "read", source)
+            return page
 
-    async def _headlines(self, route, guest, on_event):
+        await self._notify_retrieval(on_event, "query", topic)
+        return await search.discover(
+            providers_to_use or self._providers_for(),
+            topic,
+            _search_variants(topic),
+            read,
+            usage,
+            guest,
+            deep_research=deep_research,
+            fresh_query=fresh_query or topic,
+        )
+
+    def _providers_for(self):
+        return tuple(
+            provider
+            for provider in (self.provider, *self.additional_providers)
+            if provider is not None
+        )[:2]
+
+    async def _headlines(self, route):
         now = datetime.now(route.zone)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         items = await asyncio.to_thread(self.index.headlines, start, now)
         if (len(items) < 3 or _document_is_stale(items[0], timedelta(minutes=15))
                 or datetime.fromisoformat(items[0].published_at) < now - timedelta(hours=2)):
-            feeds = [f for f in self.feed_sources if {"news", "world"} & set(f.topics)]
-            try:
-                await asyncio.wait_for(asyncio.gather(*(
-                    self._crawl_feed(feed, on_event) for feed in (feeds or self.feed_sources)[:6]
-                ), return_exceptions=True), timeout=2 if guest else 5)
-            except asyncio.TimeoutError:
-                pass
-            items = await asyncio.to_thread(self.index.headlines, start, datetime.now(route.zone))
-        for item in items:
-            await self._notify_retrieval(on_event, "read", item.source)
+            logger.info(
+                "Headlines using cached index only (request_id=%s, "
+                "cached_pages=%d, refresh_path=background).",
+                route.request_id or "untracked",
+                len(items),
+            )
+        items = tuple(
+            cleaned for item in items
+            if (cleaned := _headline_document(item)) is not None
+        )
+        logger.info(
+            "Headline retrieval request_id=%s provider=local_index "
+            "rss_enabled=%s pages_read=%d result_count=%d.",
+            route.request_id or "untracked",
+            self.rss_enabled,
+            len(items),
+            len(items),
+        )
         return WebResult(
-            tuple(_evidence_excerpt(item, "summary") for item in items),
-            f"Headlines published on {now.date()} in {route.zone}.",
+            items,
+            (
+                f"Headlines published on {now.date()} in {route.zone}."
+                if items
+                else "No verified headlines are available in the local index."
+            ),
             sources_supplied=len(items),
+            pages_read=len(items),
+            independent_publishers=len(_document_domains(items)),
+            provider_status=(
+                "rss_disabled"
+                if not self.rss_enabled
+                else "background_index"
+            ),
         )
 
     async def retrieve(
@@ -2579,17 +2941,20 @@ class WebService:
                 "Image search is not available yet; no image sources were retrieved.",
             )
         if route.kind == RouteKind.HEADLINES:
-            return await self._headlines(route, guest, on_event)
+            return await self._headlines(route)
         if route.kind == RouteKind.READ_URL:
             label = safe_link_domain(route.url or "")
             read_timings = {}
             await self._notify_retrieval(on_event, "reading", label)
             try:
                 document = await asyncio.wait_for(
-                    self._read_url(route.url, timings=read_timings),
+                    self._read_url(route.url, timings=read_timings,
+                                   discussion=wants_discussion(route.query)),
                     timeout=GUEST_REFRESH_SECONDS if guest else 8.0,
                 )
                 await self._notify_retrieval(on_event, "read", label)
+                if document.kind == "reddit_post":
+                    return _reddit_result(document, route)
                 excerpt = _evidence_excerpt(document, route.query)
                 result = WebResult(
                     (excerpt,),
@@ -2606,11 +2971,15 @@ class WebService:
                 )
                 logger.info(
                     "Web retrieval complete (request_id=%s, route=%s, "
+                    "dns_ms=%.1f, robots_ms=%.1f, network_ms=%.1f, "
                     "fetch_ms=%.1f, extraction_ms=%.1f, "
                     "exact_url_read=%s, cache_hit=%s, "
                     "evidence_chars=%s).",
                     request_id or route.request_id or "untracked",
                     route.kind.value,
+                    read_timings.get("dns_ms", 0.0),
+                    read_timings.get("robots_ms", 0.0),
+                    read_timings.get("network_ms", 0.0),
                     result.fetch_ms,
                     result.extraction_ms,
                     result.exact_url_read,
@@ -2626,11 +2995,16 @@ class WebService:
                 )
                 logger.info(
                     "Web retrieval unavailable (request_id=%s, route=%s, "
-                    "stage=fetch_or_extract, reason=timeout, "
-                    "fetch_ms=%.1f, extraction_ms=%.1f, "
+                    "stage=%s, reason=timeout, dns_ms=%.1f, "
+                    "robots_ms=%.1f, network_ms=%.1f, fetch_ms=%.1f, "
+                    "extraction_ms=%.1f, "
                     "exact_url_read=False).",
                     request_id or route.request_id or "untracked",
                     route.kind.value,
+                    read_timings.get("stage", "fetch"),
+                    read_timings.get("dns_ms", 0.0),
+                    read_timings.get("robots_ms", 0.0),
+                    read_timings.get("network_ms", 0.0),
                     read_timings.get("fetch_ms", 0.0),
                     read_timings.get("extraction_ms", 0.0),
                 )
@@ -2649,18 +3023,24 @@ class WebService:
                 )
                 logger.info(
                     "Web retrieval unavailable (request_id=%s, route=%s, "
-                    "stage=fetch_or_extract, reason=%s, "
-                    "fetch_ms=%.1f, extraction_ms=%.1f, "
+                    "stage=%s, reason=%s, dns_ms=%.1f, "
+                    "robots_ms=%.1f, network_ms=%.1f, fetch_ms=%.1f, "
+                    "extraction_ms=%.1f, "
                     "exact_url_read=False).",
                     request_id or route.request_id or "untracked",
                     route.kind.value,
+                    read_timings.get("stage", "fetch"),
                     error.reason,
+                    read_timings.get("dns_ms", 0.0),
+                    read_timings.get("robots_ms", 0.0),
+                    read_timings.get("network_ms", 0.0),
                     read_timings.get("fetch_ms", 0.0),
                     read_timings.get("extraction_ms", 0.0),
                 )
                 return WebResult(
                     (),
                     _read_failure(error.reason),
+                    thread_url=_thread_reference(route.url),
                     fetch_ms=read_timings.get("fetch_ms", 0.0),
                     extraction_ms=read_timings.get("extraction_ms", 0.0),
                 )
@@ -2681,80 +3061,64 @@ class WebService:
             if deep_research
             else FAST_LOOKUP_PAGE_BUDGET
         )
-        indexed_documents = await self._search(
-            query,
-            limit=evidence_budget,
-        )
-        relaxed_documents = []
-        needs_freshness = bool(_FRESH_PATTERN.search(query))
-        should_refresh = (
-            not indexed_documents
-            or needs_freshness
-            or time.monotonic() - self._last_crawl > INDEX_REFRESH_SECONDS
-        )
-        refresh_scheduled = False
-        refresh_task = None
-        if should_refresh:
-            refresh_task = self._schedule_refresh()
-            refresh_scheduled = True
-        if refresh_task is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(refresh_task),
-                    timeout=DEEP_RESEARCH_FRESH_WAIT_SECONDS if deep_research else 0.25,
+        topic = search.topic(query) if not route.local_only and not route.url else ""
+        local_query = topic or query
+        indexed_documents = await self._search(local_query, limit=evidence_budget)
+        if search.is_fresh_query(query):
+            indexed_documents = [
+                document for document in indexed_documents
+                if search.fresh_enough(query, document)
+            ]
+        usage = providers.Usage()
+        external = []
+        active_providers = self._providers_for()
+        if active_providers:
+            usage.name = "+".join(item.name for item in active_providers)
+            usage.status = "local_match" if topic else "private_query"
+            if topic and (search.EXPLICIT.search(query) or deep_research
+                          or _weak_search_results(query, indexed_documents)):
+                external = await self._discover(
+                    topic,
+                    guest,
+                    on_event,
+                    usage,
+                    deep_research=deep_research,
+                    providers_to_use=active_providers,
+                    fresh_query=query,
                 )
-            except asyncio.TimeoutError:
-                pass
-            indexed_documents = await self._search(query, limit=evidence_budget)
 
+        logger.info(
+            "Discovery request_id=%s provider=%s status=%s attempts=%d leads=%d "
+            "extracted=%d relevant=%d provider_ms=%.1f provider_stats=%s",
+            request_id or route.request_id or "untracked", usage.name, usage.status,
+            usage.attempts, usage.leads, usage.pages, len(external), usage.elapsed_ms,
+            usage.provider_stats,
+        )
+        if external:
+            logger.info("Provider pages request_id=%s publishers=%s",
+                        request_id or route.request_id or "untracked",
+                        ",".join(safe_link_domain(doc.url) for doc in external))
         groups = [
             [shared_document] if shared_document is not None else [],
-            indexed_documents,
+            external, indexed_documents,
         ]
         documents = _merge_search_groups(groups, limit=evidence_budget)
-        for document in documents:
-            await self._notify_retrieval(
-                on_event,
-                "read",
-                document.source,
-            )
+        documents = search.rank_documents(local_query, documents)
 
         variants_used = 0
         expansion_deadline = (
             time.monotonic()
-            + WEAK_SEARCH_TIME_BUDGET_SECONDS
+            + (0.15 if guest else WEAK_SEARCH_TIME_BUDGET_SECONDS)
         )
         if _weak_search_results(query, documents):
-            if not documents:
-                try:
-                    relaxed_documents = await asyncio.wait_for(
-                        self._search(
-                            query,
-                            relaxed=True,
-                            limit=evidence_budget,
-                        ),
-                        timeout=max(
-                            0,
-                            expansion_deadline - time.monotonic(),
-                        ),
-                    )
-                except asyncio.TimeoutError:
-                    relaxed_documents = []
-            else:
-                try:
-                    relaxed_documents = await asyncio.wait_for(
-                        self._search(
-                            query,
-                            relaxed=True,
-                            limit=evidence_budget,
-                        ),
-                        timeout=max(
-                            0,
-                            expansion_deadline - time.monotonic(),
-                        ),
-                    )
-                except asyncio.TimeoutError:
-                    relaxed_documents = []
+            try:
+                relaxed_documents = await asyncio.wait_for(
+                    self._search(local_query, relaxed=True, limit=evidence_budget),
+                    timeout=max(0, expansion_deadline - time.monotonic()),
+                )
+            except asyncio.TimeoutError:
+                relaxed_documents = []
+            relaxed_documents = [d for d in relaxed_documents if search.relevant(local_query, d)]
             if relaxed_documents:
                 groups.append(relaxed_documents)
                 documents = _merge_search_groups(
@@ -2762,7 +3126,7 @@ class WebService:
                     limit=evidence_budget,
                 )
 
-            variants = _search_variants(query)
+            variants = _search_variants(local_query)
             if variants:
                 remaining = expansion_deadline - time.monotonic()
                 if remaining > 0:
@@ -2786,7 +3150,11 @@ class WebService:
                         )
                     except asyncio.TimeoutError:
                         variant_results = []
-                    for strict_variant, relaxed_variant in variant_results:
+                    for variant, (strict_variant, relaxed_variant) in zip(variants, variant_results):
+                        strict_variant = [
+                            d for d in strict_variant if search.relevant(variant, d)
+                        ]
+                        relaxed_variant = [d for d in relaxed_variant if search.relevant(variant, d)]
                         variants_used += 1
                         if strict_variant:
                             groups.append(strict_variant)
@@ -2798,7 +3166,7 @@ class WebService:
                     )
 
             if (
-                _weak_search_results(query, documents)
+                not external and _weak_search_results(query, documents)
                 and time.monotonic() < expansion_deadline
             ):
                 remaining = expansion_deadline - time.monotonic()
@@ -2814,31 +3182,25 @@ class WebService:
                     ),
                 )
                 if linked_documents:
-                    groups.append(linked_documents)
-                    documents = _merge_search_groups(groups)
+                    groups.append([d for d in linked_documents if search.relevant(local_query, d)])
+                    documents = _merge_search_groups(groups, limit=evidence_budget)
 
+        for doc in documents:
+            if doc not in indexed_documents and doc not in external and doc is not shared_document:
+                await self._notify_retrieval(on_event, "read", doc.source)
         distinct_domains = _document_domains(documents)
         note = ""
         if not documents:
-            note = (
-                "No matching readable pages were available in the local "
-                "index or followed source links for this request. Background "
-                "open-web discovery may improve later coverage; do not imply "
-                "that a broad web search was performed."
-            )
+            note = "No relevant readable pages were verified within the retrieval budget."
         elif len(documents) < 3 or len(distinct_domains) < 3:
             note = (
                 f"Evidence is thin: {len(documents)} readable page(s) across "
                 f"{len(distinct_domains)} domain(s) were available within the "
                 "retrieval budget."
             )
-        if refresh_scheduled:
-            if note:
-                note += " "
-            note += (
-                "Background discovery has been scheduled; this reply uses "
-                "only pages already read within its retrieval budget."
-            )
+        if usage.status in {"disabled", "private_query", "unconfigured", "quota_exhausted",
+                            "timeout", "unavailable", "no_match", "rate_limited", "invalid_response"}:
+            note += f" Only local coverage was available. External discovery status: {usage.status}."
         if documents and any(
             _document_is_stale(document, timedelta(days=7))
             for document in documents
@@ -2854,18 +3216,25 @@ class WebService:
                 "only cited pages were actually read."
             )
         duration_ms = (time.perf_counter() - started) * 1000
-        fetch_ms = shared_link_timings.get("fetch_ms", 0.0) + sum(
+        unread_timing_docs = (
             document.fetch_ms
             for document in documents
-            if document is not shared_document
+            if document is not shared_document and document.url not in usage.read_urls
         )
-        extraction_ms = shared_link_timings.get(
-            "extraction_ms",
-            0.0,
-        ) + sum(
+        unread_extraction_docs = (
             document.extraction_ms
             for document in documents
-            if document is not shared_document
+            if document is not shared_document and document.url not in usage.read_urls
+        )
+        fetch_ms = (
+            shared_link_timings.get("fetch_ms", 0.0)
+            + usage.fetch_ms
+            + sum(unread_timing_docs)
+        )
+        extraction_ms = (
+            shared_link_timings.get("extraction_ms", 0.0)
+            + usage.extraction_ms
+            + sum(unread_extraction_docs)
         )
         exact_url_read = bool(
             shared_document and shared_document.exact_url_read
@@ -2874,22 +3243,25 @@ class WebService:
             document.url
             for group in groups
             for document in group
-        })
+        } | usage.candidate_urls)
         pages_indexed = await asyncio.to_thread(
             self.index.pages_indexed_count
         )
-        pages_read = len(documents)
+        pages_read = len({
+            document.url
+            for group in groups
+            for document in group
+        } | usage.read_urls)
         independent_publishers = len(distinct_domains)
         sources_supplied = len(documents)
         result = WebResult(
             tuple(_evidence_excerpt(document, query) for document in documents),
             note,
-            background_refresh_pending=(
-                refresh_task is not None and not refresh_task.done()
-            ),
             duration_ms=duration_ms,
             variants_used=variants_used,
             read_domains=tuple(sorted(distinct_domains)),
+            provider_status=usage.status,
+            provider_calls=usage.attempts,
             pages_indexed=pages_indexed,
             candidates_found=candidates_found,
             pages_read=pages_read,
@@ -2907,8 +3279,8 @@ class WebService:
             "fetch_ms=%.1f, extraction_ms=%.1f, exact_url_read=%s, "
             "evidence_chars=%s, variants=%s, pages_read=%s, "
             "independent_publishers=%s, sources_supplied=%s, "
-            "pages_indexed=%s, candidates_found=%s, domains=%s, "
-            "background_refresh=%s).",
+            "pages_indexed=%s, candidates_found=%s, "
+            "provider_status=%s).",
             request_id or route.request_id or "untracked",
             route.kind.value,
             duration_ms,
@@ -2922,7 +3294,6 @@ class WebService:
             sources_supplied,
             pages_indexed,
             candidates_found,
-            ",".join(sorted(distinct_domains)) or "none",
-            refresh_scheduled,
+            usage.status,
         )
         return result

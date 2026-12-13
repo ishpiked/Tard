@@ -143,6 +143,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 request_text,
                 bot_username,
                 request_id=request_id,
+                previous_thread=history[-1].get("reddit") if history else None,
             )
             if standalone_mention:
                 logger.info(
@@ -152,6 +153,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     route.kind.value,
                 )
                 try:
+                    delivery_started = time.perf_counter()
                     delivered = await send_answer(
                         update.message,
                         BARE_MENTION_REPLY,
@@ -167,6 +169,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     return
                 request.delivered = delivered
+                request.delivery_ms = round((time.perf_counter() - delivery_started) * 1000, 1)
                 if delivered:
                     record_turn(history, message_context, BARE_MENTION_REPLY)
                 return
@@ -342,6 +345,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 request_id=request_id,
             )
             request.delivered = delivered
+            request.delivery_ms = round((time.perf_counter() - delivery_started) * 1000, 1)
             if not delivered:
                 if preview is not None:
                     await preview.terminate("Answer delivery failed.")
@@ -403,3 +407,5 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         record_turn(history, message_context, answer)
+        if getattr(web_result, "thread_url", None):
+            history[-1]["reddit"] = web_result.thread_url

@@ -121,6 +121,8 @@ async def answer_guest_query(
                      type(error.__cause__).__name__)
         raise
     finally:
+        if request:
+            request.delivery_ms = round((time.perf_counter() - delivery_started) * 1000, 1)
         if delivery_succeeded:
             acknowledge(text if safe_html else "")
             if request:

@@ -35,6 +35,7 @@ from services.web import (
     _extract_reader_document,
     _extract_reddit_thread,
     _extract_pdf_document,
+    _headline_document,
     _parse_feed,
     _parse_sitemap,
 )
@@ -309,7 +310,10 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         html = (
             "<html><head><title>BBC Home</title></head><body>"
             "<nav>BBC navigation</nav><main>"
-            "<a href='/news/articles/local-story'>Local council opens Friday</a>"
+            "<div class='share-nodes'>share-nodes</div>"
+            "<div class='player-controls'>Show navigation menu</div>"
+            "<a href='/news/articles/local-story'>Local council opens Friday"
+            "<span class='share-toolbar'>share-nodes</span></a>"
             "<a href='/news/articles/weather-story'>Heavy rain warning</a>"
             "<a href='/news/articles/local-story'>Local council opens Friday</a>"
             "</main><footer>Footer</footer></body></html>"
@@ -340,6 +344,23 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Local council", body)
         self.assertNotIn("BBC navigation", body)
         self.assertNotIn("Footer", body)
+        self.assertNotIn("Show navigation menu", body)
+        self.assertNotIn("share-nodes", body)
+
+    def test_headline_document_removes_navigation_prefix(self):
+        headline = _headline_document(Document(
+            "Show navigation menu | share-nodes | City council announces plan",
+            "Navigation text and player controls.",
+            "https://news.example/story",
+            "Regional News",
+            0.8,
+            "2026-03-01T10:00:00+00:00",
+            "",
+            "feed_excerpt",
+        ))
+
+        self.assertEqual(headline.title, "City council announces plan")
+        self.assertNotIn("navigation", headline.body.casefold())
 
     def test_reddit_thread_separates_post_and_comments(self):
         payload = json.dumps([
@@ -439,14 +460,16 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
         feed = b"""<?xml version="1.0"?>
         <rss xmlns:content="http://purl.org/rss/1.0/modules/content/">
         <channel><item>
-          <title>Public report</title>
+          <title>Show navigation menu | share-nodes | Public report</title>
           <link>https://example.org/report</link>
-          <content:encoded><![CDATA[<p>A <b>readable</b> summary.</p>]]></content:encoded>
+          <content:encoded><![CDATA[<p>A <b>readable</b> summary.</p>
+            <p>Show navigation menu</p><p>share-nodes</p>]]></content:encoded>
           <description><![CDATA[<p>Short fallback.</p>]]></description>
         </item></channel></rss>"""
         entries = _parse_feed(feed, "https://example.org/feed.xml")
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["summary"], "A readable summary.")
+        self.assertEqual(entries[0]["title"], "Public report")
         self.assertEqual(entries[0]["url"], "https://example.org/report")
 
     def test_article_extraction_keeps_bounded_outbound_links(self):
@@ -811,6 +834,124 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_feed_fallback_cites_the_individual_story(self):
+        class BlockedFetcher:
+            async def fetch(self, url, max_bytes=None):
+                raise FetchError("robots_denied")
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=BlockedFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            source = FeedSource(
+                key="regional",
+                title="Regional News",
+                url="https://news.example/feed.xml",
+                quality=0.8,
+                topics=("local",),
+            )
+            entry = {
+                "title": "Council opens new library",
+                "summary": "The library opens on Friday.",
+                "url": "https://news.example/story/library",
+                "published_at": "2026-03-01T10:00:00+00:00",
+            }
+
+            document = await service._refresh_entry(entry, source)
+
+            self.assertEqual(document.kind, "feed_excerpt")
+            self.assertEqual(document.citation_url, entry["url"])
+            self.assertNotEqual(document.citation_url, source.url)
+            await service.close()
+
+    async def test_failed_feed_is_backed_off_across_refresh_attempts(self):
+        class FailingFetcher:
+            def __init__(self):
+                self.calls = 0
+
+            async def fetch(self, url, max_bytes=None):
+                self.calls += 1
+                raise FetchError("robots_denied")
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = FailingFetcher()
+            source = FeedSource(
+                key="failing-news",
+                title="Failing News",
+                url="https://news.example/feed.xml",
+                quality=0.8,
+                topics=("news",),
+            )
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(source,),
+                fetcher=fetcher,
+            )
+            await asyncio.to_thread(service.index.initialize)
+
+            with self.assertRaises(FetchError):
+                await service._crawl_feed(source)
+
+            self.assertEqual(await service._crawl_feed(source), 0)
+            self.assertEqual(fetcher.calls, 1)
+            self.assertFalse(await asyncio.to_thread(
+                LocalIndex(service.index.path).source_is_available,
+                source.key,
+            ))
+            await service.close()
+
+    async def test_direct_read_failure_logs_stage_timings_without_url(self):
+        class TimedFailureFetcher(SafeFetcher):
+            async def fetch(
+                self,
+                url,
+                max_bytes=1024,
+                timings=None,
+            ):
+                timings.update({
+                    "stage": "dns",
+                    "dns_ms": 1.2,
+                    "robots_ms": 0.0,
+                    "network_ms": 0.0,
+                })
+                raise FetchError("dns_failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = WebService(
+                Path(directory) / "web.sqlite3",
+                feed_sources=(),
+                fetcher=TimedFailureFetcher(),
+            )
+            await asyncio.to_thread(service.index.initialize)
+            with self.assertLogs("services.web", level="INFO") as captured:
+                result = await service.retrieve(
+                    Route(
+                        RouteKind.READ_URL,
+                        "https://private.example/path",
+                        "https://private.example/path",
+                    ),
+                    request_id="request-test",
+                )
+
+            log = "\n".join(captured.output)
+            self.assertEqual(result.documents, ())
+            self.assertIn("request_id=request-test", log)
+            self.assertIn("stage=dns, reason=dns_failure", log)
+            self.assertIn("dns_ms=1.2", log)
+            self.assertIn("robots_ms=0.0", log)
+            self.assertIn("network_ms=0.0", log)
+            self.assertNotIn("private.example", log)
+            await service.close()
+
     async def test_strict_and_relaxed_ranked_matching(self):
         with tempfile.TemporaryDirectory() as directory:
             index = LocalIndex(Path(directory) / "web.sqlite3")
@@ -905,7 +1046,6 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 ),
             )
-            service._last_crawl = time.monotonic()
             result = await service.retrieve(Route(
                 RouteKind.SEARCH,
                 query="rare polymer catalyst",
@@ -924,14 +1064,13 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             )
             await service.close()
 
-    async def test_search_returns_without_waiting_for_background_crawl(self):
-        release_crawl = asyncio.Event()
-        crawl_started = asyncio.Event()
-
+    async def test_search_does_not_start_a_feed_or_crawl_refresh(self):
         class SlowFetcher:
+            def __init__(self):
+                self.calls = 0
+
             async def fetch(self, url, max_bytes=None):
-                crawl_started.set()
-                await release_crawl.wait()
+                self.calls += 1
                 return FetchResponse(url, 404, {}, b"")
 
             async def robots_sitemaps(self, url):
@@ -948,10 +1087,11 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             topics=("news",),
         )
         with tempfile.TemporaryDirectory() as directory:
+            fetcher = SlowFetcher()
             service = WebService(
                 Path(directory) / "web.sqlite3",
                 feed_sources=(source,),
-                fetcher=SlowFetcher(),
+                fetcher=fetcher,
             )
             await asyncio.to_thread(service.index.initialize)
             started = asyncio.get_running_loop().time()
@@ -963,15 +1103,9 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 timeout=0.5,
             )
             elapsed = asyncio.get_running_loop().time() - started
-            self.assertTrue(result.background_refresh_pending)
+            self.assertFalse(result.background_refresh_pending)
             self.assertLess(elapsed, 0.5)
-            await asyncio.wait_for(crawl_started.wait(), timeout=0.5)
-            release_crawl.set()
-            await asyncio.wait_for(service._refresh_task, timeout=1)
-            await asyncio.gather(
-                *tuple(service._inflight.values()),
-                return_exceptions=True,
-            )
+            self.assertEqual(fetcher.calls, 0)
             await service.close()
 
     async def test_permitted_sitemaps_and_commoncrawl_seed_unknown_domains(self):
@@ -1216,11 +1350,6 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     return_exceptions=True,
                 )
             finally:
-                if service._refresh_task is not None:
-                    await asyncio.gather(
-                        service._refresh_task,
-                        return_exceptions=True,
-                    )
                 await asyncio.gather(
                     *tuple(service._inflight.values()),
                     return_exceptions=True,

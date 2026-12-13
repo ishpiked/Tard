@@ -25,6 +25,8 @@ class Request:
     first_ms: float | None = None
     retrieval_ms: float | None = None
     delivered: bool = False
+    model_ms: float = 0.0
+    delivery_ms: float = 0.0
 
     def elapsed(self):
         return round((time.perf_counter() - self.started) * 1000, 1)
@@ -70,30 +72,94 @@ class Request:
             return NO_NEWS
         if route.kind == RouteKind.READ_URL and not self.sources:
             return getattr(result, "note", "") or "The page could not be read before the deadline."
+        lookup = route.kind in {RouteKind.SEARCH, RouteKind.RESEARCH}
+        status = getattr(result, "provider_status", "")
+        if lookup and not getattr(result, "documents", ()):
+            if status == "disabled":
+                return (
+                    "I couldn't verify relevant pages for this request. "
+                    "External discovery is disabled."
+                )
+            if status in {"rate_limited", "quota_exhausted"}:
+                return "Search reached its usage limit and local sources did not verify an answer."
+            if status == "private_query":
+                return "I kept this lookup local and could not verify a match. Try a standalone public topic."
+            return "I couldn't verify a relevant page for this request with the available sources."
+
+        news = route.kind == RouteKind.HEADLINES
+        timeout = 6 if guest else 90
+        if news:
+            timeout = 2.5 if guest else 5
+        elif route.kind == RouteKind.SEARCH and not guest:
+            timeout = 20
+        started = time.perf_counter()
         try:
             answer = await asyncio.wait_for(
                 generator(messages, context.application.bot_data["model_client"],
                           request_id=self.id, **kwargs),
-                timeout=6 if guest else 90,
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
             logger.warning("Generation deadline request_id=%s", self.id)
             if not self.sources:
                 return "The answer took too long. Please try a shorter question."
             answer = ""
-        if self.sources and not answer.strip():
-            return self.excerpts(result)
+        except Exception:
+            if not self.sources:
+                raise
+            logger.warning("Synthesis unavailable request_id=%s", self.id)
+            answer = ""
+        finally:
+            self.model_ms = round((time.perf_counter() - started) * 1000, 1)
+        if self.sources:
+            cited = any(f"[{key}]" in answer for key in self.sources)
+            if news and not cited:
+                return self.headlines(result)
+            if not cited and not re.search(
+                r"(?i)could not|couldn.t|cannot|can.t|insufficient|unverified|unable|no relevant", answer
+            ):
+                answer = self.excerpts(result)
+            elif not answer.strip() or re.search(
+                r"(?i)(?:no (?:live )?internet access|(?:can't|cannot|don't have|do not have) "
+                r"(?:access to |browse |search )?(?:the )?(?:live )?(?:internet|web))", answer
+            ):
+                answer = self.excerpts(result)
+        if lookup and status in {"disabled", "quota_exhausted", "unconfigured",
+                                 "unavailable", "rate_limited", "timeout", "no_match"}:
+            if "thin" in getattr(result, "note", "") or len(self.sources or {}) < 3:
+                answer += "\n\nLocal source coverage is limited."
         return answer
+
+    def headlines(self, result):
+        lines = ["**Today's headlines**"]
+        for index, doc in enumerate(result.documents, 1):
+            if f"S{index}" not in self.sources:
+                continue
+            title = re.sub(r"[^\w\s.,:;!?'\u2019-]", "", " ".join(doc.title.split()))[:180]
+            publisher = re.sub(
+                r"[^\w\s.,:;!?'\u2019-]", "", " ".join(doc.source.split())
+            )[:100] or "Publisher unavailable"
+            published = (
+                doc.published_at[:10]
+                if re.match(r"^\d{4}-\d{2}-\d{2}", doc.published_at)
+                else "date unavailable"
+            )
+            label = " (feed excerpt)" if doc.kind == "feed_excerpt" else ""
+            lines.append(
+                f"- **{title}**{label}\n  {publisher}, {published} [S{index}]"
+            )
+        return "\n".join(lines)
 
     def excerpts(self, result):
         # Quote only literal text. Never interpret source markup or source IDs.
         def literal(value):
             return re.sub(r"[^\w\s.,:;!?'\u2019-]", "", " ".join(value.split()))
 
-        lines = ["I ran out of time for a summary. Here are the source excerpts."]
+        lines = ["Here are the source excerpts I could verify."]
         for index, doc in enumerate(result.documents, 1):
             if f"S{index}" in self.sources:
-                label = "Feed excerpt" if doc.kind == "feed_excerpt" else "Excerpt"
+                label = {"feed_excerpt": "Feed excerpt", "reddit_post": "Original post",
+                         "reddit_comment": "Comment excerpt"}.get(doc.kind, "Excerpt")
                 lines.append(f"**{label}** {literal(doc.title[:120])} [S{index}]\n"
                              f"> {literal(doc.body[:240])}")
         return "\n\n".join(lines)
@@ -111,8 +177,9 @@ def traced(make_id):
                 current.reset(token)
                 logger.info(
                     "Request ended request_id=%s delivered=%s retrieval_ms=%s "
-                    "first_answer_ack_ms=%s final_ack_ms=%s sources_supplied=%d sources_cited=%d",
-                    request.id, request.delivered, request.retrieval_ms, request.first_ms,
+                    "model_ms=%s telegram_ms=%s first_answer_ack_ms=%s final_ack_ms=%s sources_supplied=%d sources_cited=%d",
+                    request.id, request.delivered, request.retrieval_ms,
+                    request.model_ms, request.delivery_ms, request.first_ms,
                     request.elapsed() if request.delivered else None,
                     len(request.sources or {}), len(request.cited),
                 )

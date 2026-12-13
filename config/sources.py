@@ -82,11 +82,25 @@ CURATED_FEEDS = (
         topics=("world", "regional", "news"),
     ),
     FeedSource(
+        key="bbc-sport",
+        title="BBC Sport",
+        url="https://feeds.bbci.co.uk/sport/rss.xml",
+        quality=0.9,
+        topics=("sports", "football", "cricket", "match", "score"),
+    ),
+    FeedSource(
         key="guardian",
         title="The Guardian World",
         url="https://www.theguardian.com/world/rss",
         quality=0.85,
         topics=("world", "regional", "analysis"),
+    ),
+    FeedSource(
+        key="guardian-sport",
+        title="The Guardian Sport",
+        url="https://www.theguardian.com/sport/rss",
+        quality=0.9,
+        topics=("sports", "football", "cricket", "match", "score"),
     ),
     FeedSource(
         key="rfi",
