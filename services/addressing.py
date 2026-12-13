@@ -7,6 +7,25 @@ from telegram.ext import ContextTypes
 from services.conversation import has_message_content
 
 
+async def get_bot_username(context: ContextTypes.DEFAULT_TYPE):
+    username = context.bot.username
+    if not username:
+        username = (await context.bot.get_me()).username
+    return username
+
+
+def strip_bot_mention(text, bot_username):
+    if not text or not bot_username:
+        return None
+    mention = re.compile(
+        rf"(?<![\w@])@{re.escape(bot_username)}(?!\w)",
+        re.IGNORECASE,
+    )
+    if mention.search(text) is None:
+        return None
+    return mention.sub("", text).strip()
+
+
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     message = update.effective_message
@@ -25,9 +44,7 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         return True
 
-    bot_username = context.bot.username
-    if not bot_username:
-        bot_username = (await context.bot.get_me()).username
+    bot_username = await get_bot_username(context)
     if not bot_username or not message.text:
         return False
 

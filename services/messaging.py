@@ -32,6 +32,34 @@ _BLOCK_TAG_PATTERN = re.compile(
     r"(?:\s+[^<>]*?)?(?P<self_close>/)?>"
 )
 
+_RICH_FORMAT_REJECTION_PATTERN = re.compile(
+    r"(?:can't parse|cannot parse|parse entities|parse mode|"
+    r"unsupported start tag|tag.*not closed|tag.*not opened|"
+    r"entity.*bounds|message.*too long|text.*too long|"
+    r"message_too_long|message is too long)",
+    re.IGNORECASE,
+)
+_MISSING_REPLY_TARGET_PATTERN = re.compile(
+    r"(?:replied message not found|reply.*not found|"
+    r"message (?:to be )?replied to not found|"
+    r"message_id_invalid)",
+    re.IGNORECASE,
+)
+
+
+def _sanitized_telegram_error(error):
+    description = getattr(error, "message", "") or str(error)
+    if _RICH_FORMAT_REJECTION_PATTERN.search(description):
+        return "rich_format_or_size_rejection"
+    if _MISSING_REPLY_TARGET_PATTERN.search(description):
+        return "missing_reply_target"
+    if isinstance(error, (asyncio.TimeoutError, TelegramError)):
+        return "routing_or_delivery_timeout" if isinstance(
+            error,
+            asyncio.TimeoutError,
+        ) else "routing_or_permission_error"
+    return "routing_or_permission_error"
+
 
 class _RichHTMLValidator(HTMLParser):
     def __init__(self):
@@ -194,31 +222,139 @@ def is_valid_rich_html(text):
     return True
 
 
-async def reply_plain_answer(message, text, reply_to_original=True):
+def _plain_chunk(text, chunk_index=0):
+    if len(text) <= 4000:
+        return text, ""
+    split_at = text.rfind("\n", 0, 4000)
+    if split_at < 2000:
+        split_at = text.rfind(" ", 0, 4000)
+    if split_at < 2000:
+        # Telegram counts Unicode characters, and Python indices are
+        # character-safe, so emoji sequences are not cut bytewise.
+        split_at = 4000
+    chunk = text[:split_at].rstrip()
+    remainder = text[split_at:].lstrip()
+    return chunk, remainder
+
+
+async def reply_plain_answer(
+    message,
+    text,
+    reply_to_original=True,
+    bot=None,
+    chunk_index=0,
+    request_id=None,
+):
     text = plain_text(text)
     if not text:
         text = "I could not format a readable response. Please try again."
     is_first_chunk = True
     while text:
-        if len(text) <= 4000:
-            chunk, text = text, ""
-        else:
-            split_at = text.rfind("\n", 0, 4000)
-            if split_at < 2000:
-                split_at = text.rfind(" ", 0, 4000)
-            if split_at < 2000:
-                split_at = 4000
-            chunk, text = text[:split_at].rstrip(), text[split_at:].lstrip()
+        chunk, text = _plain_chunk(text)
+        parameters = {"chat_id": message.chat_id, "text": chunk}
         if is_first_chunk and reply_to_original:
-            await message.reply_text(
-                chunk,
-                reply_parameters=ReplyParameters(
-                    message_id=message.message_id,
-                ),
+            parameters["reply_parameters"] = {
+                "message_id": message.message_id,
+            }
+        if message.message_thread_id is not None:
+            parameters["message_thread_id"] = message.message_thread_id
+        if (
+            getattr(message, "business_connection_id", None)
+            is not None
+        ):
+            parameters["business_connection_id"] = (
+                message.business_connection_id
             )
+        reply_set = "reply_parameters" in parameters
+        topic_set = "message_thread_id" in parameters
+        if is_first_chunk and reply_to_original:
+            try:
+                if bot is not None:
+                    await bot.do_api_request("sendMessage", parameters)
+                else:
+                    await message.reply_text(
+                        chunk,
+                        parse_mode=None,
+                        reply_parameters=ReplyParameters(
+                            message_id=message.message_id,
+                        ),
+                    )
+            except (BadRequest, asyncio.TimeoutError, TelegramError) as error:
+                reason = _sanitized_telegram_error(error)
+                logger.warning(
+                    "Telegram plain send failed "
+                    "(request_id=%s, stage=sendMessage, "
+                    "chunk_index=%s, chunk_length=%s, "
+                    "reply_set=%s, topic_set=%s, reason=%s).",
+                    request_id or "untracked",
+                    chunk_index,
+                    len(chunk),
+                    reply_set,
+                    topic_set,
+                    reason,
+                )
+                if (
+                    isinstance(error, BadRequest)
+                    and reason == "missing_reply_target"
+                ):
+                    parameters.pop("reply_parameters", None)
+                    retry_reply_set = False
+                    try:
+                        if bot is not None:
+                            await bot.do_api_request(
+                                "sendMessage",
+                                parameters,
+                            )
+                        else:
+                            await message.reply_text(
+                                chunk,
+                                parse_mode=None,
+                                do_quote=False,
+                            )
+                    except Exception as retry_error:
+                        logger.warning(
+                            "Telegram plain send failed "
+                            "(request_id=%s, "
+                            "stage=sendMessage_without_reply, "
+                            "chunk_index=%s, chunk_length=%s, "
+                            "reply_set=%s, topic_set=%s, reason=%s).",
+                            request_id or "untracked",
+                            chunk_index,
+                            len(chunk),
+                            retry_reply_set,
+                            topic_set,
+                            _sanitized_telegram_error(retry_error),
+                        )
+                        return False
+                else:
+                    return False
         else:
-            await message.reply_text(chunk, do_quote=False)
+            try:
+                if bot is not None:
+                    await bot.do_api_request("sendMessage", parameters)
+                else:
+                    await message.reply_text(
+                        chunk,
+                        parse_mode=None,
+                        do_quote=False,
+                    )
+            except (BadRequest, asyncio.TimeoutError, TelegramError) as error:
+                logger.warning(
+                    "Telegram plain send failed "
+                    "(request_id=%s, stage=sendMessage, "
+                    "chunk_index=%s, chunk_length=%s, "
+                    "reply_set=%s, topic_set=%s, reason=%s).",
+                    request_id or "untracked",
+                    chunk_index,
+                    len(chunk),
+                    reply_set,
+                    topic_set,
+                    _sanitized_telegram_error(error),
+                )
+                return False
         is_first_chunk = False
+        chunk_index += 1
+    return True
 
 
 def _top_level_blocks(text):
@@ -324,6 +460,8 @@ class RichMessageDraft:
         self._research_link = False
         self._link_state = "reading"
         self._source_rows = []
+        self._additional_source_labels = set()
+        self._additional_source_count = 0
         self._research_active = False
         self._research_visible = False
         self._writing = False
@@ -349,6 +487,8 @@ class RichMessageDraft:
         self._research_link = is_link
         self._link_state = "reading"
         self._source_rows = []
+        self._additional_source_labels = set()
+        self._additional_source_count = 0
         self._research_started_at = time.perf_counter()
         self._research_active = True
         self._research_visible = False
@@ -383,7 +523,19 @@ class RichMessageDraft:
                     {"label": label, "status": status}
                 )
             else:
-                return
+                if status == "Read":
+                    key = label.casefold()
+                    if (
+                        key not in self._additional_source_labels
+                        and not any(
+                            row["label"].casefold() == key
+                            for row in self._source_rows
+                        )
+                    ):
+                        self._additional_source_labels.add(key)
+                        self._additional_source_count = len(
+                            self._additional_source_labels
+                        )
         self._revision += 1
         self._changed.set()
 
@@ -505,6 +657,10 @@ class RichMessageDraft:
                     f"{escape(row['status'])}</li>"
                     for row in self._source_rows
                 )
+                if self._additional_source_count:
+                    rows += (
+                        f"<li>+ {self._additional_source_count} more</li>"
+                    )
                 content += f"<ul>{rows}</ul>"
         if self._writing:
             content += "<p><b>Writing</b></p>"
@@ -688,13 +844,26 @@ class RichMessageDraft:
             await self._changed.wait()
 
 
-async def reply_answer(message, text, bot, reply_to_original=True):
+async def reply_answer(
+    message,
+    text,
+    bot,
+    reply_to_original=True,
+    chunk_index=0,
+    request_id=None,
+):
     if not is_valid_rich_html(text):
         logger.warning(
             "Rich fallback (reason=local_validation); sending plain text."
         )
-        await reply_plain_answer(message, text, reply_to_original)
-        return
+        return await reply_plain_answer(
+            message,
+            text,
+            reply_to_original,
+            bot,
+            chunk_index,
+            request_id,
+        )
 
     parameters = {
         "chat_id": message.chat_id,
@@ -711,14 +880,76 @@ async def reply_answer(message, text, bot, reply_to_original=True):
 
     try:
         await bot.do_api_request("sendRichMessage", parameters)
-    except BadRequest:
+    except (BadRequest, asyncio.TimeoutError, TelegramError) as error:
+        reason = _sanitized_telegram_error(error)
+        reply_set = "reply_parameters" in parameters
+        topic_set = "message_thread_id" in parameters
         logger.warning(
-            "Rich fallback (reason=telegram_rejected); sending plain text."
+            "Telegram rich send failed (request_id=%s, "
+            "stage=sendRichMessage, chunk_index=%s, chunk_length=%s, "
+            "reply_set=%s, topic_set=%s, reason=%s).",
+            request_id or "untracked",
+            chunk_index,
+            len(text),
+            reply_set,
+            topic_set,
+            reason,
         )
-        await reply_plain_answer(message, text, reply_to_original)
+        if isinstance(error, BadRequest) and reason == "missing_reply_target":
+            parameters.pop("reply_parameters", None)
+            try:
+                await bot.do_api_request("sendRichMessage", parameters)
+                return True
+            except (BadRequest, asyncio.TimeoutError, TelegramError) as retry_error:
+                retry_reason = _sanitized_telegram_error(retry_error)
+                logger.warning(
+                    "Telegram rich send failed (request_id=%s, "
+                    "stage=sendRichMessage_without_reply, chunk_index=%s, "
+                    "chunk_length=%s, reply_set=False, topic_set=%s, "
+                    "reason=%s).",
+                    request_id or "untracked",
+                    chunk_index,
+                    len(text),
+                    "message_thread_id" in parameters,
+                    retry_reason,
+                )
+                if (
+                    isinstance(retry_error, BadRequest)
+                    and retry_reason == "rich_format_or_size_rejection"
+                ):
+                    logger.warning(
+                        "Rich fallback (reason=telegram_rejected); "
+                        "sending plain text."
+                    )
+                    return await reply_plain_answer(
+                        message,
+                        text,
+                        False,
+                        bot,
+                        chunk_index,
+                        request_id,
+                    )
+                return False
+        if (
+            isinstance(error, BadRequest)
+            and reason == "rich_format_or_size_rejection"
+        ):
+            logger.warning(
+                "Rich fallback (reason=telegram_rejected); sending plain text."
+            )
+            return await reply_plain_answer(
+                message,
+                text,
+                reply_to_original,
+                bot,
+                chunk_index,
+                request_id,
+            )
+        return False
+    return True
 
 
-async def send_answer(message, answer, bot):
+async def send_answer(message, answer, bot, request_id=None):
     answer = format_answer(answer)
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
@@ -727,14 +958,33 @@ async def send_answer(message, answer, bot):
         logger.warning(
             "Rich fallback (reason=single_block_limit); sending plain text."
         )
-        await reply_plain_answer(message, answer)
-        return
+        return await reply_plain_answer(
+            message,
+            answer,
+            True,
+            bot,
+            0,
+            request_id,
+        )
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
     for index, chunk in enumerate(chunks):
-        await reply_answer(
+        delivered = await reply_answer(
             message,
             chunk,
             bot,
             reply_to_original=index == 0,
+            chunk_index=index,
+            request_id=request_id,
         )
+        if not delivered:
+            logger.warning(
+                "Telegram answer routing stopped (request_id=%s, "
+                "stage=sendRichMessage_or_sendMessage, "
+                "chunk_index=%s, chunk_length=%s).",
+                request_id or "untracked",
+                index,
+                len(chunk),
+            )
+            break
+    return delivered

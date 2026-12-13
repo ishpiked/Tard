@@ -1,9 +1,12 @@
+import logging
 import re
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
 
 from services.conversation import latest_request_text, reply_context
+
+logger = logging.getLogger(__name__)
 
 
 class RouteKind(str, Enum):
@@ -19,6 +22,7 @@ class Route:
     kind: RouteKind
     query: str = ""
     url: str | None = None
+    request_id: str | None = None
 
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -79,26 +83,36 @@ def _extract_urls(text):
     return urls
 
 
-def route_message(update, text, bot_username=None):
+def route_message(update, text, bot_username=None, request_id=None):
     message = update.effective_message or update.guest_message
     active_text = latest_request_text(text, bot_username)
     reply_text = reply_context(message)
 
     if active_text == "(The latest message only mentions the bot.)":
-        return Route(RouteKind.CHAT, active_text)
+        route = Route(RouteKind.CHAT, active_text, request_id=request_id)
+        _log_route(route)
+        return route
     if _REWRITE_PATTERN.search(active_text):
-        return Route(RouteKind.CHAT, active_text)
+        route = Route(RouteKind.CHAT, active_text, request_id=request_id)
+        _log_route(route)
+        return route
     if _IMAGE_PATTERN.search(active_text):
-        return Route(RouteKind.IMAGE, active_text)
+        route = Route(RouteKind.IMAGE, active_text, request_id=request_id)
+        _log_route(route)
+        return route
 
     current_urls = _extract_urls(text)
     reply_urls = _extract_urls(reply_text)
     url = (current_urls or reply_urls or [None])[0]
 
     if url and _READ_PATTERN.search(active_text):
-        return Route(RouteKind.READ_URL, active_text, url)
+        route = Route(RouteKind.READ_URL, active_text, url, request_id)
+        _log_route(route)
+        return route
     if _RESEARCH_PATTERN.search(active_text):
-        return Route(RouteKind.RESEARCH, active_text, url)
+        route = Route(RouteKind.RESEARCH, active_text, url, request_id)
+        _log_route(route)
+        return route
     if _SEARCH_PATTERN.search(active_text):
         query = active_text
         if (
@@ -107,8 +121,22 @@ def route_message(update, text, bot_username=None):
             and not current_urls
         ):
             query = f"{active_text}\n{reply_text[:500]}"
-        return Route(RouteKind.SEARCH, query, url)
-    return Route(RouteKind.CHAT, active_text)
+        route = Route(RouteKind.SEARCH, query, url, request_id)
+        _log_route(route)
+        return route
+    route = Route(RouteKind.CHAT, active_text, request_id=request_id)
+    _log_route(route)
+    return route
+
+
+def _log_route(route):
+    logger.info(
+        "Request route selected (request_id=%s, route=%s, "
+        "has_url=%s).",
+        route.request_id or "untracked",
+        route.kind.value,
+        bool(route.url),
+    )
 
 
 def safe_research_label(text, bot_username=None):

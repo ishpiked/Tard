@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from config.sources import FeedSource
+from config.sources import CURATED_FEEDS, FeedSource
 
 import httpx
 from services.fetch import (
@@ -32,12 +32,30 @@ from services.web import (
     WebResult,
     _evidence_excerpt,
     _extract_html,
+    _extract_reader_document,
+    _extract_reddit_thread,
+    _extract_pdf_document,
     _parse_feed,
     _parse_sitemap,
 )
 
 
 class RoutingTests(unittest.TestCase):
+    def test_seed_sources_cover_region_language_official_and_specialist(self):
+        topics = {
+            topic.casefold()
+            for source in CURATED_FEEDS
+            for topic in source.topics
+        }
+        self.assertGreater(len(CURATED_FEEDS), 10)
+        for required in (
+            "regional",
+            "multilingual",
+            "official",
+            "niche technical",
+        ):
+            self.assertIn(required, topics)
+
     def test_chat_and_rewrite_do_not_browse(self):
         message = SimpleNamespace(
             text="Hello",
@@ -233,6 +251,170 @@ class FetchPolicyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebContentTests(unittest.IsolatedAsyncioTestCase):
+    def test_reader_preserves_ordered_article_blocks(self):
+        html = (
+            "<html><head>"
+            "<meta name='author' content='Ada Example'>"
+            "<meta name='article:section' content='Science'>"
+            "<title>End-detail report</title></head>"
+            "<body><nav>Menu</nav><main><article>"
+            "<h1>End-detail report</h1>"
+            "<p>Opening sentence stays intact.</p>"
+            "<h2>Middle</h2>"
+            "<p>Middle paragraph with <b>inline emphasis</b>.</p>"
+            "<blockquote>Quoted evidence.</blockquote>"
+            "<ul><li>First item</li><li>Second item</li></ul>"
+            "<table><tr><th>Name</th><th>Value</th></tr>"
+            "<tr><td>Ending</td><td>Friday</td></tr></table>"
+            "<p>The detail near the end is Friday.</p>"
+            "</article></main><aside>Related story</aside></body></html>"
+        ).encode()
+        (
+            title,
+            body,
+            canonical,
+            published,
+            blocks,
+            author,
+            section,
+            read_status,
+            links,
+        ) = _extract_reader_document(
+            html,
+            "https://example.org/news/report",
+        )
+        self.assertEqual(title, "End-detail report")
+        self.assertEqual(author, "Ada Example")
+        self.assertEqual(section, "Science")
+        self.assertEqual(read_status, "full_text")
+        self.assertEqual(canonical, "https://example.org/news/report")
+        kinds = [block.kind for block in blocks]
+        self.assertIn("paragraph", kinds)
+        self.assertIn("heading", kinds)
+        self.assertIn("quote", kinds)
+        self.assertIn("list_item", kinds)
+        self.assertIn("table_row", kinds)
+        self.assertIn(
+            "The detail near the end is Friday.",
+            body,
+        )
+        self.assertLess(
+            body.index("Opening sentence"),
+            body.index("The detail near the end"),
+        )
+        self.assertNotIn("Menu", body)
+        self.assertNotIn("Related story", body)
+
+    def test_bbc_homepage_extracts_headlines_not_article_copy(self):
+        html = (
+            "<html><head><title>BBC Home</title></head><body>"
+            "<nav>BBC navigation</nav><main>"
+            "<a href='/news/articles/local-story'>Local council opens Friday</a>"
+            "<a href='/news/articles/weather-story'>Heavy rain warning</a>"
+            "<a href='/news/articles/local-story'>Local council opens Friday</a>"
+            "</main><footer>Footer</footer></body></html>"
+        ).encode()
+        (
+            title,
+            body,
+            canonical,
+            published,
+            blocks,
+            author,
+            section,
+            read_status,
+            links,
+        ) = _extract_reader_document(
+            html,
+            "https://www.bbc.com/",
+        )
+        self.assertEqual(read_status, "full_text")
+        self.assertEqual(
+            len(blocks),
+            2,
+        )
+        self.assertTrue(all(
+            block.kind == "headline"
+            for block in blocks
+        ))
+        self.assertIn("Local council", body)
+        self.assertNotIn("BBC navigation", body)
+        self.assertNotIn("Footer", body)
+
+    def test_reddit_thread_separates_post_and_comments(self):
+        payload = json.dumps([
+            {
+                "data": {
+                    "children": [{
+                        "data": {
+                            "title": "Public Reddit post",
+                            "author": "post_author",
+                            "subreddit_name_prefixed": "r/example",
+                            "selftext": "The original post explains the schedule.",
+                            "url": "https://example.org/source",
+                        },
+                    }],
+                },
+            },
+            {
+                "data": {
+                    "children": [{
+                        "kind": "t1",
+                        "data": {
+                            "author": "comment_author",
+                            "body": "A commenter supplies the final detail.",
+                            "replies": "",
+                        },
+                    }],
+                },
+            },
+        ]).encode()
+        result = _extract_reddit_thread(
+            payload,
+            "https://www.reddit.com/r/example/comments/1",
+        )
+        self.assertIsNotNone(result)
+        title, body, canonical, _, blocks, author, section, status, _ = result
+        self.assertEqual(title, "Public Reddit post")
+        self.assertEqual(author, "post_author")
+        self.assertEqual(section, "r/example")
+        self.assertEqual(status, "full_text")
+        post = [block for block in blocks if block.kind == "post"]
+        comments = [block for block in blocks if block.kind == "comment"]
+        self.assertEqual(len(post), 1)
+        self.assertEqual(len(comments), 1)
+        self.assertLess(
+            body.index("original post"),
+            body.index("commenter"),
+        )
+        self.assertIn("A commenter supplies", body)
+
+    def test_pdf_and_metadata_status_are_explicit(self):
+        title, body, canonical, _, blocks, _, section, status, _ = (
+            _extract_pdf_document(
+                b"not a valid PDF",
+                "https://example.org/report.pdf",
+            )
+        )
+        self.assertEqual(status, "blocked")
+        self.assertEqual(section, "PDF")
+        self.assertEqual(body, "")
+        self.assertEqual(canonical, "https://example.org/report.pdf")
+
+        partial = Document(
+            title="Paywall teaser",
+            body="Opening paragraph only.",
+            url="https://example.org/paywall",
+            source="example.org",
+            source_quality=0.8,
+            published_at="",
+            fetched_at="2025-01-02T00:00:00+00:00",
+            kind="paywalled_excerpt",
+            read_status="partial_text",
+        )
+        evidence = WebResult((partial,))
+        self.assertIn('"read_status": "partial_text"', evidence.evidence_message())
+
     def test_html_extraction_skips_scripts_and_external_canonical_urls(self):
         paragraph = "Readable article content. " * 8
         body = (
@@ -456,7 +638,11 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_read_url_result_uses_page_content_and_citation(self):
         class FakeFetcher:
+            def __init__(self):
+                self.calls = []
+
             async def fetch(self, url, max_bytes=None):
+                self.calls.append(url)
                 html = (
                     "<html><head><title>Verified page</title></head>"
                     "<body><main><article><p>"
@@ -479,19 +665,35 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
                 feed_sources=(),
                 fetcher=FakeFetcher(),
             )
+            service._schedule_document_index = lambda *args, **kwargs: None
+            route = Route(
+                RouteKind.READ_URL,
+                query="Summarize this",
+                url="https://example.org/report",
+            )
             events = []
 
             async def on_event(state, source):
                 events.append((state, source))
 
-            result = await service.retrieve(Route(
-                RouteKind.READ_URL,
-                query="Summarize this",
-                url="https://example.org/report",
-            ), on_event=on_event)
+            with self.assertLogs("services.web", level="INFO") as logs:
+                result = await service.retrieve(
+                    route,
+                    on_event=on_event,
+                    request_id="read-request-1",
+                )
             self.assertEqual(len(result.documents), 1)
             self.assertIn("Verified page", result.evidence_message())
             self.assertIn('"id": "S1"', result.evidence_message())
+            self.assertGreaterEqual(result.fetch_ms, 0)
+            self.assertGreaterEqual(result.extraction_ms, 0)
+            self.assertTrue(result.exact_url_read)
+            self.assertFalse(result.cache_hit)
+            self.assertTrue(any(
+                "request_id=read-request-1" in line
+                and "exact_url_read=True" in line
+                for line in logs.output
+            ))
             self.assertEqual(
                 events,
                 [
@@ -499,6 +701,16 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
                     ("read", "example.org"),
                 ],
             )
+            cached = await service.retrieve(
+                route,
+                request_id="read-request-2",
+            )
+            self.assertTrue(cached.cache_hit)
+            self.assertTrue(cached.exact_url_read)
+            self.assertEqual(cached.fetch_ms, 0)
+            self.assertEqual(cached.extraction_ms, 0)
+            self.assertEqual(len(service.fetcher.calls), 1)
+            await service.close()
 
     async def test_blocked_page_is_not_returned_as_evidence(self):
         class BlockedFetcher:
@@ -598,6 +810,55 @@ class WebContentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_strict_and_relaxed_ranked_matching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index = LocalIndex(Path(directory) / "web.sqlite3")
+            await asyncio.to_thread(index.initialize)
+            await asyncio.to_thread(
+                index.upsert,
+                Document(
+                    title="Rare catalyst study",
+                    body="The rare catalyst improves conversion.",
+                    url="https://niche.example/study",
+                    source="Niche",
+                    source_quality=0.9,
+                    published_at="",
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    kind="article",
+                ),
+            )
+            await asyncio.to_thread(
+                index.upsert,
+                Document(
+                    title="Catalyst update",
+                    body="A general catalyst update.",
+                    url="https://other.example/update",
+                    source="Other",
+                    source_quality=0.8,
+                    published_at="",
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    kind="article",
+                ),
+            )
+            strict = await asyncio.to_thread(
+                index.search,
+                "rare catalyst",
+                8,
+                False,
+            )
+            relaxed = await asyncio.to_thread(
+                index.search,
+                "rare catalyst",
+                8,
+                True,
+            )
+            self.assertEqual(len(strict), 1)
+            self.assertGreaterEqual(len(relaxed), 2)
+            self.assertEqual(
+                await asyncio.to_thread(index.pages_indexed_count),
+                2,
+            )
+
     async def test_thin_search_follows_indexed_citations_to_original_page(self):
         requested = []
 
@@ -939,6 +1200,17 @@ class OpenDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 for result in (local_news, regional, niche):
                     self.assertGreater(result.duration_ms, 0)
                     self.assertLessEqual(result.duration_ms, 2500)
+                    self.assertGreaterEqual(result.pages_indexed, 1)
+                    self.assertGreaterEqual(result.candidates_found, 1)
+                    self.assertEqual(result.pages_read, len(result.documents))
+                    self.assertEqual(
+                        result.independent_publishers,
+                        len(set(result.read_domains)),
+                    )
+                    self.assertEqual(
+                        result.sources_cited,
+                        len(result.documents),
+                    )
                 await asyncio.gather(
                     *tuple(service._inflight.values()),
                     return_exceptions=True,

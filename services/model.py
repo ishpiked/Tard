@@ -96,6 +96,7 @@ async def _stream_completion(
     client,
     tools=None,
     on_text_delta=None,
+    request_id=None,
 ):
     request = {
         "model": MODEL,
@@ -182,21 +183,28 @@ async def _stream_completion(
     if first_visible_text_at is not None:
         first_visible_text_ms = (first_visible_text_at - started_at) * 1000
         logger.info(
-            "Model first answer text (duration_ms=%.1f).",
+            "Model first answer text "
+            "(request_id=%s, duration_ms=%.1f).",
+            request_id or "untracked",
             first_visible_text_ms,
         )
     else:
         first_visible_text_ms = None
     logger.info(
-        "Model completion (duration_ms=%.1f, finish_reasons=%s, "
-        "reasoning_events=%s).",
+        "Model completion (request_id=%s, duration_ms=%.1f, "
+        "finish_reasons=%s, reasoning_events=%s).",
+        request_id or "untracked",
         (finished_at - started_at) * 1000,
         ",".join(sorted(finish_reasons)) or "none",
         reasoning_events,
     )
 
     if not answer.strip() and not tool_calls:
-        logger.warning("Chat API stream completed without text content.")
+        logger.warning(
+            "Chat API stream completed without text content "
+            "(request_id=%s).",
+            request_id or "untracked",
+        )
     return (
         answer,
         [tool_calls[index] for index in sorted(tool_calls)],
@@ -210,14 +218,37 @@ async def generate_answer(
     tool_handler=None,
     timings=None,
     on_text_delta=None,
+    request_id=None,
 ):
     pipeline_started_at = time.perf_counter()
+    evidence_chars = sum(
+        len(str(message.get("content", "")))
+        for message in messages
+        if message.get("role") == "evidence"
+    )
+    evidence_sources = sum(
+        message.get("role") == "evidence"
+        for message in messages
+    )
+    if timings is not None:
+        timings["evidence_chars"] = evidence_chars
+        timings["evidence_tokens_estimate"] = (evidence_chars + 3) // 4
+        timings["evidence_messages"] = evidence_sources
+    logger.info(
+        "Model input evidence (request_id=%s, evidence_chars=%s, "
+        "estimated_tokens=%s, evidence_messages=%s).",
+        request_id or "untracked",
+        evidence_chars,
+        (evidence_chars + 3) // 4,
+        evidence_sources,
+    )
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
     answer, tool_calls, first_visible_text_at = await _stream_completion(
         messages,
         client,
         tools,
         on_text_delta,
+        request_id,
     )
     if not tool_calls or tool_handler is None:
         finished_at = time.perf_counter()
@@ -233,8 +264,9 @@ async def generate_answer(
                 ) * 1000,
             })
             logger.info(
-                "Model pipeline completion (duration_ms=%.1f, "
-                "first_answer_text_ms=%s).",
+                "Model pipeline completion (request_id=%s, "
+                "duration_ms=%.1f, first_answer_text_ms=%s).",
+                request_id or "untracked",
                 timings["completion_ms"],
                 (
                     "%.1f" % timings["first_visible_text_ms"]
@@ -290,6 +322,7 @@ async def generate_answer(
         followup_messages,
         client,
         on_text_delta=on_text_delta,
+        request_id=request_id,
     )
     finished_at = time.perf_counter()
     if timings is not None:
@@ -302,8 +335,9 @@ async def generate_answer(
             "completion_ms": (finished_at - pipeline_started_at) * 1000,
         })
         logger.info(
-            "Model pipeline completion (duration_ms=%.1f, "
-            "first_answer_text_ms=%s).",
+            "Model pipeline completion (request_id=%s, "
+            "duration_ms=%.1f, first_answer_text_ms=%s).",
+            request_id or "untracked",
             timings["completion_ms"],
             (
                 "%.1f" % timings["first_visible_text_ms"]
@@ -314,13 +348,23 @@ async def generate_answer(
     return answer
 
 
-def log_generation_error(error):
+def log_generation_error(error, request_id=None):
+    request_id = request_id or "untracked"
     if isinstance(error, openai.APIStatusError):
         logger.error(
-            "Chat API returned HTTP status %s.",
+            "Chat API returned HTTP status "
+            "(request_id=%s, status=%s).",
+            request_id,
             error.status_code,
         )
     elif isinstance(error, openai.APITimeoutError):
-        logger.error("Chat API request timed out.")
+        logger.error(
+            "Chat API request timed out (request_id=%s).",
+            request_id,
+        )
     else:
-        logger.error("AI request failed (%s).", type(error).__name__)
+        logger.error(
+            "AI request failed (request_id=%s, reason=%s).",
+            request_id,
+            type(error).__name__,
+        )

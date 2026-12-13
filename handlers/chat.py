@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from uuid import uuid4
 
 from telegram import Update
 from telegram.constants import ChatAction, ChatType
@@ -8,7 +9,11 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
-from services.addressing import is_addressed
+from services.addressing import (
+    get_bot_username,
+    is_addressed,
+    strip_bot_mention,
+)
 from services.routing import (
     RouteKind,
     route_message,
@@ -30,6 +35,7 @@ from services.profile import (
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
+BARE_MENTION_REPLY = "I’m here. What do you need?"
 
 
 async def _show_typing(context, chat_id):
@@ -82,7 +88,24 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_addressed(update, context):
         return
 
+    bot_username = context.bot.username
+    mention_request = None
+    if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        if not bot_username:
+            bot_username = await get_bot_username(context)
+        mention_request = strip_bot_mention(
+            update.message.text,
+            bot_username,
+        )
+    request_text = (
+        update.message.text
+        if mention_request is None
+        else mention_request
+    )
+    standalone_mention = mention_request == ""
+
     chat_started = time.perf_counter()
+    request_id = uuid4().hex[:12]
     lock = conversation_lock(context, update)
     async with lock:
         context_started = time.perf_counter()
@@ -102,7 +125,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message_context = await user_message(
                 update,
                 context,
-                update.message.text,
+                request_text,
             )
             history = conversation_history(context, update)
             prior_messages = history_messages(history)
@@ -113,9 +136,42 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
             route = route_message(
                 update,
-                update.message.text,
-                context.bot.username,
+                request_text,
+                bot_username,
+                request_id=request_id,
             )
+            if standalone_mention:
+                logger.info(
+                    "Bare group mention received "
+                    "(request_id=%s, route=%s).",
+                    request_id,
+                    route.kind.value,
+                )
+                try:
+                    delivered = await send_answer(
+                        update.message,
+                        BARE_MENTION_REPLY,
+                        context.bot,
+                        request_id=request_id,
+                    )
+                except Exception as error:
+                    logger.error(
+                        "Bare group mention reply failed "
+                        "(request_id=%s, reason=%s).",
+                        request_id,
+                        type(error).__name__,
+                    )
+                    return
+                if delivered:
+                    record_turn(history, message_context, BARE_MENTION_REPLY)
+                return
+            retrieval_timings = {
+                "fetch_ms": 0.0,
+                "extraction_ms": 0.0,
+                "exact_url_read": False,
+                "evidence_chars": 0,
+                "cache_hit": False,
+            }
             logger.info(
                 "Conversation context built (duration_ms=%.1f, prior_turns=%s).",
                 (time.perf_counter() - context_started) * 1000,
@@ -184,6 +240,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "web_service"
                     ].retrieve(
                         route,
+                        request_id=request_id,
                         on_event=(
                             on_retrieval_event
                             if research_panel_active
@@ -199,11 +256,39 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "role": "evidence",
                         "content": web_result.evidence_message(),
                     })
+                    retrieval_timings.update({
+                        "fetch_ms": getattr(web_result, "fetch_ms", 0.0),
+                        "extraction_ms": getattr(
+                            web_result,
+                            "extraction_ms",
+                            0.0,
+                        ),
+                        "exact_url_read": getattr(
+                            web_result,
+                            "exact_url_read",
+                            False,
+                        ),
+                        "cache_hit": getattr(
+                            web_result,
+                            "cache_hit",
+                            False,
+                        ),
+                        "evidence_chars": len(messages[-1]["content"]),
+                    })
                     logger.info(
                         "Web retrieval completed "
-                        "(route=%s, documents=%s, duration_ms=%.1f).",
+                        "(request_id=%s, route=%s, documents=%s, "
+                        "fetch_ms=%.1f, extraction_ms=%.1f, "
+                        "exact_url_read=%s, cache_hit=%s, evidence_chars=%s, "
+                        "duration_ms=%.1f).",
+                        request_id,
                         route.kind.value,
                         len(web_result.documents),
+                        retrieval_timings["fetch_ms"],
+                        retrieval_timings["extraction_ms"],
+                        retrieval_timings["exact_url_read"],
+                        retrieval_timings["cache_hit"],
+                        retrieval_timings["evidence_chars"],
                         (time.perf_counter() - retrieval_started) * 1000,
                     )
                 except asyncio.CancelledError:
@@ -211,7 +296,9 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     raise
                 except Exception as error:
                     logger.warning(
-                        "Web retrieval failed (route=%s, reason=%s).",
+                        "Web retrieval failed "
+                        "(request_id=%s, route=%s, reason=%s).",
+                        request_id,
                         route.kind.value,
                         type(error).__name__,
                     )
@@ -254,6 +341,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 tool_handler=tool_handler,
                 timings=model_timings,
                 on_text_delta=on_text_delta,
+                request_id=request_id,
             )
             _cancel_background_task(typing_task, "typing")
             _cancel_background_task(preview_task, "answer_preview")
@@ -280,7 +368,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if research_panel_active and not research_completed
                     else "Answer unavailable."
                 )
-            log_generation_error(error)
+            log_generation_error(error, request_id)
             await update.message.reply_text("Something went wrong. Try again.")
             return
 
@@ -292,22 +380,47 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             delivery_started = time.perf_counter()
-            await send_answer(update.message, answer, context.bot)
+            delivered = await send_answer(
+                update.message,
+                answer,
+                context.bot,
+                request_id=request_id,
+            )
+            if not delivered:
+                if preview is not None:
+                    await preview.terminate("Answer delivery failed.")
+                return
             logger.info(
-                "Telegram answer delivery (duration_ms=%.1f).",
+                "Telegram answer delivery (request_id=%s, "
+                "duration_ms=%.1f).",
+                request_id,
                 (time.perf_counter() - delivery_started) * 1000,
             )
             logger.info(
-                "Chat end-to-end (duration_ms=%.1f, "
+                "Chat request complete (request_id=%s, route=%s, "
+                "fetch_ms=%.1f, extraction_ms=%.1f, "
+                "exact_url_read=%s, cache_hit=%s, evidence_chars=%s, "
+                "model_evidence_chars=%s, model_evidence_tokens_estimate=%s, "
                 "model_first_answer_text_ms=%s, "
+                "delivery_ms=%.1f, duration_ms=%.1f, "
                 "telegram_first_preview_sent_ms=%s, "
                 "telegram_first_research_panel_sent_ms=%s).",
-                (time.perf_counter() - chat_started) * 1000,
+                request_id,
+                route.kind.value,
+                retrieval_timings["fetch_ms"],
+                retrieval_timings["extraction_ms"],
+                retrieval_timings["exact_url_read"],
+                retrieval_timings["cache_hit"],
+                retrieval_timings["evidence_chars"],
+                model_timings.get("evidence_chars", 0),
+                model_timings.get("evidence_tokens_estimate", 0),
                 (
                     "%.1f" % model_timings["first_visible_text_ms"]
                     if model_timings.get("first_visible_text_ms") is not None
                     else "unavailable"
                 ),
+                (time.perf_counter() - delivery_started) * 1000,
+                (time.perf_counter() - chat_started) * 1000,
                 (
                     "%.1f" % preview.first_preview_sent_ms
                     if preview is not None
@@ -325,7 +438,9 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if preview is not None:
                 await preview.terminate("Answer delivery failed.")
             logger.error(
-                "Telegram answer delivery failed (%s, duration_ms=%.1f).",
+                "Telegram answer delivery failed "
+                "(request_id=%s, reason=%s, duration_ms=%.1f).",
+                request_id,
                 type(error).__name__,
                 (time.perf_counter() - delivery_started) * 1000,
             )

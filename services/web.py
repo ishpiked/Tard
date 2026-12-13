@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -17,6 +18,11 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from config.sources import CURATED_FEEDS
 from services.fetch import FetchError, SafeFetcher, _normalize_url
 from services.routing import Route, RouteKind, safe_link_domain
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +104,10 @@ _SEARCH_ALIASES = {
 _SEARCH_LANGUAGES = ("es", "fr", "pt", "de")
 MAX_SEARCH_VARIANTS = 4
 MAX_FOLLOWED_SOURCES = 2
+DEEP_RESEARCH_PAGE_BUDGET = 8
+DEEP_RESEARCH_PUBLISHER_TARGET = 4
+DEEP_RESEARCH_FRESH_WAIT_SECONDS = 1.5
+FAST_LOOKUP_PAGE_BUDGET = 4
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,50 @@ class Document:
     kind: str
     citation_url: str = ""
     outbound_links: tuple[str, ...] = ()
+    author: str = ""
+    section: str = ""
+    blocks: tuple["ContentBlock", ...] = ()
+    read_status: str = "full_text"
+    page_count: int = 0
+    fetch_ms: float = 0.0
+    extraction_ms: float = 0.0
+    exact_url_read: bool = False
+
+
+@dataclass(frozen=True)
+class ContentBlock:
+    kind: str
+    text: str
+    level: int = 0
+    section: str = ""
+    page: int = 0
+    author: str = ""
+
+
+def _deserialize_blocks(value):
+    try:
+        payload = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(payload, list):
+        return ()
+    blocks = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        kind = item.get("kind")
+        if not isinstance(text, str) or not isinstance(kind, str):
+            continue
+        blocks.append(ContentBlock(
+            kind=kind,
+            text=text,
+            level=int(item.get("level", 0) or 0),
+            section=str(item.get("section", "") or ""),
+            page=int(item.get("page", 0) or 0),
+            author=str(item.get("author", "") or ""),
+        ))
+    return tuple(blocks)
 
 
 @dataclass(frozen=True)
@@ -122,6 +176,15 @@ class WebResult:
     duration_ms: float = 0.0
     variants_used: int = 0
     read_domains: tuple[str, ...] = ()
+    pages_indexed: int = 0
+    candidates_found: int = 0
+    pages_read: int = 0
+    independent_publishers: int = 0
+    sources_cited: int = 0
+    fetch_ms: float = 0.0
+    extraction_ms: float = 0.0
+    exact_url_read: bool = False
+    cache_hit: bool = False
 
     def evidence_message(self):
         payload = {
@@ -135,6 +198,9 @@ class WebResult:
                     "published_at": (
                         document.published_at or "unavailable"
                     ),
+                    "author": document.author or "unavailable",
+                    "section": document.section or "unavailable",
+                    "read_status": document.read_status,
                     "access": (
                         "feed excerpt only"
                         if document.kind == "feed_excerpt"
@@ -241,6 +307,24 @@ def _clean_text(value):
 
 
 def _extract_html(body, base_url, include_links=False):
+    (
+        title,
+        text,
+        canonical,
+        published,
+        _,
+        _,
+        _,
+        _,
+        links,
+    ) = _extract_reader_document(body, base_url)
+    if text:
+        raw_links = tuple(link_url for _, link_url in links)
+        result = (title[:500], text, canonical, published)
+        if include_links:
+            return (*result, raw_links)
+        return result
+
     parser = _TextExtractor()
     parser.feed(body.decode("utf-8", "replace"))
     parser.close()
@@ -285,6 +369,441 @@ def _extract_plain_text(body, url):
     title = urlsplit(url).hostname or "Public text page"
     text = _clean_text(body.decode("utf-8", "replace"))
     return title, text, url, ""
+
+
+class _ReaderExtractor(HTMLParser):
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.title_parts = []
+        self.meta = {}
+        self.canonical = ""
+        self.links = []
+        self.blocks = []
+        self._title_depth = 0
+        self._main_depth = 0
+        self._skip_depth = 0
+        self._skip_stack = []
+        self._block = None
+        self._link_href = ""
+        self._table_cells = []
+        self._table_row = []
+        self._in_table_cell = False
+        self._jsonld_parts = []
+        self._jsonld_depth = 0
+        self._jsonld = []
+
+    def _flush(self):
+        if self._block is None:
+            return
+        kind, level, parts = self._block
+        text = _clean_text(" ".join(parts))
+        if text:
+            self.blocks.append(ContentBlock(kind=kind, text=text, level=level))
+        self._block = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = {key.lower(): value or "" for key, value in attrs}
+        if tag == "meta":
+            name = (
+                attrs.get("property")
+                or attrs.get("name")
+                or attrs.get("itemprop")
+                or ""
+            ).lower()
+            content = attrs.get("content", "").strip()
+            if name and content:
+                self.meta.setdefault(name, content)
+        elif tag == "link" and "canonical" in attrs.get("rel", "").lower():
+            self.canonical = attrs.get("href", "").strip()
+
+        if tag == "title":
+            self._title_depth += 1
+        if tag in {"article", "main"}:
+            self._main_depth += 1
+        if tag == "script":
+            script_type = attrs.get("type", "").lower()
+            if script_type in {
+                "application/ld+json",
+                "application/json",
+            }:
+                self._jsonld_depth += 1
+        if self._skip_depth:
+            if tag in _SKIP_TAGS:
+                self._skip_stack.append(tag)
+                self._skip_depth += 1
+            return
+        if tag in _SKIP_TAGS:
+            self._skip_stack.append(tag)
+            self._skip_depth = 1
+            return
+        if tag == "a" and attrs.get("href") and len(self.links) < 256:
+            self._link_href = attrs["href"]
+            self._link_parts = []
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._flush()
+            self._block = ("heading", int(tag[1]), [])
+        elif tag == "p":
+            self._flush()
+            self._block = ("paragraph", 0, [])
+        elif tag == "blockquote":
+            self._flush()
+            self._block = ("quote", 0, [])
+        elif tag == "li":
+            self._flush()
+            self._block = ("list_item", 0, [])
+        elif tag in {"pre", "code"}:
+            self._flush()
+            self._block = ("code", 0, [])
+        elif tag == "tr":
+            self._flush()
+            self._table_row = []
+        elif tag in {"td", "th"}:
+            self._table_cells = []
+            self._in_table_cell = True
+
+    def handle_endtag(self, tag):
+        if tag == "title" and self._title_depth:
+            self._title_depth -= 1
+        if tag in {"article", "main"} and self._main_depth:
+            self._main_depth -= 1
+        if tag == "script" and self._jsonld_depth:
+            self._jsonld_depth -= 1
+            if self._jsonld_parts:
+                try:
+                    value = json.loads(
+                        "".join(self._jsonld_parts)
+                    )
+                    self._jsonld.append(value)
+                except (TypeError, ValueError):
+                    pass
+                self._jsonld_parts = []
+        if self._skip_depth:
+            if self._skip_stack and self._skip_stack[-1] == tag:
+                self._skip_stack.pop()
+                self._skip_depth -= 1
+            return
+
+        if tag == "a" and getattr(self, "_link_href", ""):
+            text = _clean_text(" ".join(getattr(self, "_link_parts", [])))
+            if text:
+                candidate = _normalize_discovery_link(
+                    self._link_href,
+                    self.base_url,
+                )
+                if candidate:
+                    self.links.append((text, candidate))
+            self._link_href = ""
+            self._link_parts = []
+        elif tag in {"td", "th"}:
+            text = _clean_text(" ".join(getattr(self, "_table_cells", [])))
+            if text:
+                self._table_row.append(text)
+            self._in_table_cell = False
+        elif tag == "tr" and self._table_row:
+            self.blocks.append(ContentBlock(
+                kind="table_row",
+                text=" | ".join(self._table_row),
+            ))
+            self._table_row = []
+        elif tag in {"h1", "h2", "h3", "h4", "h5", "h6",
+                     "p", "blockquote", "li", "pre", "code"}:
+            self._flush()
+
+    def handle_data(self, data):
+        if self._title_depth:
+            self.title_parts.append(data)
+        if self._jsonld_depth:
+            self._jsonld_parts.append(data)
+        if self._skip_depth:
+            return
+        if getattr(self, "_link_href", ""):
+            getattr(self, "_link_parts", []).append(data)
+        if self._in_table_cell:
+            self._table_cells.append(data)
+        if self._block is not None:
+            self._block[2].append(data)
+
+
+def _jsonld_metadata(values):
+    author = ""
+    published = ""
+    section = ""
+    stack = list(values)
+    while stack:
+        value = stack.pop()
+        if isinstance(value, list):
+            stack.extend(value)
+            continue
+        if not isinstance(value, dict):
+            continue
+        typ = value.get("@type", "")
+        types = set(typ if isinstance(typ, list) else [typ])
+        if not author:
+            person = value.get("author")
+            if isinstance(person, dict):
+                author = person.get("name", "")
+            elif isinstance(person, list):
+                names = [
+                    item.get("name", "")
+                    for item in person
+                    if isinstance(item, dict)
+                ]
+                author = ", ".join(name for name in names if name)
+            elif isinstance(person, str):
+                author = person
+        published = published or value.get("datePublished", "")
+        section = section or value.get("articleSection", "")
+        stack.extend(value.values())
+    return author, _normalize_date(published), section
+
+
+def _extract_reader_document(body, base_url):
+    parser = _ReaderExtractor(base_url)
+    parser.feed(body.decode("utf-8", "replace"))
+    parser.close()
+    parser._flush()
+
+    title = _clean_text(" ".join(parser.title_parts))
+    if not title:
+        title = _clean_text(parser.meta.get("og:title", ""))
+
+    author = (
+        parser.meta.get("author")
+        or parser.meta.get("byl")
+        or ""
+    )
+    published = (
+        parser.meta.get("article:published_time")
+        or parser.meta.get("datepublished")
+        or parser.meta.get("date")
+        or ""
+    )
+    section = (
+        parser.meta.get("article:section")
+        or parser.meta.get("category")
+        or ""
+    )
+    json_author, json_published, json_section = _jsonld_metadata(parser._jsonld)
+    author = author or json_author
+    published = _normalize_date(published or json_published)
+    section = section or json_section
+
+    canonical = base_url
+    if parser.canonical:
+        candidate = urljoin(base_url, parser.canonical)
+        try:
+            normalized, host, _ = _normalize_url(candidate)
+            base_host = urlsplit(base_url).hostname
+            if host == base_host:
+                canonical = normalized
+        except FetchError:
+            pass
+
+    blocks = []
+    seen = set()
+    for block in parser.blocks:
+        key = (block.kind, block.text.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        blocks.append(replace(
+            block,
+            section=block.section or section,
+            author=block.author or author,
+        ))
+
+    host = (urlsplit(base_url).hostname or "").casefold()
+    path = urlsplit(base_url).path.lower().rstrip("/")
+    is_bbc_home = (
+        (host == "www.bbc.com" or host.endswith(".bbc.com")
+         or host == "www.bbc.co.uk" or host.endswith(".bbc.co.uk"))
+        and path in {"", "/news", "/news/home"}
+    )
+    if is_bbc_home:
+        headline_blocks = []
+        seen_headlines = set()
+        for text, url in parser.links:
+            normalized_text = _clean_text(text)
+            key = normalized_text.casefold()
+            if (
+                5 <= len(normalized_text) <= 180
+                and key not in seen_headlines
+                and urlsplit(url).hostname == host
+            ):
+                seen_headlines.add(key)
+                headline_blocks.append(ContentBlock(
+                    kind="headline",
+                    text=normalized_text,
+                    section="BBC homepage",
+                ))
+        blocks = headline_blocks[:40]
+        read_status = "full_text" if blocks else "metadata_only"
+    else:
+        read_status = "full_text" if len(blocks) >= 1 else "metadata_only"
+
+    body_text = "\n".join(
+        block.text for block in blocks
+    )
+    body_text = _clean_text(body_text)
+    return (
+        title,
+        body_text,
+        canonical,
+        published,
+        tuple(blocks),
+        author,
+        section,
+        read_status,
+        tuple(parser.links),
+    )
+
+
+def _extract_reddit_thread(payload, canonical_url):
+    try:
+        listings = json.loads(payload)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(listings, list) or len(listings) < 1:
+        return None
+    post_children = (
+        listings[0].get("data", {}).get("children", [])
+        if isinstance(listings[0], dict)
+        else []
+    )
+    if not post_children:
+        return None
+    post = post_children[0].get("data", {})
+    title = _clean_text(post.get("title", "") or "Reddit thread")
+    author = _clean_text(post.get("author", "") or "")
+    section = _clean_text(post.get("subreddit_name_prefixed", "") or "Reddit")
+    blocks = [
+        ContentBlock(
+            kind="heading",
+            text=title,
+            level=1,
+            section=section,
+            author=author,
+        )
+    ]
+    post_text = _clean_text(post.get("selftext", "") or "")
+    if post_text:
+        blocks.append(ContentBlock(
+            kind="post",
+            text=post_text,
+            section=section,
+            author=author,
+        ))
+    post_url = post.get("url_overridden_by_dest") or post.get("url") or ""
+    if post_url:
+        blocks.append(ContentBlock(
+            kind="link",
+            text=post_url,
+            section=section,
+        ))
+
+    def add_comments(children, depth=0):
+        if not isinstance(children, list):
+            return
+        for child in children:
+            if not isinstance(child, dict):
+                continue
+            comment = child.get("data")
+            if child.get("kind") == "t1" and isinstance(comment, dict):
+                text = _clean_text(comment.get("body", "") or "")
+                if text:
+                    blocks.append(ContentBlock(
+                        kind="comment",
+                        text=text,
+                        level=min(depth + 1, 8),
+                        section=section,
+                        author=_clean_text(comment.get("author", "") or ""),
+                    ))
+                replies = comment.get("replies")
+                if isinstance(replies, dict):
+                    add_comments(
+                        replies.get("data", {}).get("children", []),
+                        depth + 1,
+                    )
+
+    if len(listings) > 1:
+        comments = (
+            listings[1].get("data", {}).get("children", [])
+            if isinstance(listings[1], dict)
+            else []
+        )
+        add_comments(comments)
+    body = "\n".join(block.text for block in blocks)
+    return (
+        title,
+        body,
+        canonical_url,
+        "",
+        tuple(blocks),
+        author,
+        section,
+        "full_text" if len(blocks) > 1 else "metadata_only",
+        (),
+    )
+
+
+def _extract_pdf_document(body, base_url):
+    if PdfReader is None:
+        return (
+            urlsplit(base_url).path.rsplit("/", 1)[-1] or "PDF document",
+            "",
+            base_url,
+            "",
+            (),
+            "",
+            "PDF",
+            "metadata_only",
+            (),
+        )
+    try:
+        reader = PdfReader(io.BytesIO(body), strict=False)
+        blocks = []
+        for page_number, page in enumerate(reader.pages, start=1):
+            text = _clean_text(page.extract_text() or "")
+            if text:
+                blocks.append(ContentBlock(
+                    kind="paragraph",
+                    text=text,
+                    section="PDF",
+                    page=page_number,
+                ))
+        title = ""
+        if reader.metadata:
+            title = _clean_text(reader.metadata.get("/Title", "") or "")
+        title = title or (
+            urlsplit(base_url).path.rsplit("/", 1)[-1]
+            or "PDF document"
+        )
+        body_text = "\n".join(block.text for block in blocks)
+        return (
+            title,
+            body_text,
+            base_url,
+            "",
+            tuple(blocks),
+            "",
+            "PDF",
+            "full_text" if blocks else "metadata_only",
+            (),
+        )
+    except Exception:
+        return (
+            urlsplit(base_url).path.rsplit("/", 1)[-1] or "PDF document",
+            "",
+            base_url,
+            "",
+            (),
+            "",
+            "PDF",
+            "blocked",
+            (),
+        )
 
 
 _SENSITIVE_QUERY_KEY = re.compile(
@@ -523,6 +1042,14 @@ def _evidence_excerpt(document, query):
         kind=document.kind,
         citation_url=document.citation_url,
         outbound_links=document.outbound_links,
+        author=document.author,
+        section=document.section,
+        blocks=document.blocks,
+        read_status=document.read_status,
+        page_count=document.page_count,
+        fetch_ms=document.fetch_ms,
+        extraction_ms=document.extraction_ms,
+        exact_url_read=document.exact_url_read,
     )
 
 
@@ -670,6 +1197,17 @@ class LocalIndex:
                 connection.execute(
                     "ALTER TABLE pages ADD COLUMN citation_url TEXT NOT NULL DEFAULT ''"
                 )
+            for name, definition in {
+                "author": "TEXT NOT NULL DEFAULT ''",
+                "section": "TEXT NOT NULL DEFAULT ''",
+                "blocks": "TEXT NOT NULL DEFAULT '[]'",
+                "read_status": "TEXT NOT NULL DEFAULT 'full_text'",
+                "page_count": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE pages ADD COLUMN {name} {definition}"
+                    )
             connection.execute(
                 "UPDATE pages SET citation_url = url WHERE citation_url = ''"
             )
@@ -733,6 +1271,21 @@ class LocalIndex:
                 document.kind,
                 document.citation_url or document.url,
                 fingerprint,
+                document.author,
+                document.section,
+                json.dumps([
+                    {
+                        "kind": block.kind,
+                        "text": block.text,
+                        "level": block.level,
+                        "section": block.section,
+                        "page": block.page,
+                        "author": block.author,
+                    }
+                    for block in document.blocks
+                ], ensure_ascii=False),
+                document.read_status,
+                document.page_count,
             )
             if existing:
                 row_id = existing[0]
@@ -740,7 +1293,9 @@ class LocalIndex:
                     """
                     UPDATE pages SET title=?, body=?, source=?,
                         source_quality=?, published_at=?, fetched_at=?,
-                        kind=?, citation_url=?, fingerprint=? WHERE id=?
+                        kind=?, citation_url=?, fingerprint=?,
+                        author=?, section=?, blocks=?, read_status=?,
+                        page_count=? WHERE id=?
                     """,
                     (*values, row_id),
                 )
@@ -754,8 +1309,9 @@ class LocalIndex:
                     INSERT INTO pages (
                         url, title, body, source, source_quality,
                         published_at, fetched_at, kind, citation_url,
-                        fingerprint
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        fingerprint, author, section, blocks, read_status,
+                        page_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (document.url, *values),
                 )
@@ -898,11 +1454,15 @@ class LocalIndex:
             )
             return cursor.rowcount > 0
 
-    def search(self, query, limit=MAX_EVIDENCE_SOURCES):
+    def search(self, query, limit=MAX_EVIDENCE_SOURCES, relaxed=False):
         terms = list(dict.fromkeys(re.findall(r"[\w]{2,}", query, re.UNICODE)))[:12]
         if not terms:
             return []
-        match = " AND ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms)
+        joiner = " OR " if relaxed else " AND "
+        match = joiner.join(
+            f'"{term.replace(chr(34), chr(34) * 2)}"'
+            for term in terms
+        )
         with sqlite3.connect(self.path, timeout=2.0) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -941,11 +1501,23 @@ class LocalIndex:
                 fetched_at=row["fetched_at"],
                 kind=row["kind"],
                 citation_url=row["citation_url"],
+                author=row["author"],
+                section=row["section"],
+                blocks=_deserialize_blocks(row["blocks"]),
+                read_status=row["read_status"],
+                page_count=row["page_count"],
             ))
             domains[domain] = domains.get(domain, 0) + 1
             if len(documents) == limit:
                 break
         return documents
+
+    def pages_indexed_count(self):
+        with sqlite3.connect(self.path, timeout=2.0) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM pages"
+            ).fetchone()
+        return int(row[0] if row else 0)
 
     def prune(self):
         cutoff = (
@@ -1091,11 +1663,34 @@ class WebService:
                 self._inflight.pop(key, None)
         return value
 
-    async def _read_url(self, url, source="web page", quality=0.8):
+    async def _read_url(
+        self,
+        url,
+        source="web page",
+        quality=0.8,
+        timings=None,
+    ):
         normalized_url, _, _ = _normalize_url(url)
+        read_timing = {
+            "fetch_ms": 0.0,
+            "extraction_ms": 0.0,
+            "cache_hit": False,
+        }
 
         async def read():
-            response = await self.fetcher.fetch(normalized_url)
+            fetch_started = time.perf_counter()
+            host = (urlsplit(normalized_url).hostname or "").casefold()
+            fetch_url = normalized_url
+            is_reddit = (
+                host == "reddit.com"
+                or host.endswith(".reddit.com")
+            )
+            if is_reddit and not normalized_url.lower().endswith(".json"):
+                fetch_url = normalized_url.rstrip("/") + ".json"
+            response = await self.fetcher.fetch(fetch_url)
+            read_timing["fetch_ms"] = (
+                time.perf_counter() - fetch_started
+            ) * 1000
             if response.status_code != 200:
                 raise FetchError("page_http_status")
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -1103,14 +1698,67 @@ class WebService:
                 "text/html",
                 "application/xhtml+xml",
                 "text/plain",
+                "application/json",
+                "application/pdf",
             }:
                 raise FetchError("unsupported_content_type")
-            if content_type == "text/plain":
+            extraction_started = time.perf_counter()
+            if content_type == "application/pdf":
+                (
+                    title,
+                    body,
+                    canonical,
+                    published,
+                    blocks,
+                    author,
+                    section,
+                    read_status,
+                    raw_links,
+                ) = await asyncio.to_thread(
+                    _extract_pdf_document,
+                    response.body,
+                    response.url,
+                )
+                outbound_links = ()
+            elif content_type == "application/json":
+                reddit = await asyncio.to_thread(
+                    _extract_reddit_thread,
+                    response.body,
+                    response.url.removesuffix(".json"),
+                )
+                if reddit is None:
+                    raise FetchError("no_readable_content")
+                (
+                    title,
+                    body,
+                    canonical,
+                    published,
+                    blocks,
+                    author,
+                    section,
+                    read_status,
+                    raw_links,
+                ) = reddit
+                outbound_links = ()
+            elif content_type == "text/plain":
                 title, body, canonical, published = await asyncio.to_thread(
                     _extract_plain_text,
                     response.body,
                     response.url,
                 )
+                blocks = (
+                    (ContentBlock(
+                        kind="paragraph",
+                        text=body,
+                        section="",
+                    ),)
+                    if body
+                    else ()
+                )
+                author = ""
+                section = ""
+                read_status = "full_text" if body else "metadata_only"
+                raw_links = ()
                 outbound_links = ()
             else:
                 (
@@ -1118,16 +1766,19 @@ class WebService:
                     body,
                     canonical,
                     published,
+                    blocks,
+                    author,
+                    section,
+                    read_status,
                     raw_links,
                 ) = await asyncio.to_thread(
-                    _extract_html,
+                    _extract_reader_document,
                     response.body,
                     response.url,
-                    True,
                 )
                 outbound_links = tuple(dict.fromkeys(
                     candidate
-                    for link in raw_links
+                    for _, link in raw_links
                     if (
                         candidate := _normalize_discovery_link(
                             link,
@@ -1136,7 +1787,38 @@ class WebService:
                     )
                     and candidate != canonical
                 ))[:MAX_OUTBOUND_LINKS_PER_PAGE]
+            read_timing["extraction_ms"] = (
+                time.perf_counter() - extraction_started
+            ) * 1000
+            final_normalized, _, _ = _normalize_url(response.url)
+            canonical_normalized, _, _ = _normalize_url(canonical)
+            exact_url_read = (
+                normalized_url == final_normalized
+                and normalized_url == canonical_normalized
+            )
             if not body:
+                if read_status in {"full_text", "partial_text"}:
+                    read_status = "metadata_only"
+                if title:
+                    host = urlsplit(canonical).hostname or "unknown source"
+                    return Document(
+                        title=title,
+                        body="",
+                        url=canonical,
+                        source=source if source != "web page" else host,
+                        source_quality=quality,
+                        published_at=published,
+                        fetched_at=_utc_now(),
+                        kind="metadata_only",
+                        author=author,
+                        section=section,
+                        blocks=blocks,
+                        read_status="metadata_only",
+                        page_count=0,
+                        fetch_ms=read_timing["fetch_ms"],
+                        extraction_ms=read_timing["extraction_ms"],
+                        exact_url_read=exact_url_read,
+                    )
                 raise FetchError("no_readable_content")
             if (
                 len(body) < 1000
@@ -1148,6 +1830,8 @@ class WebService:
                 if _PAYWALL_PATTERN.search(body)
                 else "article"
             )
+            if kind == "paywalled_excerpt":
+                read_status = "partial_text"
             host = urlsplit(canonical).hostname or "unknown source"
             return Document(
                 title=title or urlsplit(canonical).hostname or "Untitled page",
@@ -1159,12 +1843,36 @@ class WebService:
                 fetched_at=_utc_now(),
                 kind=kind,
                 outbound_links=outbound_links,
+                author=author,
+                section=section,
+                blocks=blocks,
+                read_status=read_status,
+                page_count=(
+                    len({block.page for block in blocks if block.page})
+                    if read_status != "blocked"
+                    else 0
+                ),
+                fetch_ms=read_timing["fetch_ms"],
+                extraction_ms=read_timing["extraction_ms"],
+                exact_url_read=exact_url_read,
             )
 
-        document = await self._deduplicated(
-            f"page:{normalized_url}",
-            read,
-        )
+        operation_started = False
+
+        async def measured_read():
+            nonlocal operation_started
+            operation_started = True
+            return await read()
+
+        try:
+            document = await self._deduplicated(
+                f"page:{normalized_url}",
+                measured_read,
+            )
+        finally:
+            read_timing["cache_hit"] = not operation_started
+            if timings is not None:
+                timings.update(read_timing)
         if source != "web page":
             document = replace(
                 document,
@@ -1454,12 +2162,18 @@ class WebService:
             processed += 1
         return processed
 
-    async def _read_shared_link(self, url, query, on_event=None):
+    async def _read_shared_link(
+        self,
+        url,
+        query,
+        on_event=None,
+        timings=None,
+    ):
         label = safe_link_domain(url)
         await self._notify_retrieval(on_event, "reading", label)
         try:
             document = await asyncio.wait_for(
-                self._read_url(url),
+                self._read_url(url, timings=timings),
                 timeout=3.0,
             )
         except (FetchError, asyncio.TimeoutError):
@@ -1482,6 +2196,7 @@ class WebService:
         query,
         timeout,
         on_event=None,
+        limit=MAX_FOLLOWED_SOURCES,
     ):
         source_urls = [document.url for document in documents]
         indexed_links = await asyncio.to_thread(
@@ -1501,7 +2216,7 @@ class WebService:
         candidates = [
             link for link in links
             if link not in source_urls
-        ][:MAX_FOLLOWED_SOURCES]
+        ][:limit]
         if not candidates:
             return []
 
@@ -1796,8 +2511,11 @@ class WebService:
             )
             return total
 
-    async def _search(self, query):
-        key = f"search:{query.casefold().strip()}"
+    async def _search(self, query, relaxed=False, limit=MAX_EVIDENCE_SOURCES):
+        key = (
+            f"search:{'relaxed:' if relaxed else 'strict:'}"
+            f"{limit}:{query.casefold().strip()}"
+        )
         async with self._request_lock:
             cached = self._cache.get(key)
             if cached and cached[0] > time.monotonic():
@@ -1809,7 +2527,12 @@ class WebService:
                 task = asyncio.create_task(
                     self._run_cached(
                         key,
-                        asyncio.to_thread(self.index.search, query),
+                        asyncio.to_thread(
+                            self.index.search,
+                            query,
+                            limit,
+                            relaxed,
+                        ),
                         SEARCH_CACHE_SECONDS,
                     )
                 )
@@ -1851,7 +2574,13 @@ class WebService:
             self._refresh_task = task
         return task
 
-    async def retrieve(self, route: Route, guest=False, on_event=None):
+    async def retrieve(
+        self,
+        route: Route,
+        guest=False,
+        on_event=None,
+        request_id=None,
+    ):
         started = time.perf_counter()
         if route.kind == RouteKind.CHAT:
             return None
@@ -1862,10 +2591,11 @@ class WebService:
             )
         if route.kind == RouteKind.READ_URL:
             label = safe_link_domain(route.url or "")
+            read_timings = {}
             await self._notify_retrieval(on_event, "reading", label)
             try:
                 document = await asyncio.wait_for(
-                    self._read_url(route.url),
+                    self._read_url(route.url, timings=read_timings),
                     timeout=GUEST_REFRESH_SECONDS if guest else 8.0,
                 )
                 await self._notify_retrieval(on_event, "read", label)
@@ -1873,17 +2603,56 @@ class WebService:
                     document,
                     enqueue_source_page=True,
                 )
-                return WebResult((_evidence_excerpt(document, route.query),))
+                excerpt = _evidence_excerpt(document, route.query)
+                result = WebResult(
+                    (excerpt,),
+                    fetch_ms=read_timings.get("fetch_ms", 0.0),
+                    extraction_ms=read_timings.get(
+                        "extraction_ms",
+                        0.0,
+                    ),
+                    exact_url_read=document.exact_url_read,
+                    pages_read=1,
+                    independent_publishers=1,
+                    sources_cited=1,
+                    cache_hit=read_timings.get("cache_hit", False),
+                )
+                logger.info(
+                    "Web retrieval complete (request_id=%s, route=%s, "
+                    "fetch_ms=%.1f, extraction_ms=%.1f, "
+                    "exact_url_read=%s, cache_hit=%s, "
+                    "evidence_chars=%s).",
+                    request_id or route.request_id or "untracked",
+                    route.kind.value,
+                    result.fetch_ms,
+                    result.extraction_ms,
+                    result.exact_url_read,
+                    read_timings.get("cache_hit", False),
+                    len(result.evidence_message()),
+                )
+                return result
             except asyncio.TimeoutError:
                 await self._notify_retrieval(
                     on_event,
                     "unavailable",
                     label,
                 )
+                logger.info(
+                    "Web retrieval unavailable (request_id=%s, route=%s, "
+                    "stage=fetch_or_extract, reason=timeout, "
+                    "fetch_ms=%.1f, extraction_ms=%.1f, "
+                    "exact_url_read=False).",
+                    request_id or route.request_id or "untracked",
+                    route.kind.value,
+                    read_timings.get("fetch_ms", 0.0),
+                    read_timings.get("extraction_ms", 0.0),
+                )
                 return WebResult(
                     (),
                     "The requested page did not finish loading within the "
                     "retrieval deadline; no page content is available to cite.",
+                    fetch_ms=read_timings.get("fetch_ms", 0.0),
+                    extraction_ms=read_timings.get("extraction_ms", 0.0),
                 )
             except FetchError as error:
                 await self._notify_retrieval(
@@ -1891,21 +2660,46 @@ class WebService:
                     "unavailable",
                     label,
                 )
+                logger.info(
+                    "Web retrieval unavailable (request_id=%s, route=%s, "
+                    "stage=fetch_or_extract, reason=%s, "
+                    "fetch_ms=%.1f, extraction_ms=%.1f, "
+                    "exact_url_read=False).",
+                    request_id or route.request_id or "untracked",
+                    route.kind.value,
+                    error.reason,
+                    read_timings.get("fetch_ms", 0.0),
+                    read_timings.get("extraction_ms", 0.0),
+                )
                 return WebResult(
                     (),
                     f"The requested page could not be read ({error.reason}). "
                     "No page content is available to cite.",
+                    fetch_ms=read_timings.get("fetch_ms", 0.0),
+                    extraction_ms=read_timings.get("extraction_ms", 0.0),
                 )
 
         query = route.query or ""
         shared_document = None
+        shared_link_timings = {}
         if route.url:
             shared_document = await self._read_shared_link(
                 route.url,
                 query,
                 on_event,
+                shared_link_timings,
             )
-        indexed_documents = await self._search(query)
+        deep_research = route.kind == RouteKind.RESEARCH
+        evidence_budget = (
+            DEEP_RESEARCH_PAGE_BUDGET
+            if deep_research
+            else FAST_LOOKUP_PAGE_BUDGET
+        )
+        indexed_documents = await self._search(
+            query,
+            limit=evidence_budget,
+        )
+        relaxed_documents = []
         needs_freshness = bool(_FRESH_PATTERN.search(query))
         should_refresh = (
             not indexed_documents
@@ -1917,12 +2711,27 @@ class WebService:
         if should_refresh:
             refresh_task = self._schedule_refresh(on_event)
             refresh_scheduled = True
+        if (
+            deep_research
+            and refresh_task is not None
+        ):
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(refresh_task),
+                    timeout=DEEP_RESEARCH_FRESH_WAIT_SECONDS,
+                )
+                indexed_documents = await self._search(
+                    query,
+                    limit=evidence_budget,
+                )
+            except asyncio.TimeoutError:
+                pass
 
         groups = [
             [shared_document] if shared_document is not None else [],
             indexed_documents,
         ]
-        documents = _merge_search_groups(groups)
+        documents = _merge_search_groups(groups, limit=evidence_budget)
         for document in documents:
             await self._notify_retrieval(
                 on_event,
@@ -1936,22 +2745,77 @@ class WebService:
             + WEAK_SEARCH_TIME_BUDGET_SECONDS
         )
         if _weak_search_results(query, documents):
-            for variant in _search_variants(query):
-                remaining = expansion_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+            if not documents:
                 try:
-                    variant_documents = await asyncio.wait_for(
-                        self._search(variant),
-                        timeout=remaining,
+                    relaxed_documents = await asyncio.wait_for(
+                        self._search(
+                            query,
+                            relaxed=True,
+                            limit=evidence_budget,
+                        ),
+                        timeout=max(
+                            0,
+                            expansion_deadline - time.monotonic(),
+                        ),
                     )
                 except asyncio.TimeoutError:
-                    break
-                variants_used += 1
-                groups.append(variant_documents)
-                documents = _merge_search_groups(groups)
-                if not _weak_search_results(query, documents):
-                    break
+                    relaxed_documents = []
+            else:
+                try:
+                    relaxed_documents = await asyncio.wait_for(
+                        self._search(
+                            query,
+                            relaxed=True,
+                            limit=evidence_budget,
+                        ),
+                        timeout=max(
+                            0,
+                            expansion_deadline - time.monotonic(),
+                        ),
+                    )
+                except asyncio.TimeoutError:
+                    relaxed_documents = []
+            if relaxed_documents:
+                groups.append(relaxed_documents)
+                documents = _merge_search_groups(
+                    groups,
+                    limit=evidence_budget,
+                )
+
+            variants = _search_variants(query)
+            if variants:
+                remaining = expansion_deadline - time.monotonic()
+                if remaining > 0:
+                    try:
+                        variant_results = await asyncio.wait_for(
+                            asyncio.gather(*(
+                                asyncio.gather(
+                                    self._search(
+                                        variant,
+                                        limit=evidence_budget,
+                                    ),
+                                    self._search(
+                                        variant,
+                                        relaxed=True,
+                                        limit=evidence_budget,
+                                    ),
+                                )
+                                for variant in variants
+                            )),
+                            timeout=remaining,
+                        )
+                    except asyncio.TimeoutError:
+                        variant_results = []
+                    for strict_variant, relaxed_variant in variant_results:
+                        variants_used += 1
+                        if strict_variant:
+                            groups.append(strict_variant)
+                        if relaxed_variant:
+                            groups.append(relaxed_variant)
+                    documents = _merge_search_groups(
+                        groups,
+                        limit=evidence_budget,
+                    )
 
             if (
                 _weak_search_results(query, documents)
@@ -1963,6 +2827,11 @@ class WebService:
                     query,
                     remaining,
                     on_event,
+                    limit=(
+                        6
+                        if deep_research
+                        else MAX_FOLLOWED_SOURCES
+                    ),
                 )
                 if linked_documents:
                     groups.append(linked_documents)
@@ -2005,17 +2874,34 @@ class WebService:
                 "only cited pages were actually read."
             )
         duration_ms = (time.perf_counter() - started) * 1000
-        logger.info(
-            "Open-web retrieval completed "
-            "(duration_ms=%.1f, variants=%s, pages_read=%s, "
-            "domains=%s, background_refresh=%s).",
-            duration_ms,
-            variants_used,
-            len(documents),
-            ",".join(sorted(distinct_domains)) or "none",
-            refresh_scheduled,
+        fetch_ms = shared_link_timings.get("fetch_ms", 0.0) + sum(
+            document.fetch_ms
+            for document in documents
+            if document is not shared_document
         )
-        return WebResult(
+        extraction_ms = shared_link_timings.get(
+            "extraction_ms",
+            0.0,
+        ) + sum(
+            document.extraction_ms
+            for document in documents
+            if document is not shared_document
+        )
+        exact_url_read = bool(
+            shared_document and shared_document.exact_url_read
+        )
+        candidates_found = len({
+            document.url
+            for group in groups
+            for document in group
+        })
+        pages_indexed = await asyncio.to_thread(
+            self.index.pages_indexed_count
+        )
+        pages_read = len(documents)
+        independent_publishers = len(distinct_domains)
+        sources_cited = len(documents)
+        result = WebResult(
             tuple(_evidence_excerpt(document, query) for document in documents),
             note,
             background_refresh_pending=(
@@ -2024,4 +2910,39 @@ class WebService:
             duration_ms=duration_ms,
             variants_used=variants_used,
             read_domains=tuple(sorted(distinct_domains)),
+            pages_indexed=pages_indexed,
+            candidates_found=candidates_found,
+            pages_read=pages_read,
+            independent_publishers=independent_publishers,
+            sources_cited=sources_cited,
+            fetch_ms=fetch_ms,
+            extraction_ms=extraction_ms,
+            exact_url_read=exact_url_read,
+            cache_hit=shared_link_timings.get("cache_hit", False),
         )
+        evidence_message = result.evidence_message()
+        logger.info(
+            "Open-web retrieval completed "
+            "(request_id=%s, route=%s, duration_ms=%.1f, "
+            "fetch_ms=%.1f, extraction_ms=%.1f, exact_url_read=%s, "
+            "evidence_chars=%s, variants=%s, pages_read=%s, "
+            "independent_publishers=%s, sources_cited=%s, "
+            "pages_indexed=%s, candidates_found=%s, domains=%s, "
+            "background_refresh=%s).",
+            request_id or route.request_id or "untracked",
+            route.kind.value,
+            duration_ms,
+            fetch_ms,
+            extraction_ms,
+            exact_url_read,
+            len(evidence_message),
+            variants_used,
+            pages_read,
+            independent_publishers,
+            sources_cited,
+            pages_indexed,
+            candidates_found,
+            ",".join(sorted(distinct_domains)) or "none",
+            refresh_scheduled,
+        )
+        return result

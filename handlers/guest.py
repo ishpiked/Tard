@@ -11,6 +11,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
+from services.addressing import get_bot_username, strip_bot_mention
 from services.conversation import reply_context
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
@@ -38,6 +39,7 @@ async def answer_guest_query(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     text,
+    rich=True,
 ):
     guest_message = update.guest_message
     guest_query_id = (
@@ -49,22 +51,26 @@ async def answer_guest_query(
         logger.warning("Guest message did not include a guest query identifier.")
         return
 
-    text = format_answer(text)
-    safe_html = True
-    if len(text) > MAX_RICH_MESSAGE_LENGTH:
-        logger.warning(
-            "Guest rich fallback (reason=message_limit)."
-        )
-        text = plain_text(text)[:4000]
-        safe_html = False
-    elif not is_valid_rich_html(text):
-        text = recover_rich_blocks(text)
-        safe_html = is_valid_rich_html(text)
-        if not safe_html:
+    if rich:
+        text = format_answer(text)
+        safe_html = True
+        if len(text) > MAX_RICH_MESSAGE_LENGTH:
             logger.warning(
-                "Guest rich fallback (reason=local_validation)."
+                "Guest rich fallback (reason=message_limit)."
             )
-            text = plain_text(text)
+            text = plain_text(text)[:4000]
+            safe_html = False
+        elif not is_valid_rich_html(text):
+            text = recover_rich_blocks(text)
+            safe_html = is_valid_rich_html(text)
+            if not safe_html:
+                logger.warning(
+                    "Guest rich fallback (reason=local_validation)."
+                )
+                text = plain_text(text)
+    else:
+        text = str(text).strip()
+        safe_html = False
 
     plain_fallback = plain_text(text)[:4000]
     if not plain_fallback:
@@ -136,20 +142,51 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     logger.info("Guest query received (stage=handler).")
+    bot_username = await get_bot_username(context)
+    original_text = guest_request_text(guest_message)
+    start_command = re.match(
+        r"^/start(?:@([A-Za-z0-9_]+))?(?:\s|$)",
+        original_text,
+        re.IGNORECASE,
+    )
 
-    if (
-        guest_message.text
-        and re.match(
-            r"^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)",
-            guest_message.text,
-        )
-    ):
+    if start_command:
+        target_username = start_command.group(1)
+        if (
+            target_username
+            and (
+                not bot_username
+                or target_username.casefold() != bot_username.casefold()
+            )
+        ):
+            return
         request_text = (
             "Write only a brief, casual greeting. Do not mention commands, "
             "handlers, features, or how the bot works."
         )
     else:
-        request_text = guest_request_text(guest_message)
+        mention_request = strip_bot_mention(original_text, bot_username)
+        if (
+            mention_request is None
+            and re.search(
+                r"(?<![\w@])@[A-Za-z0-9_]+",
+                original_text,
+            )
+        ):
+            return
+        if mention_request == "":
+            await answer_guest_query(
+                update,
+                context,
+                "I’m here. What do you need?",
+                rich=False,
+            )
+            return
+        request_text = (
+            original_text
+            if mention_request is None
+            else mention_request
+        )
 
     if not request_text.strip() and not reply_context(guest_message):
         logger.warning("Guest update did not contain usable text.")
@@ -157,6 +194,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             update,
             context,
             "I could not read a text message to answer.",
+            rich=True,
         )
         return
 
@@ -213,7 +251,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         answer = "I could not generate a response. Please try again."
 
     try:
-        await answer_guest_query(update, context, answer)
+        await answer_guest_query(update, context, answer, rich=True)
     except Exception as error:
         logger.error(
             "Telegram guest answer delivery failed "

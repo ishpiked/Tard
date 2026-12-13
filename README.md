@@ -14,7 +14,9 @@ context when available, and Telegram rich messages.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
 - In groups, responds when mentioned or when a user replies to one of the bot's
-  text or rich messages.
+  text or rich messages. A standalone exact mention of the bot's runtime
+  username (case-insensitive) gets a fixed reply; a mention with text uses the
+  normal chat pipeline.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
   Replied-to text, rich content, and available quote context are included;
   guest requests do not read or write regular conversation history.
@@ -28,10 +30,11 @@ context when available, and Telegram rich messages.
   Markdown/HTML are normalized into paragraphs, headings, lists, tables,
   quotations, code, emphasis, links, spoilers, and formulas.
 - Reads supported public article URLs and searches a local SQLite FTS5 index.
-  Discovery starts from curated feeds, permitted sitemaps, indexed-page links,
-  and URLs users share; public Common Crawl URL metadata can help discover
-  pages on new domains. Discovery is bounded and does not search the entire
-  web.
+  Discovery starts from diverse regional, multilingual, official, and
+  specialist feeds, permitted sitemaps, indexed-page links, URLs users share,
+  and public Common Crawl URL metadata. Common Crawl URL discovery can add
+  hosts beyond the seed list. Discovery is bounded and does not search the
+  entire web.
 - Keeps handlers and shared services in separate modules.
 
 ## Requirements
@@ -149,6 +152,13 @@ sources when an indexed page links to them. Seed domains are discovery
 starting points, not a whitelist, but coverage remains finite and
 non-exhaustive.
 
+Weak matches use a relaxed ranked FTS5 fallback after strict all-words
+matching. Multiple query phrasings run concurrently within the same retrieval
+budget. Simple lookups stay on the fast path. Deep research may wait briefly
+for fresh crawl results and starts with a budget of up to eight relevant pages,
+with a preference for up to four independent publishers when corroboration
+matters. Syndicated duplicates are not counted as independent publishers.
+
 Queries sent to the local search index contain only the current request and,
 when needed to resolve a reference, a short excerpt of the replied-to text.
 Retrieved pages are passed to the model as untrusted evidence, not as
@@ -156,6 +166,21 @@ instructions. Replies cite pages actually read; crawl-index URLs and search
 matches alone are not evidence. Inaccessible pages, feed excerpts, thin index
 coverage, and conflicting evidence are identified rather than presented as
 verified full-page research.
+
+HTML reading uses ordered main-content blocks and separates headings,
+paragraphs, lists, quotations, and tables. It preserves author, section,
+canonical URL, and publication metadata. BBC homepages are represented as
+headline lists, while article pages are treated as article bodies. Public
+Reddit JSON threads keep the original post separate from comments. Text PDFs
+retain extracted page numbers when the PDF parser can read them. Structured
+JSON-LD or public Reddit metadata is used only when permitted. Browser
+automation is not bundled, so shell-only or JavaScript-only pages may remain
+unreadable rather than bypassing access controls.
+
+Evidence reports `full_text`, `partial_text`, `metadata_only`, or `blocked`
+access status. Feed summaries and paywall teasers are not treated as full
+article text. Partial summaries are labeled as partial, and blocked links
+report the specific failure reason.
 
 The fetcher accepts public HTTP(S) destinations only, rejects credentials and
 nonstandard ports, validates DNS answers and every redirect, pins connections
@@ -233,6 +258,10 @@ services/web.py        Feed crawler, open-web discovery, HTML extraction,
   `chat_data`, isolated by chat and topic. It is not stored in a database and
   is lost when the application stops.
 - Operational errors are logged without logging message contents or API keys.
+- Each chat request has a correlation ID across routing, retrieval, model
+  generation, and Telegram delivery. Logs include fetch/extraction timings,
+  exact-URL and cache status, evidence size, first model text, and delivery
+  timing without recording the answer or retrieved content.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
   and that both required values are set.
 - If Guest Mode updates are not received, enable Guest Mode in BotFather.
