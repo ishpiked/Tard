@@ -11,7 +11,8 @@ context when available, and Telegram rich messages.
 - Sends one final answer after buffering the model's streamed response. A
   Telegram typing indicator is shown while the answer is being generated.
 - Keeps bounded conversation history separately for each chat and forum topic.
-  `/reset` clears only the active chat or topic.
+  `/reset` clears only the active chat or topic; in groups, only an admin can
+  clear the shared history.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
@@ -64,6 +65,25 @@ BOT_TOKEN=your_telegram_bot_token
 NVIDIA_API_KEY=your_nvidia_api_key
 ```
 
+The model and generation settings below are optional. These defaults use
+Nemotron Ultra with thinking enabled and a 4,096-token output ceiling:
+
+```dotenv
+NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_TEMPERATURE=1
+NVIDIA_TOP_P=0.95
+NVIDIA_MAX_TOKENS=4096
+NVIDIA_ENABLE_THINKING=true
+```
+
+`NVIDIA_MODEL` can also be set to `stepfun-ai/step-5-preview`. Step 5 Preview
+does not support disabling reasoning; setting `NVIDIA_ENABLE_THINKING=false`
+with that model is rejected explicitly. Nemotron supports either value. Increase
+`NVIDIA_MAX_TOKENS` if the bot's workload needs longer output, or disable
+thinking for a lower-latency Nemotron configuration. These settings apply to
+the whole bot process; the bot does not classify messages or make an extra
+model call to choose them per request.
+
 Keep the real values private. The bot loads `.env` beside `bot.py`, and values
 already set in the process environment take precedence. `.env` is excluded by
 `.gitignore`; never commit it or put real credentials in source code,
@@ -94,7 +114,7 @@ Stop the bot with `Ctrl+C`.
 | Command or context | Behavior |
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
-| `/reset` | Clears the active chat or forum topic's in-memory conversation history. |
+| `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |

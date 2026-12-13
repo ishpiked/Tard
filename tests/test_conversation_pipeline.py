@@ -28,7 +28,14 @@ from services.messaging import (
     reply_plain_answer,
     send_answer,
 )
-from services.model import create_client, generate_answer
+from services.model import (
+    ENABLE_THINKING,
+    MAX_TOKENS,
+    TEMPERATURE,
+    TOP_P,
+    create_client,
+    generate_answer,
+)
 from services.user import user_message
 
 
@@ -224,12 +231,39 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("group request", history_messages(group_history)[0]["content"])
         self.assertIsNot(dm_history, group_history)
 
+    async def test_group_topic_history_is_shared_between_speakers(self):
+        first_update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-200),
+            effective_message=SimpleNamespace(message_thread_id=8),
+        )
+        second_update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-200),
+            effective_message=SimpleNamespace(message_thread_id=8),
+        )
+        first_history = conversation_history(self.context, first_update)
+        second_history = conversation_history(self.context, second_update)
+        self.assertIs(first_history, second_history)
+        record_turn(
+            first_history,
+            {"role": "user", "content": "Alice: deploy staging"},
+            "The staging plan.",
+        )
+        record_turn(
+            second_history,
+            {"role": "user", "content": "Bob: why that option?"},
+            "Because it limits rollout risk.",
+        )
+        messages = history_messages(first_history)
+        self.assertIn("Alice: deploy staging", messages[0]["content"])
+        self.assertIn("Bob: why that option?", messages[2]["content"])
+
     async def test_reset_clears_only_the_active_chat_topic(self):
         message = FakeMessage("/reset")
         update = SimpleNamespace(
             message=message,
             effective_message=message,
-            effective_chat=SimpleNamespace(id=18),
+            effective_chat=SimpleNamespace(id=18, type="private"),
+            effective_user=self.user,
         )
         self.context.chat_data["conversation_histories"] = {
             (18, 12): [{"user": {}, "assistant": {}}],
@@ -242,6 +276,40 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             self.context.chat_data["conversation_histories"],
         )
         self.assertIn((18, 0), self.context.chat_data["conversation_histories"])
+        self.assertEqual(message.replies, ["Conversation cleared."])
+
+    async def test_group_reset_requires_admin_and_clears_only_active_topic(self):
+        message = FakeMessage("/reset@tardbot", chat_id=-200)
+        update = SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_chat=SimpleNamespace(id=-200, type="supergroup"),
+            effective_user=self.user,
+        )
+        histories = {
+            (-200, 12): [{"user": {}, "assistant": {}}],
+            (-200, 0): [{"user": {}, "assistant": {}}],
+        }
+        self.context.chat_data["conversation_histories"] = histories
+        self.context.bot.get_chat_member = AsyncMock(
+            return_value=SimpleNamespace(status="member")
+        )
+        with patch("handlers.reset.is_addressed", AsyncMock(return_value=True)):
+            await reset(update, self.context)
+        self.assertIn((-200, 12), histories)
+        self.assertEqual(
+            message.replies,
+            ["Only a group admin can clear the shared conversation."],
+        )
+
+        message.replies.clear()
+        self.context.bot.get_chat_member.return_value = SimpleNamespace(
+            status="administrator"
+        )
+        with patch("handlers.reset.is_addressed", AsyncMock(return_value=True)):
+            await reset(update, self.context)
+        self.assertNotIn((-200, 12), histories)
+        self.assertIn((-200, 0), histories)
         self.assertEqual(message.replies, ["Conversation cleared."])
 
     async def test_follow_up_and_correction_keep_prior_turns(self):
@@ -334,7 +402,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         second = self.make_update("follow up")
         observed_messages = []
 
-        async def generate(messages, client, tool_handler=None):
+        async def generate(messages, client, tool_handler=None, timings=None):
             observed_messages.append(messages)
             await asyncio.sleep(0.01)
             return f"answer {len(observed_messages)}"
@@ -517,15 +585,40 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             },
             {
                 "model": "nvidia/nemotron-3-ultra-550b-a55b",
-                "temperature": 1,
-                "top_p": 0.95,
-                "max_tokens": 16384,
+                "temperature": TEMPERATURE,
+                "top_p": TOP_P,
+                "max_tokens": MAX_TOKENS,
                 "stream": True,
             },
         )
         self.assertEqual(
             request["payload"]["chat_template_kwargs"],
-            {"enable_thinking": True},
+            {"enable_thinking": ENABLE_THINKING},
+        )
+
+    async def test_generation_settings_can_be_overridden(self):
+        client = self.StreamClient([
+            {"choices": [{"delta": {"content": "Configured answer."}}]},
+        ])
+        with (
+            patch("services.model.MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+            patch("services.model.TEMPERATURE", 0.4),
+            patch("services.model.TOP_P", 0.8),
+            patch("services.model.MAX_TOKENS", 1536),
+            patch("services.model.ENABLE_THINKING", False),
+        ):
+            await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                client,
+            )
+        request = client.payloads[0]
+        self.assertEqual(request["model"], "nvidia/nemotron-3-ultra-550b-a55b")
+        self.assertEqual(request["temperature"], 0.4)
+        self.assertEqual(request["top_p"], 0.8)
+        self.assertEqual(request["max_tokens"], 1536)
+        self.assertEqual(
+            request["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": False},
         )
 
     async def test_profile_photo_failure_does_not_break_text_response(self):
@@ -588,11 +681,44 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(answer, "Text still works.")
         self.assertEqual(len(client.payloads), 2)
+        self.assertEqual(
+            client.payloads[0]["extra_body"]["chat_template_kwargs"][
+                "force_nonempty_content"
+            ],
+            True,
+        )
         tool_messages = [
             message for message in client.payloads[1]["messages"]
             if message["role"] == "tool"
         ]
         self.assertIn("No requester profile photo", tool_messages[0]["content"])
+
+    async def test_tool_call_delta_does_not_count_as_first_answer_text(self):
+        client = self.StreamClient([[
+            {"choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-photo",
+                        "type": "function",
+                        "function": {
+                            "name": "get_profile_photo",
+                            "arguments": "{}",
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            },
+        ]])
+        timings = {}
+        await generate_answer(
+            [{"role": "user", "content": "hello"}],
+            client,
+            timings=timings,
+        )
+        self.assertIsNone(timings["first_visible_text_ms"])
+        self.assertEqual(len(client.payloads), 1)
 
 
 class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):

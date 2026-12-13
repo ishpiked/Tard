@@ -5,7 +5,16 @@ import httpx
 import openai
 from openai import AsyncOpenAI
 
-from config.settings import API_BASE_URL, MODEL, required_env
+from config.settings import (
+    API_BASE_URL,
+    ENABLE_THINKING,
+    MAX_TOKENS,
+    MODEL,
+    NEMOTRON_MODEL,
+    TEMPERATURE,
+    TOP_P,
+    required_env,
+)
 from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
@@ -29,20 +38,26 @@ async def _stream_completion(messages, client, tools=None):
     request = {
         "model": MODEL,
         "messages": messages,
-        "temperature": 1,
-        "top_p": 0.95,
-        "max_tokens": 16384,
+        "temperature": TEMPERATURE,
+        "top_p": TOP_P,
+        "max_tokens": MAX_TOKENS,
         "extra_body": {
-            "chat_template_kwargs": {"enable_thinking": True},
+            "chat_template_kwargs": {
+                "enable_thinking": ENABLE_THINKING,
+            },
         },
         "stream": True,
     }
     if tools:
         request["tools"] = tools
         request["tool_choice"] = "auto"
+        if MODEL == NEMOTRON_MODEL:
+            request["extra_body"]["chat_template_kwargs"][
+                "force_nonempty_content"
+            ] = True
 
     started_at = time.perf_counter()
-    first_token_at = None
+    first_visible_text_at = None
     answer_parts = []
     tool_calls = {}
     reasoning_events = 0
@@ -66,12 +81,9 @@ async def _stream_completion(messages, client, tools=None):
         content = getattr(delta, "content", None)
         streamed_calls = getattr(delta, "tool_calls", None)
         if isinstance(content, str) and content:
-            if first_token_at is None:
-                first_token_at = time.perf_counter()
+            if first_visible_text_at is None:
+                first_visible_text_at = time.perf_counter()
             answer_parts.append(content)
-        elif streamed_calls:
-            if first_token_at is None:
-                first_token_at = time.perf_counter()
 
         if not streamed_calls:
             continue
@@ -99,11 +111,14 @@ async def _stream_completion(messages, client, tools=None):
                     call["function"][field] += value
 
     finished_at = time.perf_counter()
-    if first_token_at is not None:
+    if first_visible_text_at is not None:
+        first_visible_text_ms = (first_visible_text_at - started_at) * 1000
         logger.info(
-            "Model first token (duration_ms=%.1f).",
-            (first_token_at - started_at) * 1000,
+            "Model first answer text (duration_ms=%.1f).",
+            first_visible_text_ms,
         )
+    else:
+        first_visible_text_ms = None
     logger.info(
         "Model completion (duration_ms=%.1f, finish_reasons=%s, "
         "reasoning_events=%s).",
@@ -115,13 +130,49 @@ async def _stream_completion(messages, client, tools=None):
     answer = "".join(answer_parts)
     if not answer.strip() and not tool_calls:
         logger.warning("Chat API stream completed without text content.")
-    return answer, [tool_calls[index] for index in sorted(tool_calls)]
+    return (
+        answer,
+        [tool_calls[index] for index in sorted(tool_calls)],
+        first_visible_text_at,
+    )
 
 
-async def generate_answer(messages, client, tool_handler=None):
+async def generate_answer(
+    messages,
+    client,
+    tool_handler=None,
+    timings=None,
+):
+    pipeline_started_at = time.perf_counter()
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
-    answer, tool_calls = await _stream_completion(messages, client, tools)
+    answer, tool_calls, first_visible_text_at = await _stream_completion(
+        messages,
+        client,
+        tools,
+    )
     if not tool_calls or tool_handler is None:
+        finished_at = time.perf_counter()
+        if timings is not None:
+            timings.update({
+                "first_visible_text_ms": (
+                    (first_visible_text_at - pipeline_started_at) * 1000
+                    if first_visible_text_at is not None
+                    else None
+                ),
+                "completion_ms": (
+                    finished_at - pipeline_started_at
+                ) * 1000,
+            })
+            logger.info(
+                "Model pipeline completion (duration_ms=%.1f, "
+                "first_answer_text_ms=%s).",
+                timings["completion_ms"],
+                (
+                    "%.1f" % timings["first_visible_text_ms"]
+                    if timings["first_visible_text_ms"] is not None
+                    else "unavailable"
+                ),
+            )
         return answer
 
     for call in tool_calls:
@@ -166,7 +217,30 @@ async def generate_answer(messages, client, tool_handler=None):
             })
 
     followup_messages.extend(image_messages)
-    answer, _ = await _stream_completion(followup_messages, client)
+    answer, _, first_visible_text_at = await _stream_completion(
+        followup_messages,
+        client,
+    )
+    finished_at = time.perf_counter()
+    if timings is not None:
+        timings.update({
+            "first_visible_text_ms": (
+                (first_visible_text_at - pipeline_started_at) * 1000
+                if first_visible_text_at is not None
+                else None
+            ),
+            "completion_ms": (finished_at - pipeline_started_at) * 1000,
+        })
+        logger.info(
+            "Model pipeline completion (duration_ms=%.1f, "
+            "first_answer_text_ms=%s).",
+            timings["completion_ms"],
+            (
+                "%.1f" % timings["first_visible_text_ms"]
+                if timings["first_visible_text_ms"] is not None
+                else "unavailable"
+            ),
+        )
     return answer
 
 

@@ -39,9 +39,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_addressed(update, context):
         return
 
+    chat_started = time.perf_counter()
     lock = conversation_lock(context, update)
     async with lock:
         context_started = time.perf_counter()
+        model_timings = {}
         try:
             message_context = await user_message(
                 update,
@@ -68,6 +70,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     update,
                     context,
                 ),
+                timings=model_timings,
             )
         except Exception as error:
             log_generation_error(error)
@@ -84,6 +87,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.info(
                 "Telegram answer delivery (duration_ms=%.1f).",
                 (time.perf_counter() - delivery_started) * 1000,
+            )
+            logger.info(
+                "Chat end-to-end (duration_ms=%.1f, "
+                "model_first_answer_text_ms=%s).",
+                (time.perf_counter() - chat_started) * 1000,
+                (
+                    "%.1f" % model_timings["first_visible_text_ms"]
+                    if model_timings.get("first_visible_text_ms") is not None
+                    else "unavailable"
+                ),
             )
         except Exception as error:
             logger.error(
