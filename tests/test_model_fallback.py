@@ -5,12 +5,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import openai
+from telegram.constants import ChatType
 
+from handlers.chat import chat
 from services.model import (
     ModelClients,
     create_client,
     generate_answer,
 )
+from services.profile import profile_photo_requested
 
 
 def objectify(value):
@@ -103,9 +106,39 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         nvidia = FakeClient([])
         clients = ModelClients(munito=munito, nvidia=nvidia)
 
-        with patch(
-            "services.model.MUNITO_MODELS",
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
             ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_munito_model_overload_tries_next_munito_model(self):
+        munito = FakeClient([
+            status_error(529),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
         ):
             answer = await generate_answer(
                 [{"role": "user", "content": "hello"}],
@@ -193,8 +226,10 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_nvidia_credentials_disables_backup(self):
         with patch.dict(
             os.environ,
-            {"MUNITO_API_KEY": "munito-test-key"},
-            clear=True,
+            {
+                "MUNITO_API_KEY": "munito-test-key",
+                "NVIDIA_API_KEY": "",
+            },
         ):
             clients = create_client()
         try:
@@ -278,6 +313,174 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
             "tool",
             [message["role"] for message in munito.payloads[1]["messages"]],
         )
+
+
+class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def test_profile_photo_detection_requires_an_actual_request(self):
+        self.assertTrue(
+            profile_photo_requested("What is in my profile photo?")
+        )
+        self.assertFalse(
+            profile_photo_requested("I like my profile photo.")
+        )
+
+    def make_update(self, text):
+        message = SimpleNamespace(
+            text=text,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+            business_connection_id=None,
+            message_thread_id=None,
+            reply_text=AsyncMock(),
+        )
+        user = SimpleNamespace(
+            id=18,
+            username="alex",
+            full_name="Alex Example",
+        )
+        return SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_chat=SimpleNamespace(
+                id=7,
+                type=ChatType.GROUP,
+            ),
+            effective_user=user,
+            guest_message=None,
+        )
+
+    def make_context(self, clients):
+        return SimpleNamespace(
+            bot=SimpleNamespace(username="tardbot"),
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={
+                    "model_client": clients,
+                    "conversation_locks": {},
+                },
+            ),
+        )
+
+    async def test_ordinary_chat_uses_text_chain_cooldown_and_empty_retry(self):
+        munito = FakeClient([
+            status_error(429, retry_after=0),
+            [],
+            text_events("First call answer."),
+            text_events("Second call answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        context = self.make_context(clients)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch(
+                "services.model._MODEL_COOLDOWN_UNTIL",
+                {},
+            ),
+            patch(
+                "services.model.MODEL_COOLDOWN_SECONDS",
+                60,
+            ),
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send_answer,
+        ):
+            await chat(self.make_update("ordinary request"), context)
+            await chat(self.make_update("follow-up request"), context)
+
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            [
+                "munito-first",
+                "munito-second",
+                "munito-second",
+                "munito-second",
+            ],
+        )
+        self.assertTrue(all(
+            "tools" not in payload
+            for payload in munito.payloads
+        ))
+        self.assertEqual(nvidia.payloads, [])
+        self.assertEqual(send_answer.await_count, 2)
+
+    async def test_profile_photo_chat_uses_tool_and_vision_models(self):
+        tool_call_events = [{
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-photo",
+                        "type": "function",
+                        "function": {
+                            "name": "get_profile_photo",
+                            "arguments": '{"target":"requester"}',
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        }]
+        munito = FakeClient([
+            tool_call_events,
+            text_events("Photo answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        context = self.make_context(clients)
+        photo_tool = AsyncMock(return_value={
+            "content": "Photo attached.",
+            "image": {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,test"},
+            },
+            "image_context": "Requester photo.",
+        })
+
+        with (
+            patch(
+                "services.model.MUNITO_TOOL_MODELS",
+                ["munito-tool"],
+            ),
+            patch(
+                "services.model.MUNITO_IMAGE_MODELS",
+                ["munito-vision"],
+            ),
+            patch(
+                "handlers.chat.execute_profile_photo_tool",
+                photo_tool,
+            ),
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+        ):
+            await chat(
+                self.make_update("What is in my profile photo?"),
+                context,
+            )
+
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-tool", "munito-vision"],
+        )
+        self.assertIn("tools", munito.payloads[0])
+        self.assertNotIn("tools", munito.payloads[1])
+        photo_tool.assert_awaited_once()
+        self.assertEqual(nvidia.payloads, [])
 
 
 if __name__ == "__main__":

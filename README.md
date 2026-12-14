@@ -33,6 +33,7 @@ context when available, and Telegram rich messages.
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A Munito API key with access to the configured models
 - An optional NVIDIA API key for final fallback
+- A TardXNG API key for live web search
 - Guest Mode enabled in BotFather if you want to handle Guest Mode updates
 
 Dependencies are pinned in [`requirements.txt`](requirements.txt).
@@ -64,6 +65,7 @@ Edit `.env` and set the required values:
 ```dotenv
 BOT_TOKEN=your_telegram_bot_token
 MUNITO_API_KEY=your_munito_api_key
+SEARXNG_API_KEY=your_tardxng_api_key
 ```
 
 The Munito model order is configurable. By default, Tard tries these models
@@ -107,10 +109,20 @@ NVIDIA backup. Munito model caps honor `Retry-After` and move to the next
 compatible model while time remains. Provider-wide Munito failures skip the
 remaining Munito models and use NVIDIA directly.
 
+A capped Munito model is cooled down for 60 seconds by default. Set
+`MODEL_COOLDOWN_SECONDS` to change that interval. Empty streams are retried
+once within the active request deadline.
+
 Keep the real values private. The bot loads `.env` beside `bot.py`, and values
 already set in the process environment take precedence. `.env` is excluded by
 `.gitignore`; never commit it or put real credentials in source code,
 documentation, or screenshots.
+
+Tard uses `https://tardxng.onrender.com` by default. Set
+`TARDXNG_BASE_URL` only when using another approved TardXNG origin. Search
+requests use the bearer key, never include it in the URL, and do not follow
+redirects with the bearer token. Search results are untrusted evidence and
+are cited only when they are supplied for the current request.
 
 ## Run
 
@@ -190,6 +202,7 @@ services/formatting.py Markdown-to-rich-HTML normalization
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
+services/search.py     Bounded TardXNG search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
 ```
 

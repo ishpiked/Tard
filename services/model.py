@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from config.settings import (
     ENABLE_THINKING,
     MAX_TOKENS,
+    MODEL_COOLDOWN_SECONDS,
     MODEL,
     MUNITO_API_BASE_URL,
     MUNITO_IMAGE_MODELS,
@@ -29,6 +30,11 @@ from config.settings import (
 from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
+_MODEL_COOLDOWN_UNTIL = {}
+
+
+class EmptyStreamError(Exception):
+    pass
 
 
 class ModelClients:
@@ -121,6 +127,29 @@ def _request_settings(model, provider):
 
 
 async def _stream_completion(
+    messages,
+    client,
+    model,
+    provider,
+    tools=None,
+    on_text_delta=None,
+):
+    for attempt in range(2):
+        result = await _stream_once(
+            messages,
+            client,
+            model,
+            provider,
+            tools,
+            on_text_delta,
+        )
+        answer, tool_calls, _ = result
+        if answer.strip() or tool_calls:
+            return result
+    raise EmptyStreamError("Chat API stream completed without content.")
+
+
+async def _stream_once(
     messages,
     client,
     model,
@@ -222,8 +251,6 @@ async def _stream_completion(
     )
 
     answer = "".join(answer_parts)
-    if not answer.strip() and not tool_calls:
-        logger.warning("Chat API stream completed without text content.")
     return (
         answer,
         [tool_calls[index] for index in sorted(tool_calls)],
@@ -255,6 +282,8 @@ def _retry_after(error):
 
 
 def _error_kind(error):
+    if isinstance(error, EmptyStreamError):
+        return "model", 0.0
     if isinstance(error, openai.APIStatusError):
         status = error.status_code
         if status in {401, 403, 400, 422}:
@@ -298,10 +327,15 @@ def _attempts(client, capability=None):
     else:
         munito_models = MUNITO_MODELS
 
+    now = time.perf_counter()
     attempts = [
         ("munito", model, client.munito)
         for model in _deduplicate(munito_models)
         if client.munito is not None
+        and _MODEL_COOLDOWN_UNTIL.get(
+            ("munito", model),
+            0.0,
+        ) <= now
     ]
     if client.nvidia is not None:
         attempts.append(("nvidia", NVIDIA_MODEL, client.nvidia))
@@ -379,11 +413,13 @@ async def _run_attempts(
             elif kind == "cap":
                 fallback_reason = "Munito model capped"
                 retry_remaining = munito_deadline - time.perf_counter()
+                cooldown = retry_after or MODEL_COOLDOWN_SECONDS
+                _MODEL_COOLDOWN_UNTIL[
+                    ("munito", model)
+                ] = time.perf_counter() + cooldown
                 if retry_after > retry_remaining:
                     fallback_reason = "Munito attempt budget exhausted"
                     munito_budget_exhausted = True
-                else:
-                    await asyncio.sleep(retry_after)
             else:
                 fallback_reason = "Munito model unavailable"
 

@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -20,18 +21,24 @@ from handlers.reset import reset
 from handlers.start import start
 from runtime.reload import run_with_reload
 from services.model import create_client
+from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
 
 
 async def _initialize(application):
     application.bot_data["model_client"] = create_client()
+    application.bot_data["search_client"] = create_search_client()
 
 
 async def _shutdown(application):
     client = application.bot_data.pop("model_client", None)
-    if client is not None:
-        await client.close()
+    search_client = application.bot_data.pop("search_client", None)
+    await asyncio.gather(*[
+        provider.close()
+        for provider in (client, search_client)
+        if provider is not None
+    ])
 
 
 def build_application(bot_token):
@@ -74,6 +81,7 @@ def main():
     try:
         bot_token = required_env("BOT_TOKEN")
         required_env("MUNITO_API_KEY")
+        required_env("SEARXNG_API_KEY")
     except ValueError as error:
         parser.error(str(error))
 

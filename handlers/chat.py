@@ -17,7 +17,11 @@ from services.conversation import (
 )
 from services.messaging import RichMessageDraft, send_answer
 from services.model import generate_answer, log_generation_error
-from services.profile import execute_profile_photo_tool
+from services.profile import (
+    execute_profile_photo_tool,
+    profile_photo_requested,
+)
+from services.search import build_search_request, format_search_evidence
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
@@ -101,6 +105,32 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             )
 
+            search_client = context.application.bot_data.get(
+                "search_client"
+            )
+            search_request = build_search_request(
+                update.message.text,
+                prior_messages,
+            )
+            if search_client is not None and search_request is not None:
+                try:
+                    search_outcome = await search_client.search(
+                        search_request
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Search request failed (%s).",
+                        type(error).__name__,
+                    )
+                    search_outcome = None
+                if search_outcome is not None:
+                    messages.append({
+                        "role": "user",
+                        "content": format_search_evidence(
+                            search_outcome
+                        ),
+                    })
+
             async def on_text_delta(text):
                 if text.strip():
                     answer_started.set()
@@ -135,14 +165,17 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
 
             try:
-                answer = await generate_answer(
-                    messages,
-                    context.application.bot_data["model_client"],
-                    tool_handler=lambda call: execute_profile_photo_tool(
+                tool_handler = None
+                if profile_photo_requested(update.message.text):
+                    tool_handler = lambda call: execute_profile_photo_tool(
                         call,
                         update,
                         context,
-                    ),
+                    )
+                answer = await generate_answer(
+                    messages,
+                    context.application.bot_data["model_client"],
+                    tool_handler=tool_handler,
                     timings=model_timings,
                     on_text_delta=on_text_delta,
                     on_text_reset=on_text_reset,
