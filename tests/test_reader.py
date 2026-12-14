@@ -8,6 +8,7 @@ import httpx
 from services.reader import (
     ReaderClient,
     ReaderProgress,
+    extract_body,
     validate_public_url,
 )
 
@@ -25,6 +26,20 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             validate_public_url("file:///tmp/page")
         )
+
+    def test_extract_body_ignores_non_content_elements(self):
+        content = extract_body(
+            "<html><head><title>Example</title>"
+            "<style>hidden</style></head><body>"
+            "<main><h1>Readable</h1><p>Page text.</p></main>"
+            "<script>ignored()</script></body></html>"
+        )
+
+        self.assertIn("Readable", content)
+        self.assertIn("Page text.", content)
+        self.assertNotIn("Example", content)
+        self.assertNotIn("hidden", content)
+        self.assertNotIn("ignored", content)
 
     async def test_reader_returns_extracted_content_and_progress(self):
         async def handler(request):
@@ -54,6 +69,10 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             patch(
                 "services.reader.extract_body",
                 return_value="# Example\n\nReadable body.",
+            ),
+            patch(
+                "services.reader._resolve_public_host",
+                return_value=True,
             ),
         ):
             outcome = await client.read(
@@ -110,6 +129,10 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
                 "services.reader.extract_body",
                 return_value="Final body.",
             ),
+            patch(
+                "services.reader._resolve_public_host",
+                return_value=True,
+            ),
         ):
             outcome = await client.read(
                 "https://example.com/start"
@@ -141,6 +164,9 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "services.reader.validate_public_url",
             return_value=SimpleNamespace(hostname="example.com"),
+        ), patch(
+            "services.reader._resolve_public_host",
+            return_value=True,
         ):
             timeout = await slow_client.read(
                 "https://example.com/slow"
@@ -167,6 +193,10 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             patch(
                 "services.reader.extract_body",
                 return_value=None,
+            ),
+            patch(
+                "services.reader._resolve_public_host",
+                return_value=True,
             ),
         ):
             empty = await empty_client.read(
