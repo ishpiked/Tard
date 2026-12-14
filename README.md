@@ -72,7 +72,7 @@ The Munito model order is configurable. By default, Tard tries these models
 in this order:
 
 ```dotenv
-MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,munito/deepseek-v4.1-flash-1017-abliterated,zai-org/glm-5.3-flash,qwen/qwen4-35b-a3b,thinkingmachines/inkling-2-mini,google/gemma-4-12b
+MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4-flash,munito/deepseek-v4.1-flash-1017-abliterated,zai-org/glm-5.3-flash,qwen/qwen4-35b-a3b,thinkingmachines/inkling-2-mini,google/gemma-4-12b
 ```
 
 `MUNITO_TOOL_MODELS` and `MUNITO_IMAGE_MODELS` restrict tool and image requests
@@ -124,6 +124,12 @@ requests use the bearer key, never include it in the URL, and do not follow
 redirects with the bearer token. Search results are untrusted evidence and
 are cited only when they are supplied for the current request.
 
+In private chats, search progress is shown in the existing rich draft and
+replaced by streamed answer text. Member groups use typing plus the final
+answer. Guest Mode keeps its existing final-only reply by default.
+`GUEST_STREAM_EDIT_ENABLED=true` enables the inline edit path only after the
+same guest reply can be edited in a live eligible group.
+
 ## Run
 
 Start the bot from the project root:
@@ -153,6 +159,10 @@ Stop the bot with `Ctrl+C`.
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
+
+The bot publishes its `/start` and `/reset` slash menu automatically during
+startup. `/reset` remains restricted to group administrators. The menu uses
+Telegram's default command scope and is verified with `getMyCommands`.
 
 The bot polls regular messages and Guest Mode messages. In groups, it stays
 quiet unless addressed. Guest Mode has no access to general chat history; it

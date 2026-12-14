@@ -15,6 +15,7 @@ NEMOTRON_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 STEP5_MODEL = "stepfun-ai/step-5-preview"
 DEFAULT_MUNITO_MODELS = [
     "deepseek-ai/deepseek-v4.1-flash-1017",
+    "deepseek-ai/deepseek-v4-flash",
     "munito/deepseek-v4.1-flash-1017-abliterated",
     "zai-org/glm-5.3-flash",
     "qwen/qwen4-35b-a3b",
@@ -136,6 +137,10 @@ SEARCH_DEADLINE_SECONDS = _float_setting(
     1.0,
     60.0,
 )
+GUEST_STREAM_EDIT_ENABLED = _bool_setting(
+    "GUEST_STREAM_EDIT_ENABLED",
+    False,
+)
 
 MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
 SYSTEM_PROMPT = (
@@ -167,7 +172,27 @@ SYSTEM_PROMPT = (
     "tables for comparisons that remain readable on mobile; headings only "
     "for genuinely distinct sections; fenced code blocks for multiline code "
     "and inline code for identifiers. Use links only when the destination is "
-    "known and relevant. Do not emit raw HTML, italic styling, or emoji."
+    "known and relevant. Do not emit raw HTML, italic styling, or emoji.\n\n"
+    "Never use dashes as punctuation or visible bullet markers. Keep "
+    "literal hyphens only when changing them would break code, commands, "
+    "URLs, identifiers, or exact source text. Render Markdown italics and "
+    "HTML i or em tags as ordinary text. Never generate or echo emoji.\n\n"
+    "Formatting examples:\n"
+    "Before: \"The answer is 42.\" After: \"The answer is 42.\" Keep a "
+    "one-line answer plain.\n"
+    "Before: \"First install it. Then run it. Finally verify it.\" After: "
+    "\"1. Install it.\\n2. Run it.\\n3. Verify it.\" Use numbered steps for a "
+    "procedure.\n"
+    "Before: \"Option A costs 10 and is fast. Option B costs 20 and is slow.\" "
+    "After: \"| Option | Cost | Speed |\\n| --- | --- | --- |\\n"
+    "| A | 10 | Fast |\\n| B | 20 | Slow |\" Use a compact table only when "
+    "the columns make comparison clearer.\n"
+    "Before: \"A news update says X happened. Another says Y happened.\" "
+    "After: \"- **X happened**, [Source 1](source-id)\\n"
+    "- **Y happened**, [Source 2](source-id)\" Use short headlines and "
+    "inline citations for a news roundup.\n"
+    "Do not add headings to a two-sentence reply, use a wall of bold text, "
+    "add decorative dividers, or turn a paraphrase into a pullquote."
 )
 
 

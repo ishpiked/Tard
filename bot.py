@@ -13,6 +13,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram import BotCommandScopeDefault
 
 from config.settings import required_env
 from handlers.chat import chat
@@ -26,9 +27,62 @@ from services.search import create_search_client
 logger = logging.getLogger(__name__)
 
 
+COMMANDS = (
+    ("start", start, "Start a conversation"),
+    ("reset", reset, "Clear this chat or topic’s history"),
+)
+
+
+def command_menu():
+    return [
+        (command, description)
+        for command, _, description in COMMANDS
+    ]
+
+
 async def _initialize(application):
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
+    default_scope = BotCommandScopeDefault()
+    menu = command_menu()
+    try:
+        await application.bot.delete_my_commands(
+            scope=default_scope,
+            language_code="",
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not clear Telegram command override (%s).",
+            type(error).__name__,
+        )
+
+    try:
+        await application.bot.set_my_commands(
+            menu,
+            scope=default_scope,
+            language_code="",
+        )
+        published = await application.bot.get_my_commands(
+            scope=default_scope,
+            language_code="",
+        )
+        expected = menu
+        actual = [
+            (command.command, command.description)
+            for command in published
+        ]
+        if actual != expected:
+            logger.warning(
+                "Telegram command menu verification mismatch "
+                "(expected=%s, actual=%s).",
+                expected,
+                actual,
+            )
+    except Exception as error:
+        logger.warning(
+            "Could not publish Telegram command menu (%s).",
+            type(error).__name__,
+        )
 
 
 async def _shutdown(application):
@@ -56,8 +110,8 @@ def build_application(bot_token):
             guest_chat,
         )
     )
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset))
+    for command, handler, _ in COMMANDS:
+        app.add_handler(CommandHandler(command, handler))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
     )

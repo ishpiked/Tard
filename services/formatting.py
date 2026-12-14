@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
+    r"|(?P<html_italic></?(?:i|em)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
     r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
     r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
@@ -32,6 +33,20 @@ _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
+_CUSTOM_EMOJI_PATTERN = re.compile(
+    r"<tg-emoji(?:\s[^<>]*?)?>.*?</tg-emoji>"
+    r"|<tg-emoji(?:\s[^<>]*?)?/?>",
+    re.IGNORECASE | re.DOTALL,
+)
+_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"
+    "\u2600-\u27BF"
+    "\ufe0f"
+    "\u20e3"
+    "]"
+)
+_PROTECTED_PLACEHOLDER = "\ue000"
 
 
 def _safe_link(url):
@@ -43,15 +58,79 @@ def _safe_link(url):
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
 
 
+def _protect_style_text(text):
+    protected = []
+
+    def replace(match):
+        placeholder = f"{_PROTECTED_PLACEHOLDER}{len(protected)}{_PROTECTED_PLACEHOLDER}"
+        protected.append(match.group(0))
+        return placeholder
+
+    patterns = (
+        r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$",
+        r"(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)",
+        r"\]\((?:https?://|mailto:|tel:|tg://)[^) \t]+\)",
+        r"https?://[^\s<>)]+",
+        r"<[^<>]+>",
+    )
+    for pattern in patterns:
+        text = re.sub(pattern, replace, text)
+
+    def restore(value):
+        for index, original in enumerate(protected):
+            value = value.replace(
+                f"{_PROTECTED_PLACEHOLDER}{index}{_PROTECTED_PLACEHOLDER}",
+                original,
+            )
+        return value
+
+    return text, restore
+
+
+def clean_user_text(text):
+    if not isinstance(text, str):
+        return text
+    text = _CUSTOM_EMOJI_PATTERN.sub("", text)
+    text = re.sub(
+        r"</?(?:i|em)(?:\s+[^<>]*?)?/?>",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text, restore = _protect_style_text(text)
+    text = _EMOJI_PATTERN.sub("", text)
+    text = re.sub(r"\s+[–—](?=\s|$)", ",", text)
+    text = re.sub(r"\s+[–—]\s+", ", ", text)
+    text = re.sub(r"(?<=\w)[–—](?=\w)", ", ", text)
+    text = re.sub(r"\s+-\s+", ", ", text)
+    text = re.sub(r"(?<=\w)-(?=\s|$)", ",", text)
+    text = re.sub(r"\s+-(?=\w)", ", ", text)
+    text = re.sub(
+        r"(?<!\*)\*([^*\n]+?)\*(?!\*)",
+        r"\1",
+        text,
+    )
+    text = re.sub(
+        r"(?<![\w_])_([^_\n]+?)_(?![\w_])",
+        r"\1",
+        text,
+    )
+    return restore(text)
+
+
 def _inline(text):
     output = []
     position = 0
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(escape(text[position:match.start()]))
+        output.append(escape(clean_user_text(
+            text[position:match.start()]
+        )))
         groups = match.groupdict()
 
         if groups["code"] is not None:
             output.append(f"<code>{escape(groups['code_text'])}</code>")
+        elif groups["html_italic"] is not None:
+            output.append("")
         elif groups["html_tag"] is not None:
             output.append(groups["html_tag"])
         elif groups["bold"] is not None:
@@ -80,11 +159,11 @@ def _inline(text):
             output.append(f"<tg-math>{escape(groups['math_text'])}</tg-math>")
         else:
             content = groups["plain_star"] or groups["plain_under"]
-            output.append(escape(content))
+            output.append(escape(clean_user_text(content)))
 
         position = match.end()
 
-    output.append(escape(text[position:]))
+    output.append(escape(clean_user_text(text[position:])))
     return "".join(output)
 
 
@@ -137,8 +216,21 @@ def _render_table(lines, index, streaming=False):
         index += 1
 
     if not valid_rows:
+        readable = []
+        for row in raw_rows:
+            if row == raw_rows[1]:
+                continue
+            cells = _table_cells(row)
+            readable.append(
+                " | ".join(
+                    _inline(cell)
+                    for cell in cells
+                )
+            )
         return (
-            f"<p>{'<br/>'.join(escape(row) for row in raw_rows)}</p>",
+            "<ul>"
+            + "".join(f"<li>{item}</li>" for item in readable)
+            + "</ul>",
             index,
         )
 
@@ -405,7 +497,15 @@ def _streaming_source(text):
             marker = next(
                 (
                     candidate
-                    for candidate in ("**", "__", "~~", "||", "==")
+                    for candidate in (
+                        "**",
+                        "__",
+                        "~~",
+                        "||",
+                        "==",
+                        "*",
+                        "_",
+                    )
                     if body.startswith(candidate, index)
                 ),
                 None,
@@ -414,6 +514,21 @@ def _streaming_source(text):
                 output.append(body[index])
                 index += 1
                 continue
+            if marker == "_" and marker not in open_markers:
+                previous = body[index - 1] if index else ""
+                following = (
+                    body[index + 1]
+                    if index + 1 < len(body)
+                    else ""
+                )
+                if (
+                    previous.isalnum()
+                    or following.isspace()
+                    or not following
+                ):
+                    output.append(body[index])
+                    index += 1
+                    continue
             if open_markers and open_markers[-1] == marker:
                 open_markers.pop()
             elif marker in open_markers:

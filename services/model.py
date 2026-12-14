@@ -290,7 +290,7 @@ def _error_kind(error):
             return "surface", 0.0
         if status == 429:
             return "cap", _retry_after(error)
-        if status in {404, 408, 409, 424, 425, 529}:
+        if status in {404, 408, 409, 424, 425, 529, 503}:
             return "model", 0.0
         if status >= 500:
             return "provider", 0.0
@@ -417,9 +417,8 @@ async def _run_attempts(
                 _MODEL_COOLDOWN_UNTIL[
                     ("munito", model)
                 ] = time.perf_counter() + cooldown
-                if retry_after > retry_remaining:
-                    fallback_reason = "Munito attempt budget exhausted"
-                    munito_budget_exhausted = True
+                if retry_after > 0 and retry_after <= retry_remaining:
+                    await asyncio.sleep(retry_after)
             else:
                 fallback_reason = "Munito model unavailable"
 

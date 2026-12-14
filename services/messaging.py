@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 from telegram import ReplyParameters
 from telegram.error import BadRequest, TelegramError
 
-from services.formatting import format_answer
+from services.formatting import clean_user_text, format_answer
 
 logger = logging.getLogger(__name__)
 
@@ -117,11 +117,25 @@ class _PlainTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.spoiler_depth = 0
+        self._link_hrefs = []
+        self.code_depth = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag in {"code", "pre"}:
+            self.code_depth += 1
         if tag == "tg-spoiler":
             self.spoiler_depth += 1
             return
+        if tag == "a":
+            href = next(
+                (
+                    value
+                    for name, value in attrs
+                    if name.lower() == "href"
+                ),
+                None,
+            )
+            self._link_hrefs.append(href)
         if self.spoiler_depth:
             return
         if tag in {"td", "th"}:
@@ -140,6 +154,12 @@ class _PlainTextExtractor(HTMLParser):
         if tag == "tg-spoiler":
             self.spoiler_depth = max(0, self.spoiler_depth - 1)
             return
+        if tag == "a":
+            href = self._link_hrefs.pop() if self._link_hrefs else None
+            if href:
+                self.parts.append(f" ({href})")
+        if tag in {"code", "pre"}:
+            self.code_depth = max(0, self.code_depth - 1)
         if self.spoiler_depth:
             return
         if tag in _BLOCK_TAGS:
@@ -147,7 +167,11 @@ class _PlainTextExtractor(HTMLParser):
 
     def handle_data(self, data):
         if not self.spoiler_depth:
-            self.parts.append(data)
+            self.parts.append(
+                data
+                if self.code_depth
+                else clean_user_text(data)
+            )
 
 
 def plain_text(text):
@@ -281,6 +305,7 @@ def _preview_rich_message(text):
 class RichMessageDraft:
     THINKING_DELAY_SECONDS = 1.0
     UPDATE_INTERVAL_SECONDS = 0.35
+    STATUS_DELAY_SECONDS = 0.35
 
     def __init__(self, message, bot, started_at):
         self.message = message
@@ -290,6 +315,8 @@ class RichMessageDraft:
         self.first_preview_sent_ms = None
         self._text = ""
         self._last_preview = None
+        self._status = ""
+        self._status_sent = ""
         self._phase_started_at = time.perf_counter()
         self._revision = 0
         self._thinking_sent = False
@@ -302,17 +329,30 @@ class RichMessageDraft:
         if not self._text and not text.strip():
             return
         self._text += text
+        self._status = ""
         self._revision += 1
         self._changed.set()
 
     async def reset(self):
         self._text = ""
         self._last_preview = None
+        self._status = ""
+        self._status_sent = ""
         self._phase_started_at = time.perf_counter()
         self._revision += 1
         self._thinking_sent = False
         self._has_answer_preview = False
         self.first_preview_sent_ms = None
+        self._changed.set()
+
+    async def set_status(self, status):
+        status = clean_user_text(status).strip()
+        if not status or status == self._status:
+            return
+        self._status = status
+        self._status_sent = ""
+        self._phase_started_at = time.perf_counter()
+        self._revision += 1
         self._changed.set()
 
     async def finish(self):
@@ -382,6 +422,34 @@ class RichMessageDraft:
     async def _run(self):
         while not self._disabled:
             if not self._text and not self._finished:
+                if self._status:
+                    timeout = max(
+                        0,
+                        self._phase_started_at
+                        + self.STATUS_DELAY_SECONDS
+                        - time.perf_counter(),
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._changed.wait(),
+                            timeout,
+                        )
+                    except asyncio.TimeoutError:
+                        if self._status != self._status_sent:
+                            status = escape(self._status)
+                            await self._send(
+                                {
+                                    "html": (
+                                        "<tg-thinking>"
+                                        f"{status}"
+                                        "</tg-thinking>"
+                                    ),
+                                },
+                                self._revision,
+                            )
+                            self._status_sent = self._status
+                        continue
+                    continue
                 if not self._thinking_sent:
                     timeout = max(
                         0,
@@ -422,8 +490,31 @@ class RichMessageDraft:
             if self._finished:
                 return
 
+def format_search_progress(event):
+    if event.state == "searching":
+        label = event.query_label
+        return "Searching the web" + (
+            f"\n{label}" if label else ""
+        )
+    if event.state == "reviewing":
+        text = f"Reviewing {event.result_count} result"
+        if event.result_count != 1:
+            text += "s"
+        if event.domains:
+            text += "\n" + ", ".join(event.domains)
+        return text
+    if event.state == "retrying":
+        return "Trying a broader query"
+    return ""
 
-async def reply_answer(message, text, bot, reply_to_original=True):
+
+async def reply_answer(
+    message,
+    text,
+    bot,
+    reply_to_original=True,
+    draft_id=None,
+):
     if not is_valid_rich_html(text):
         logger.warning(
             "Rich fallback (reason=local_validation); sending plain text."
@@ -435,6 +526,8 @@ async def reply_answer(message, text, bot, reply_to_original=True):
         "chat_id": message.chat_id,
         "rich_message": {"html": text},
     }
+    if draft_id is not None:
+        parameters["draft_id"] = draft_id
     if reply_to_original:
         parameters["reply_parameters"] = {
             "message_id": message.message_id,
@@ -453,7 +546,7 @@ async def reply_answer(message, text, bot, reply_to_original=True):
         await reply_plain_answer(message, text, reply_to_original)
 
 
-async def send_answer(message, answer, bot):
+async def send_answer(message, answer, bot, draft_id=None):
     answer = format_answer(answer)
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
@@ -472,4 +565,5 @@ async def send_answer(message, answer, bot):
             chunk,
             bot,
             reply_to_original=index == 0,
+            draft_id=draft_id if index == 0 else None,
         )

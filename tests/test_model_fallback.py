@@ -1,4 +1,5 @@
 import os
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -12,6 +13,18 @@ from services.model import (
     ModelClients,
     create_client,
     generate_answer,
+)
+from services.formatting import format_answer
+from services.search import (
+    SearchOutcome,
+    SearchResult,
+    format_search_evidence,
+    resolve_search_citations,
+)
+from services.messaging import (
+    is_valid_rich_html,
+    plain_text,
+    recover_rich_blocks,
 )
 from services.profile import profile_photo_requested
 
@@ -80,6 +93,156 @@ def text_events(text):
 
 
 class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_fixtures_render_across_all_configured_models(self):
+        fixture_path = os.path.join(
+            os.path.dirname(__file__),
+            "fixtures",
+            "search_examples.json",
+        )
+        with open(fixture_path, encoding="utf-8") as fixture_file:
+            fixtures = json.load(fixture_file)
+        configured = [
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4-flash",
+            "munito/deepseek-v4.1-flash-1017-abliterated",
+            "zai-org/glm-5.3-flash",
+            "qwen/qwen4-35b-a3b",
+            "thinkingmachines/inkling-2-mini",
+            "google/gemma-4-12b",
+            "stepfun-ai/step-5-preview",
+        ]
+
+        for model in configured:
+            for fixture in fixtures:
+                if fixture["expected_route"] != "search":
+                    continue
+                result = fixture["results"][0]
+                search_result = SearchResult(
+                    title=result["title"],
+                    url=result["url"],
+                    content=result["content"],
+                    source_id="1",
+                )
+                outcome = SearchOutcome(
+                    "ok",
+                    (search_result,),
+                    fixture["expected_query"],
+                )
+                answer = (
+                    f"{fixture['expected_claim']} [1]."
+                    if fixture["expected_claim"]
+                    else "No verified claim."
+                )
+                if model == "stepfun-ai/step-5-preview":
+                    clients = ModelClients(
+                        munito=None,
+                        nvidia=FakeClient([text_events(answer)]),
+                    )
+                else:
+                    clients = ModelClients(
+                        munito=FakeClient([text_events(answer)]),
+                        nvidia=None,
+                    )
+                with (
+                    patch(
+                        "services.model.MUNITO_MODELS",
+                        [model],
+                    ),
+                    patch(
+                        "services.model.NVIDIA_MODEL",
+                        model,
+                    ),
+                    patch(
+                        "services.model._MODEL_COOLDOWN_UNTIL",
+                        {},
+                    ),
+                ):
+                    generated = await generate_answer(
+                        [
+                            {
+                                "role": "user",
+                                "content": format_search_evidence(outcome),
+                            },
+                        ],
+                        clients,
+                    )
+
+                resolved = resolve_search_citations(
+                    generated,
+                    outcome,
+                )
+                rendered = format_answer(resolved)
+                self.assertTrue(is_valid_rich_html(rendered))
+                self.assertIn(
+                    result["url"],
+                    plain_text(rendered),
+                )
+
+    async def test_messy_fixtures_render_clean_for_every_configured_model(self):
+        fixtures = (
+            "Hello.",
+            "1. Install\n2. Run\n3. Verify",
+            "| Option | Cost |\n| --- | --- |\n| A | 1 |\n| B | 2 |",
+            "```python\nprint('ok')\n```",
+            "Answer [1].\n\n**Sources**\n\n"
+            "- [1] [Example](https://example.test)",
+        )
+        configured = [
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4-flash",
+            "munito/deepseek-v4.1-flash-1017-abliterated",
+            "zai-org/glm-5.3-flash",
+            "qwen/qwen4-35b-a3b",
+            "thinkingmachines/inkling-2-mini",
+            "google/gemma-4-12b",
+            "stepfun-ai/step-5-preview",
+        ]
+
+        for model in configured:
+            for fixture in fixtures:
+                if model == "stepfun-ai/step-5-preview":
+                    clients = ModelClients(
+                        munito=None,
+                        nvidia=FakeClient([text_events(fixture)]),
+                    )
+                else:
+                    clients = ModelClients(
+                        munito=FakeClient([text_events(fixture)]),
+                        nvidia=None,
+                    )
+                with (
+                    patch(
+                        "services.model.MUNITO_MODELS",
+                        [model],
+                    ),
+                    patch(
+                        "services.model.NVIDIA_MODEL",
+                        model,
+                    ),
+                    patch(
+                        "services.model._MODEL_COOLDOWN_UNTIL",
+                        {},
+                    ),
+                ):
+                    answer = await generate_answer(
+                        [{"role": "user", "content": "fixture"}],
+                        clients,
+                    )
+
+                rendered = format_answer(answer)
+                recovered = recover_rich_blocks(rendered)
+                self.assertTrue(
+                    is_valid_rich_html(recovered),
+                    f"{model} failed fixture: {fixture}",
+                )
+                readable = plain_text(recovered)
+                self.assertTrue(readable)
+                if "https://example.test" in fixture:
+                    self.assertIn(
+                        "https://example.test",
+                        readable,
+                    )
+
     async def test_munito_success_makes_zero_nvidia_calls(self):
         munito = FakeClient([text_events("Munito answer.")])
         nvidia = FakeClient([AssertionError("NVIDIA was called")])
@@ -152,15 +315,73 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(nvidia.payloads, [])
 
+    async def test_munito_503_tries_next_munito_model(self):
+        munito = FakeClient([
+            status_error(503),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_long_429_retry_keeps_trying_munito_models(self):
+        munito = FakeClient([
+            status_error(429, retry_after=300),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
     async def test_munito_wide_outage_uses_nvidia(self):
-        munito = FakeClient([status_error(503)])
+        munito = FakeClient([status_error(500)])
         nvidia = FakeClient([text_events("NVIDIA answer.")])
         clients = ModelClients(munito=munito, nvidia=nvidia)
 
-        with patch(
-            "services.model.MUNITO_MODELS",
-            ["munito-first", "munito-second"],
-        ), patch("services.model.NVIDIA_MODEL", "nvidia-model"):
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model.NVIDIA_MODEL", "nvidia-model"),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
             answer = await generate_answer(
                 [{"role": "user", "content": "hello"}],
                 clients,
