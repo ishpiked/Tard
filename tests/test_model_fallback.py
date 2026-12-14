@@ -1,0 +1,714 @@
+import os
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import openai
+from telegram.constants import ChatType
+
+from handlers.chat import chat
+from services.model import (
+    ModelClients,
+    create_client,
+    generate_answer,
+)
+from services.formatting import format_answer
+from services.search import (
+    SearchOutcome,
+    SearchResult,
+    format_search_evidence,
+    resolve_search_citations,
+)
+from services.messaging import (
+    is_valid_rich_html,
+    plain_text,
+    recover_rich_blocks,
+)
+from services.profile import profile_photo_requested
+
+
+def objectify(value):
+    if isinstance(value, dict):
+        return SimpleNamespace(**{
+            key: objectify(item)
+            for key, item in value.items()
+        })
+    if isinstance(value, list):
+        return [objectify(item) for item in value]
+    return value
+
+
+class StreamResponse:
+    def __init__(self, events, error=None):
+        self.events = events
+        self.error = error
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for event in self.events:
+            yield objectify(event)
+        if self.error is not None:
+            raise self.error
+
+
+class FakeClient:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.payloads = []
+        self.chat = SimpleNamespace(completions=self)
+
+    async def create(self, **payload):
+        self.payloads.append(payload)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return StreamResponse(outcome)
+
+
+def status_error(status, retry_after=None):
+    headers = {}
+    if retry_after is not None:
+        headers["retry-after"] = str(retry_after)
+    response = httpx.Response(
+        status,
+        headers=headers,
+        request=httpx.Request("POST", "https://example.test"),
+    )
+    return openai.APIStatusError(
+        "provider failure",
+        response=response,
+        body={},
+    )
+
+
+def text_events(text):
+    return [
+        {"choices": [{"delta": {"content": text}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+
+
+class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_fixtures_render_across_all_configured_models(self):
+        fixture_path = os.path.join(
+            os.path.dirname(__file__),
+            "fixtures",
+            "search_examples.json",
+        )
+        with open(fixture_path, encoding="utf-8") as fixture_file:
+            fixtures = json.load(fixture_file)
+        configured = [
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4-flash",
+            "munito/deepseek-v4.1-flash-1017-abliterated",
+            "zai-org/glm-5.3-flash",
+            "qwen/qwen4-35b-a3b",
+            "thinkingmachines/inkling-2-mini",
+            "google/gemma-4-12b",
+            "stepfun-ai/step-5-preview",
+        ]
+
+        for model in configured:
+            for fixture in fixtures:
+                if fixture["expected_route"] != "search":
+                    continue
+                result = fixture["results"][0]
+                search_result = SearchResult(
+                    title=result["title"],
+                    url=result["url"],
+                    content=result["content"],
+                    source_id="1",
+                )
+                outcome = SearchOutcome(
+                    "ok",
+                    (search_result,),
+                    fixture["expected_query"],
+                )
+                answer = (
+                    f"{fixture['expected_claim']} [1]."
+                    if fixture["expected_claim"]
+                    else "No verified claim."
+                )
+                if model == "stepfun-ai/step-5-preview":
+                    clients = ModelClients(
+                        munito=None,
+                        nvidia=FakeClient([text_events(answer)]),
+                    )
+                else:
+                    clients = ModelClients(
+                        munito=FakeClient([text_events(answer)]),
+                        nvidia=None,
+                    )
+                with (
+                    patch(
+                        "services.model.MUNITO_MODELS",
+                        [model],
+                    ),
+                    patch(
+                        "services.model.NVIDIA_MODEL",
+                        model,
+                    ),
+                    patch(
+                        "services.model._MODEL_COOLDOWN_UNTIL",
+                        {},
+                    ),
+                ):
+                    generated = await generate_answer(
+                        [
+                            {
+                                "role": "user",
+                                "content": format_search_evidence(outcome),
+                            },
+                        ],
+                        clients,
+                    )
+
+                resolved = resolve_search_citations(
+                    generated,
+                    outcome,
+                )
+                rendered = format_answer(resolved)
+                self.assertTrue(is_valid_rich_html(rendered))
+                if fixture["expected_claim"]:
+                    self.assertIn(
+                        result["url"],
+                        plain_text(rendered),
+                    )
+                else:
+                    self.assertNotIn(
+                        result["url"],
+                        plain_text(rendered),
+                    )
+
+    async def test_messy_fixtures_render_clean_for_every_configured_model(self):
+        fixtures = (
+            "Hello.",
+            "1. Install\n2. Run\n3. Verify",
+            "| Option | Cost |\n| --- | --- |\n| A | 1 |\n| B | 2 |",
+            "```python\nprint('ok')\n```",
+            "Answer [1].\n\n**Sources**\n\n"
+            "- [1] [Example](https://example.test)",
+        )
+        configured = [
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4-flash",
+            "munito/deepseek-v4.1-flash-1017-abliterated",
+            "zai-org/glm-5.3-flash",
+            "qwen/qwen4-35b-a3b",
+            "thinkingmachines/inkling-2-mini",
+            "google/gemma-4-12b",
+            "stepfun-ai/step-5-preview",
+        ]
+
+        for model in configured:
+            for fixture in fixtures:
+                if model == "stepfun-ai/step-5-preview":
+                    clients = ModelClients(
+                        munito=None,
+                        nvidia=FakeClient([text_events(fixture)]),
+                    )
+                else:
+                    clients = ModelClients(
+                        munito=FakeClient([text_events(fixture)]),
+                        nvidia=None,
+                    )
+                with (
+                    patch(
+                        "services.model.MUNITO_MODELS",
+                        [model],
+                    ),
+                    patch(
+                        "services.model.NVIDIA_MODEL",
+                        model,
+                    ),
+                    patch(
+                        "services.model._MODEL_COOLDOWN_UNTIL",
+                        {},
+                    ),
+                ):
+                    answer = await generate_answer(
+                        [{"role": "user", "content": "fixture"}],
+                        clients,
+                    )
+
+                rendered = format_answer(answer)
+                recovered = recover_rich_blocks(rendered)
+                self.assertTrue(
+                    is_valid_rich_html(recovered),
+                    f"{model} failed fixture: {fixture}",
+                )
+                readable = plain_text(recovered)
+                self.assertTrue(readable)
+                if "https://example.test" in fixture:
+                    self.assertIn(
+                        "https://example.test",
+                        readable,
+                    )
+
+    async def test_munito_success_makes_zero_nvidia_calls(self):
+        munito = FakeClient([text_events("Munito answer.")])
+        nvidia = FakeClient([AssertionError("NVIDIA was called")])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with patch(
+            "services.model.MUNITO_MODELS",
+            ["munito-primary"],
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Munito answer.")
+        self.assertEqual(munito.payloads[0]["model"], "munito-primary")
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_munito_model_cap_tries_next_munito_model(self):
+        munito = FakeClient([
+            status_error(429, retry_after=0),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_munito_model_overload_tries_next_munito_model(self):
+        munito = FakeClient([
+            status_error(529),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_munito_503_tries_next_munito_model(self):
+        munito = FakeClient([
+            status_error(503),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_long_429_retry_keeps_trying_munito_models(self):
+        munito = FakeClient([
+            status_error(429, retry_after=300),
+            text_events("Second model answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "Second model answer.")
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-first", "munito-second"],
+        )
+        self.assertEqual(nvidia.payloads, [])
+
+    async def test_munito_wide_outage_uses_nvidia(self):
+        munito = FakeClient([status_error(500)])
+        nvidia = FakeClient([text_events("NVIDIA answer.")])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch("services.model.NVIDIA_MODEL", "nvidia-model"),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+            )
+
+        self.assertEqual(answer, "NVIDIA answer.")
+        self.assertEqual(len(munito.payloads), 1)
+        self.assertEqual(nvidia.payloads[0]["model"], "nvidia-model")
+
+    async def test_both_providers_unavailable_raise_one_error(self):
+        munito = FakeClient([status_error(503)])
+        nvidia = FakeClient([status_error(503)])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with patch(
+            "services.model.MUNITO_MODELS",
+            ["munito-first"],
+        ):
+            with self.assertRaises(openai.APIStatusError):
+                await generate_answer(
+                    [{"role": "user", "content": "hello"}],
+                    clients,
+                )
+
+        self.assertEqual(len(munito.payloads), 1)
+        self.assertEqual(len(nvidia.payloads), 1)
+
+    async def test_mid_stream_provider_switch_resets_draft(self):
+        mid_stream = StreamResponse(
+            [{"choices": [{"delta": {"content": "Partial "}}]}],
+            openai.APIConnectionError(
+                request=httpx.Request("POST", "https://example.test"),
+            ),
+        )
+        munito = FakeClient([])
+        munito.create = AsyncMock(return_value=mid_stream)
+        nvidia = FakeClient([text_events("NVIDIA answer.")])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        deltas = []
+        resets = []
+
+        async def capture(text):
+            deltas.append(text)
+
+        async def reset():
+            resets.append(True)
+
+        with patch(
+            "services.model.MUNITO_MODELS",
+            ["munito-first"],
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "hello"}],
+                clients,
+                on_text_delta=capture,
+                on_text_reset=reset,
+            )
+
+        self.assertEqual(answer, "NVIDIA answer.")
+        self.assertEqual(deltas, ["Partial ", "NVIDIA answer."])
+        self.assertEqual(resets, [True])
+
+    async def test_missing_nvidia_credentials_disables_backup(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MUNITO_API_KEY": "munito-test-key",
+                "NVIDIA_API_KEY": "",
+            },
+        ):
+            clients = create_client()
+        try:
+            self.assertIsNotNone(clients.munito)
+            self.assertIsNone(clients.nvidia)
+            self.assertEqual(
+                str(clients.base_url).rstrip("/"),
+                "https://api.munito.ai/inference/v1",
+            )
+            self.assertEqual(clients.api_key, "munito-test-key")
+        finally:
+            await clients.close()
+
+    async def test_model_client_bundle_closes_both_providers(self):
+        munito = SimpleNamespace(close=AsyncMock())
+        nvidia = SimpleNamespace(close=AsyncMock())
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        await clients.close()
+
+        munito.close.assert_awaited_once()
+        nvidia.close.assert_awaited_once()
+
+    async def test_profile_tool_lookup_runs_once_across_provider_switch(self):
+        tool_call_events = [{
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-photo",
+                        "type": "function",
+                        "function": {
+                            "name": "get_profile_photo",
+                            "arguments": '{"target":"requester"}',
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        }]
+        munito = FakeClient([
+            tool_call_events,
+            status_error(503),
+        ])
+        nvidia = FakeClient([text_events("Photo answer.")])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        tool_handler = AsyncMock(return_value={
+            "content": "Photo attached.",
+            "image": {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,test"},
+            },
+            "image_context": "Requester photo.",
+        })
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-primary"],
+            ),
+            patch(
+                "services.model.MUNITO_TOOL_MODELS",
+                ["munito-primary"],
+            ),
+            patch(
+                "services.model.MUNITO_IMAGE_MODELS",
+                ["munito-primary"],
+            ),
+        ):
+            answer = await generate_answer(
+                [{"role": "user", "content": "What is in my photo?"}],
+                clients,
+                tool_handler=tool_handler,
+            )
+
+        self.assertEqual(answer, "Photo answer.")
+        tool_handler.assert_awaited_once()
+        self.assertEqual(len(munito.payloads), 2)
+        self.assertEqual(len(nvidia.payloads), 1)
+        self.assertIn(
+            "tool",
+            [message["role"] for message in munito.payloads[1]["messages"]],
+        )
+
+
+class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def test_profile_photo_detection_requires_an_actual_request(self):
+        self.assertTrue(
+            profile_photo_requested("What is in my profile photo?")
+        )
+        self.assertFalse(
+            profile_photo_requested("I like my profile photo.")
+        )
+
+    def make_update(self, text):
+        message = SimpleNamespace(
+            text=text,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+            business_connection_id=None,
+            message_thread_id=None,
+            reply_text=AsyncMock(),
+        )
+        user = SimpleNamespace(
+            id=18,
+            username="alex",
+            full_name="Alex Example",
+        )
+        return SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_chat=SimpleNamespace(
+                id=7,
+                type=ChatType.GROUP,
+            ),
+            effective_user=user,
+            guest_message=None,
+        )
+
+    def make_context(self, clients):
+        return SimpleNamespace(
+            bot=SimpleNamespace(username="tardbot"),
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={
+                    "model_client": clients,
+                    "conversation_locks": {},
+                },
+            ),
+        )
+
+    async def test_ordinary_chat_uses_text_chain_cooldown_and_empty_retry(self):
+        munito = FakeClient([
+            status_error(429, retry_after=0),
+            [],
+            text_events("First call answer."),
+            text_events("Second call answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        context = self.make_context(clients)
+
+        with (
+            patch(
+                "services.model.MUNITO_MODELS",
+                ["munito-first", "munito-second"],
+            ),
+            patch(
+                "services.model._MODEL_COOLDOWN_UNTIL",
+                {},
+            ),
+            patch(
+                "services.model.MODEL_COOLDOWN_SECONDS",
+                60,
+            ),
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send_answer,
+        ):
+            await chat(self.make_update("ordinary request"), context)
+            await chat(self.make_update("follow-up request"), context)
+
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            [
+                "munito-first",
+                "munito-second",
+                "munito-second",
+                "munito-second",
+            ],
+        )
+        self.assertTrue(all(
+            "tools" not in payload
+            for payload in munito.payloads
+        ))
+        self.assertEqual(nvidia.payloads, [])
+        self.assertEqual(send_answer.await_count, 2)
+
+    async def test_profile_photo_chat_uses_tool_and_vision_models(self):
+        tool_call_events = [{
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-photo",
+                        "type": "function",
+                        "function": {
+                            "name": "get_profile_photo",
+                            "arguments": '{"target":"requester"}',
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        }]
+        munito = FakeClient([
+            tool_call_events,
+            text_events("Photo answer."),
+        ])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        context = self.make_context(clients)
+        photo_tool = AsyncMock(return_value={
+            "content": "Photo attached.",
+            "image": {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,test"},
+            },
+            "image_context": "Requester photo.",
+        })
+
+        with (
+            patch(
+                "services.model.MUNITO_TOOL_MODELS",
+                ["munito-tool"],
+            ),
+            patch(
+                "services.model.MUNITO_IMAGE_MODELS",
+                ["munito-vision"],
+            ),
+            patch(
+                "handlers.chat.execute_profile_photo_tool",
+                photo_tool,
+            ),
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+        ):
+            await chat(
+                self.make_update("What is in my profile photo?"),
+                context,
+            )
+
+        self.assertEqual(
+            [payload["model"] for payload in munito.payloads],
+            ["munito-tool", "munito-vision"],
+        )
+        self.assertIn("tools", munito.payloads[0])
+        self.assertNotIn("tools", munito.payloads[1])
+        photo_tool.assert_awaited_once()
+        self.assertEqual(nvidia.payloads, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

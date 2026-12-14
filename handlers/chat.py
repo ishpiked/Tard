@@ -15,9 +15,23 @@ from services.conversation import (
     history_messages,
     record_turn,
 )
-from services.messaging import RichMessageDraft, send_answer
+from services.messaging import (
+    RichMessageDraft,
+    format_search_progress,
+    send_answer,
+)
 from services.model import generate_answer, log_generation_error
-from services.profile import execute_profile_photo_tool
+from services.profile import (
+    execute_profile_photo_tool,
+    profile_photo_requested,
+)
+from services.search import (
+    SearchOutcome,
+    build_search_request,
+    format_search_evidence,
+    resolve_search_citations,
+    search_failure_message,
+)
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
@@ -101,6 +115,49 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             )
 
+            search_client = context.application.bot_data.get(
+                "search_client"
+            )
+            search_request = build_search_request(
+                update.message.text,
+                prior_messages,
+            )
+            search_outcome = None
+            if search_client is not None and search_request is not None:
+                try:
+                    async def on_search_event(event):
+                        if preview is not None:
+                            status = format_search_progress(event)
+                            if status:
+                                await preview.set_status(status)
+
+                    search_outcome = await search_client.search(
+                        search_request,
+                        on_event=on_search_event,
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Search request failed (%s).",
+                        type(error).__name__,
+                    )
+                    search_outcome = SearchOutcome(
+                        "http",
+                        (),
+                        search_request.query,
+                    )
+                if (
+                    search_outcome is not None
+                    and search_outcome.status == "ok"
+                ):
+                    messages.append({
+                        "role": "user",
+                        "content": format_search_evidence(
+                            search_outcome
+                        ),
+                    })
+                elif search_outcome is not None:
+                    answer = search_failure_message(search_outcome)
+
             async def on_text_delta(text):
                 if text.strip():
                     answer_started.set()
@@ -134,19 +191,36 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                     )
 
+            if search_outcome is not None and search_outcome.status != "ok":
+                await on_text_delta(answer)
+
             try:
-                answer = await generate_answer(
-                    messages,
-                    context.application.bot_data["model_client"],
-                    tool_handler=lambda call: execute_profile_photo_tool(
+                tool_handler = None
+                if profile_photo_requested(update.message.text):
+                    tool_handler = lambda call: execute_profile_photo_tool(
                         call,
                         update,
                         context,
-                    ),
-                    timings=model_timings,
-                    on_text_delta=on_text_delta,
-                    on_text_reset=on_text_reset,
-                )
+                    )
+                if search_outcome is None or search_outcome.status == "ok":
+                    if preview is not None and search_request is not None:
+                        await preview.set_status("Writing the answer")
+                    answer = await generate_answer(
+                        messages,
+                        context.application.bot_data["model_client"],
+                        tool_handler=tool_handler,
+                        timings=model_timings,
+                        on_text_delta=on_text_delta,
+                        on_text_reset=on_text_reset,
+                    )
+                if (
+                    search_outcome is not None
+                    and search_outcome.status == "ok"
+                ):
+                    answer = resolve_search_citations(
+                        answer,
+                        search_outcome,
+                    )
             finally:
                 answer_started.set()
                 await typing_task
@@ -171,7 +245,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             delivery_started = time.perf_counter()
-            await send_answer(update.message, answer, context.bot)
+            await send_answer(
+                update.message,
+                answer,
+                context.bot,
+            )
             logger.info(
                 "Telegram answer delivery (duration_ms=%.1f).",
                 (time.perf_counter() - delivery_started) * 1000,

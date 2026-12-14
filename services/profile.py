@@ -2,12 +2,40 @@ import asyncio
 import base64
 import json
 import logging
+import re
 
 from telegram.error import TelegramError
 
 from config.settings import MAX_PROFILE_PHOTO_BYTES
 
 logger = logging.getLogger(__name__)
+
+_PROFILE_PHOTO_TARGET = (
+    r"(?:"
+    r"profile\s*(?:photo|picture|avatar)"
+    r"|(?:my|our|his|her|their|your|replied[- ]to)"
+    r"\s+(?:profile\s*)?(?:photo|picture|avatar)"
+    r"|(?:photo|picture|avatar)\s+(?:of|for)\s+"
+    r"(?:me|my|our|him|her|them|you)"
+    r")"
+)
+_PROFILE_PHOTO_ACTION = (
+    r"(?:"
+    r"what|who|which|where|how|why|describe|analyze|inspect|look|see|"
+    r"check|tell|identify|explain|read|compare|show|open|view|find|"
+    r"retrieve|fetch|download|use|can|could|would|please"
+    r")"
+)
+_PROFILE_PHOTO_REQUEST = re.compile(
+    rf"\b{_PROFILE_PHOTO_ACTION}\b[^.!?]*"
+    rf"\b{_PROFILE_PHOTO_TARGET}\b"
+    rf"|"
+    rf"\b{_PROFILE_PHOTO_TARGET}\b[^.!?]*"
+    rf"\b(?:what|who|which|where|describe|analyze|inspect|look|see|"
+    rf"check|tell|identify|explain|read|compare|show|open|view|find|"
+    rf"retrieve|fetch|download|use|please)\b",
+    re.IGNORECASE,
+)
 
 PROFILE_PHOTO_TOOL = {
     "type": "function",
@@ -31,6 +59,12 @@ PROFILE_PHOTO_TOOL = {
         },
     },
 }
+
+
+def profile_photo_requested(text):
+    return isinstance(text, str) and bool(
+        _PROFILE_PHOTO_REQUEST.search(text)
+    )
 
 
 async def _profile_image_part(user_id, context):

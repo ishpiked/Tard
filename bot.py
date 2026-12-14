@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -12,6 +13,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram import BotCommandScopeDefault
 
 from config.settings import required_env
 from handlers.chat import chat
@@ -20,18 +22,77 @@ from handlers.reset import reset
 from handlers.start import start
 from runtime.reload import run_with_reload
 from services.model import create_client
+from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
 
 
+COMMANDS = (
+    ("start", start, "Start a conversation"),
+    ("reset", reset, "Clear this chat or topic’s history"),
+)
+
+
+def command_menu():
+    return [
+        (command, description)
+        for command, _, description in COMMANDS
+    ]
+
+
 async def _initialize(application):
     application.bot_data["model_client"] = create_client()
+    application.bot_data["search_client"] = create_search_client()
+    default_scope = BotCommandScopeDefault()
+    menu = command_menu()
+    try:
+        await application.bot.delete_my_commands(
+            scope=default_scope,
+            language_code="",
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not clear Telegram command override (%s).",
+            type(error).__name__,
+        )
+
+    try:
+        await application.bot.set_my_commands(
+            menu,
+            scope=default_scope,
+            language_code="",
+        )
+        published = await application.bot.get_my_commands(
+            scope=default_scope,
+            language_code="",
+        )
+        expected = menu
+        actual = [
+            (command.command, command.description)
+            for command in published
+        ]
+        if actual != expected:
+            logger.warning(
+                "Telegram command menu verification mismatch "
+                "(expected=%s, actual=%s).",
+                expected,
+                actual,
+            )
+    except Exception as error:
+        logger.warning(
+            "Could not publish Telegram command menu (%s).",
+            type(error).__name__,
+        )
 
 
 async def _shutdown(application):
     client = application.bot_data.pop("model_client", None)
-    if client is not None:
-        await client.close()
+    search_client = application.bot_data.pop("search_client", None)
+    await asyncio.gather(*[
+        provider.close()
+        for provider in (client, search_client)
+        if provider is not None
+    ])
 
 
 def build_application(bot_token):
@@ -49,8 +110,8 @@ def build_application(bot_token):
             guest_chat,
         )
     )
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset))
+    for command, handler, _ in COMMANDS:
+        app.add_handler(CommandHandler(command, handler))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
     )
@@ -73,7 +134,8 @@ def main():
 
     try:
         bot_token = required_env("BOT_TOKEN")
-        required_env("NVIDIA_API_KEY")
+        required_env("MUNITO_API_KEY")
+        required_env("SEARXNG_API_KEY")
     except ValueError as error:
         parser.error(str(error))
 
