@@ -540,14 +540,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         search_outcome,
                         NEWS_DEFAULT_TIMEZONE,
                     )
-                    if (
-                        match.status is MatchStatus.UNKNOWN
-                        and is_today_premier_league_scores(
-                            update.message.text
-                        )
-                    ):
+                    if match.status is MatchStatus.UNKNOWN:
                         answer = (
                             "I couldn’t verify today’s Premier League scores."
+                            if is_today_premier_league_scores(
+                                update.message.text
+                            )
+                            else (
+                                "I couldn’t verify that match from the "
+                                "available sources."
+                            )
                         )
                     else:
                         answer = format_unverified_scorecard(

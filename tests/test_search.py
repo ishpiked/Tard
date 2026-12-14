@@ -572,7 +572,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=True),
             ),
             patch("handlers.chat._show_typing", AsyncMock()),
-            patch("handlers.chat.send_answer", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
             patch(
                 "handlers.chat.generate_answer",
                 AsyncMock(side_effect=generate),
@@ -595,6 +595,81 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://scores.example.test/barcelona-la-liga", extraction_prompt)
         self.assertIn("competition_filter", extraction_prompt)
         self.assertIn("Never use an article publication date", extraction_prompt)
+        answer = send.await_args.args[1]
+        self.assertEqual(
+            answer,
+            "I couldn’t verify that match from the available sources.",
+        )
+        self.assertNotIn("<table", answer)
+
+    async def test_verified_match_renders_scorecard(self):
+        result = SearchResult(
+            "Málaga 0-6 Barcelona match report",
+            "https://www.espn.com/soccer/report/_/gameId/401882770",
+            (
+                "La Liga final: Málaga 0-6 Barcelona on 2026-12-12. "
+                "Full-time at Estadio La Rosaleda."
+            ),
+            source_id="1",
+        )
+        search_client = FakeSearchClient(SearchOutcome(
+            "ok",
+            (result,),
+            "Barcelona latest completed La Liga match",
+        ))
+        extraction = json.dumps({
+            "request": {
+                "team": "Barcelona",
+                "competition_filter": "La Liga",
+                "mode": "latest_final",
+                "date_from": None,
+                "date_to": None,
+            },
+            "matches": [{
+                "home": "Málaga",
+                "away": "Barcelona",
+                "competition": "La Liga",
+                "event_date": "2026-12-12",
+                "kickoff": None,
+                "status": "final",
+                "home_score": 0,
+                "away_score": 6,
+                "source_id": "1",
+                "evidence": {
+                    "event": (
+                        "La Liga final: Málaga 0-6 Barcelona on 2026-12-12. "
+                        "Full-time at Estadio La Rosaleda."
+                    ),
+                    "teams": "Málaga 0-6 Barcelona",
+                    "competition": "La Liga",
+                    "event_date": "2026-12-12",
+                    "status": "Full-time",
+                    "score": "0-6",
+                    "kickoff": None,
+                },
+            }],
+        })
+
+        async def generate(*args, **kwargs):
+            return extraction
+
+        _, _, send = await self.run_chat(
+            "What was Barcelona's latest completed La Liga match?",
+            search_client,
+            generate,
+        )
+
+        answer = send.await_args.args[1]
+        self.assertIn("Málaga", answer)
+        self.assertIn("Barcelona", answer)
+        self.assertIn("La Liga", answer)
+        self.assertIn("0", answer)
+        self.assertIn("6", answer)
+        self.assertIn("<table", answer)
+        self.assertIn(
+            "https://www.espn.com/soccer/report/_/gameId/401882770",
+            answer,
+        )
 
     async def test_today_premier_league_flashscore_page_is_not_a_result(self):
         outcome = SearchOutcome(
