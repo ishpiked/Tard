@@ -135,8 +135,25 @@ URL requests never fall back to another search result.
 Structured weather is controlled by `WEATHER_ENABLED` and defaults to `false`.
 It uses Open-Meteo and GeoNames location data, with attribution in the forecast.
 Enable it only for noncommercial use permitted by the provider terms.
-Football scorecards use football-data.org when `FOOTBALL_DATA_API_KEY` is set.
-That feed can be delayed, so Tard does not label it live.
+Sports lookups use TardXNG to discover public score pages and cite the
+evidence returned. A requested team and competition take precedence over a
+newer event in another competition. Tard does not use football-data.org or
+automate ESPN's unofficial scoreboard endpoint: the
+[Disney terms](https://disneytermsofuse.com/english/) prohibit automated
+extraction absent express written permission. If the retrieved evidence does
+not establish a score, competition, status, or kickoff time, Tard must say
+that field is unverified rather than infer it.
+
+News search remains broad. BBC, Reuters, Al Jazeera, DW, CNN, Firstpost, IGN,
+Anime News Network, Billboard, Variety, Deadline, and ESPN can receive a
+relevance boost for matching news topics, but they are not an allowlist and
+other credible publishers remain eligible. Only search-result publication
+dates are treated as verified dates. Search snippets are labeled as snippets,
+not as full article text. Publisher RSS feeds are not fetched directly;
+discovery currently relies on TardXNG results. Direct article reading remains
+disabled unless a reviewed fetcher is configured; when enabled, it checks
+each publisher's robots policy and does not bypass access controls or
+paywalls.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final

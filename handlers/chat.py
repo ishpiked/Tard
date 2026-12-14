@@ -24,7 +24,6 @@ from services.messaging import (
 )
 from services.layouts import (
     NewsItem,
-    render_match,
     render_news,
     render_weather,
 )
@@ -127,10 +126,17 @@ def _render_dated_news(outcome):
         sources[source_id] = result.url
     for index, result in dated_results:
         source_id = result.source_id or str(index)
+        summary = result.content
+        if result.kind == "snippet":
+            summary = f"Search snippet: {summary}"
+        elif result.kind == "partial":
+            summary = f"Partial page text: {summary}"
+        elif result.kind == "structured":
+            summary = f"Structured feed item: {summary}"
         items.append(
             NewsItem(
                 result.title,
-                result.content,
+                summary,
                 result.published_at,
                 source_id,
             )
@@ -317,66 +323,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         answer = (
                             "I couldn’t retrieve a verified forecast from "
                             "the weather data provider."
-                        )
-                precomputed_answer = True
-            elif research_plan.kind is ResearchKind.SPORTS:
-                sports_client = context.application.bot_data.get(
-                    "sports_client"
-                )
-                if sports_client is None:
-                    answer = (
-                        "Sports data is unavailable because "
-                        "FOOTBALL_DATA_API_KEY is not configured."
-                    )
-                else:
-                    outcome = await sports_client.scorecard(
-                        search_request.entity,
-                        update.message.text,
-                    )
-                    logger.info(
-                        "Sports provider result "
-                        "(request_id=%s, outcome=%s).",
-                        request_id,
-                        outcome.status,
-                    )
-                    if (
-                        outcome.status == "ok"
-                        and outcome.match is not None
-                    ):
-                        answer = render_match(
-                            outcome.match,
-                            "UTC",
-                            {"1": outcome.source_url},
-                        )
-                    elif outcome.status == "ambiguous":
-                        answer = (
-                            "Which team did you mean? "
-                            + ", ".join(outcome.candidates)
-                        )
-                    elif outcome.status == "team_not_found":
-                        answer = (
-                            "I couldn’t match that team in the configured "
-                            "football data provider."
-                        )
-                    elif outcome.status == "no_fixture":
-                        answer = (
-                            "The football data provider returned no fixture "
-                            "for that team in the checked date range."
-                        )
-                    elif outcome.status == "auth":
-                        answer = (
-                            "The football data provider rejected its "
-                            "configured key."
-                        )
-                    elif outcome.status == "rate_limited":
-                        answer = (
-                            "The football data provider is rate limiting "
-                            "requests."
-                        )
-                    else:
-                        answer = (
-                            "I couldn’t retrieve a verified scorecard from "
-                            "the football data provider."
                         )
                 precomputed_answer = True
             elif (

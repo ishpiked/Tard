@@ -16,7 +16,7 @@ from config.settings import SYSTEM_PROMPT
 from services.formatting import format_answer
 from handlers.chat import chat
 from handlers.guest import GuestEditStream, guest_chat
-from services.layouts import Match, MatchStatus, WeatherDay
+from services.layouts import WeatherDay
 from services.search import (
     SearchClient,
     SearchOutcome,
@@ -187,6 +187,12 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         sports = build_research_plan("When is Barcelona's next match?")
         self.assertEqual(sports.kind, ResearchKind.SPORTS)
         self.assertIn("Barcelona", sports.search_request.query)
+
+        latest_league_match = build_research_plan(
+            "Barcelona's latest completed La Liga match"
+        )
+        self.assertEqual(latest_league_match.kind, ResearchKind.SPORTS)
+        self.assertIn("La Liga", latest_league_match.search_request.query)
 
         ambiguous_sport = build_research_plan("Who plays the next match?")
         self.assertEqual(ambiguous_sport.kind, ResearchKind.CLARIFY)
@@ -374,7 +380,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.categories, "news")
         self.assertEqual(request.time_range, "day")
 
-    async def test_structured_weather_sports_and_dated_news_skip_generation(self):
+    async def test_structured_weather_and_dated_news_skip_generation(self):
         async def dispatch(text, extra_data):
             context = self.make_context(FakeSearchClient())
             context.application.bot_data.update(extra_data)
@@ -428,36 +434,6 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Not available", forecast)
         weather_client.forecast.assert_awaited_once_with("Delhi")
 
-        kickoff = datetime.now(timezone.utc) + timedelta(days=1)
-        match = Match(
-            "Primera Division",
-            "FC Barcelona",
-            "Real Madrid CF",
-            MatchStatus.SCHEDULED,
-            kickoff,
-            0,
-            0,
-            datetime.now(timezone.utc),
-            ("1",),
-        )
-        sports_client = SimpleNamespace(
-            scorecard=AsyncMock(return_value=SimpleNamespace(
-                status="ok",
-                match=match,
-                source_url=(
-                    "https://api.football-data.org/v4/"
-                    "teams/81/matches"
-                ),
-            )),
-        )
-        scorecard = await dispatch(
-            "When is Barcelona's next match?",
-            {"sports_client": sports_client},
-        )
-        self.assertIn("Not played", scorecard)
-        self.assertIn("Primera Division", scorecard)
-        sports_client.scorecard.assert_awaited_once()
-
         news_client = FakeSearchClient(SearchOutcome(
             "ok",
             (
@@ -500,23 +476,64 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Undated story", rendered_news)
         self.assertIn("Only 1 of 3 requested stories", rendered_news)
         self.assertEqual(rendered_news.count('href="'), 1)
+        self.assertIn("Search snippet:", rendered_news)
+
+    async def test_sports_search_uses_tardxng_evidence_without_api_key(self):
+        result = SearchResult(
+            "Barcelona beat Real Madrid in La Liga",
+            "https://scores.example.test/barcelona-la-liga",
+            "Barcelona won 2-1. La Liga. Final.",
+        )
+        search_client = FakeSearchClient(SearchOutcome(
+            "ok",
+            (result,),
+            "Barcelona latest completed La Liga match",
+        ))
+        captured = []
+
+        async def generate(messages, *args, **kwargs):
+            captured.append(messages)
+            return "Barcelona won 2-1 in La Liga. [1]"
+
+        context = self.make_context(search_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update(
+                    "Barcelona's latest completed La Liga match"
+                ),
+                context,
+            )
+
+        self.assertEqual(len(search_client.requests), 1)
+        request = search_client.requests[0]
+        self.assertEqual(request.intent, "sports")
+        self.assertTrue(request.requires_multiple)
+        self.assertIn("La Liga", request.query)
+        self.assertIn("final score", request.fallback_query)
+        evidence = captured[0][-1]["content"]
+        self.assertIn("https://scores.example.test/barcelona-la-liga", evidence)
+        self.assertIn("newer cup or other competition", evidence)
 
     async def test_contextual_follow_up_sends_only_standalone_query(self):
         search_client = FakeSearchClient(SearchOutcome("empty", (), "Barcelona"))
         captured = []
-        sports_calls = []
-
-        class FakeSports:
-            async def scorecard(self, team_name, query):
-                sports_calls.append((team_name, query))
-                return SimpleNamespace(status="no_fixture")
 
         async def generate(messages, *args, **kwargs):
             captured.append(messages)
             return "Barcelona answer."
 
         context = self.make_context(search_client)
-        context.application.bot_data["sports_client"] = FakeSports()
         with (
             patch(
                 "handlers.chat.is_addressed",
@@ -535,11 +552,12 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 context,
             )
 
-        self.assertEqual(search_client.requests, [])
+        self.assertEqual(len(search_client.requests), 1)
         self.assertEqual(len(captured), 1)
-        self.assertEqual(len(sports_calls), 1)
-        self.assertEqual(sports_calls[0][0], "Barcelona")
-        self.assertIn("next match", sports_calls[0][1])
+        self.assertEqual(
+            search_client.requests[0].query,
+            "Barcelona next match",
+        )
 
     def test_contextual_follow_up_extracts_only_the_subject(self):
         request = build_search_request(
@@ -1613,6 +1631,115 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             ranked[0].url,
             "https://docs.example.test/python-cancellation",
         )
+
+    def test_latest_league_match_outranks_a_newer_cup_match(self):
+        request = build_research_plan(
+            "Barcelona's latest completed La Liga match"
+        ).search_request
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Barcelona latest match in Copa del Rey",
+                        "url": "https://scores.example.test/copa",
+                        "content": (
+                            "Barcelona won 3-0 in Copa del Rey. Final match "
+                            "on 2026-12-12."
+                        ),
+                        "publishedDate": "2026-12-12T22:00:00Z",
+                    },
+                    {
+                        "title": "Barcelona latest completed La Liga match",
+                        "url": "https://scores.example.test/la-liga",
+                        "content": (
+                            "Barcelona won 2-1 in La Liga. Final match "
+                            "on 2026-12-10."
+                        ),
+                        "publishedDate": "2026-12-10T22:00:00Z",
+                    },
+                ],
+            },
+            request,
+        )
+        self.assertEqual(
+            ranked[0].url,
+            "https://scores.example.test/la-liga",
+        )
+
+    def test_nonpreferred_news_publishers_remain_eligible(self):
+        request = build_search_request("Latest anime news")
+        ranked = rank_search_results(
+            {
+                "results": [{
+                    "title": "Latest anime news from a studio",
+                    "url": "https://animecorner.me/latest-story",
+                    "content": (
+                        "Anime studio announces a new series today."
+                    ),
+                    "publishedDate": "2026-12-14T18:00:00Z",
+                }],
+            },
+            request,
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(
+            ranked[0].url,
+            "https://animecorner.me/latest-story",
+        )
+
+    def test_requested_publishers_are_preferred_without_restricting_sources(self):
+        request = build_search_request("Latest anime news")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Video game adaptation enters development",
+                        "url": "https://animecorner.me/another-story",
+                        "content": (
+                            "An anime adaptation of a video game enters "
+                            "development."
+                        ),
+                    },
+                    {
+                        "title": "Director confirms an upcoming anime film",
+                        "url": "https://www.animenewsnetwork.com/story",
+                        "content": (
+                            "A new anime movie from the director will open "
+                            "next spring."
+                        ),
+                    },
+                ],
+            },
+            request,
+        )
+        self.assertEqual(
+            ranked[0].url,
+            "https://www.animenewsnetwork.com/story",
+        )
+        self.assertEqual(len(ranked), 2)
+
+    def test_syndicated_news_with_matching_headlines_is_deduplicated(self):
+        request = build_search_request("Latest anime news")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Studio announces a new anime series",
+                        "url": "https://animenewsnetwork.com/story",
+                        "content": "The studio shared the series announcement.",
+                        "publishedDate": "2026-12-14T18:00:00Z",
+                    },
+                    {
+                        "title": "Studio announces a new anime series",
+                        "url": "https://other.example.test/story",
+                        "content": "A report covers the studio announcement.",
+                        "publishedDate": "2026-12-14T19:00:00Z",
+                    },
+                ],
+            },
+            request,
+        )
+        self.assertEqual(len(ranked), 1)
 
     def test_basic_lookup_keeps_one_strong_result_not_five_weak_ones(self):
         request = build_search_request(

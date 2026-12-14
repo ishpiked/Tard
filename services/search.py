@@ -58,10 +58,28 @@ _WEATHER_INTENT = re.compile(
     re.IGNORECASE,
 )
 _SPORTS_INTENT = re.compile(
-    r"\b(?:(?:last|next)\s+(?:match|game)|fixtures?|scorecards?|kickoff|standings|"
-    r"league\s+table|(?:live\s+)?scores?)\b",
+    r"\b(?:(?:last|next)\s+(?:match|game)|latest\s+"
+    r"(?:completed|finished)\s+(?:[\w-]+\s+){0,3}(?:match|game)|"
+    r"fixtures?|scorecards?|"
+    r"kickoff|standings|league\s+table|(?:live\s+)?scores?)\b",
     re.IGNORECASE,
 )
+_PUBLISHER_GROUPS = {
+    "general": (
+        "bbc.com",
+        "bbc.co.uk",
+        "reuters.com",
+        "aljazeera.com",
+        "dw.com",
+        "cnn.com",
+        "firstpost.com",
+    ),
+    "anime": ("animenewsnetwork.com", "ign.com"),
+    "gaming": ("ign.com",),
+    "music": ("billboard.com", "variety.com", "deadline.com"),
+    "entertainment": ("variety.com", "deadline.com", "billboard.com"),
+    "sports": ("espn.com",),
+}
 _CONTEXTUAL_PRONOUN = re.compile(
     r"\b(?:their|its|his|her|they|it)\b",
     re.IGNORECASE,
@@ -555,7 +573,18 @@ def _make_request(query):
     elif intent == "news":
         fallback_query = f"{query} publication date"
     elif intent == "sports":
-        fallback_query = f"{entity or query} official fixture schedule"
+        if re.search(
+            r"\b(?:latest\s+(?:completed|finished)|last|previous)\b",
+            query,
+            re.IGNORECASE,
+        ):
+            fallback_query = (
+                f"{query} official match result final score last 90 days"
+            )
+        else:
+            fallback_query = (
+                f"{query} official match result final score"
+            )
     elif intent == "weather":
         fallback_query = f"{entity or query} local forecast"
     else:
@@ -568,7 +597,7 @@ def _make_request(query):
         time_range=time_range,
         fallback_query=fallback_query,
         requires_multiple=(
-            intent == "news"
+            intent in {"news", "sports"}
             or bool(re.search(
                 r"\b(?:compare|compared|disputed|sources?|headlines|"
                 r"scores|prices|standings|versus|vs)\b",
@@ -647,6 +676,8 @@ _INTENT_WORDS = {
     "fixture", "fixtures", "kickoff", "league", "table", "football",
     "scorecard", "scorecards", "soccer", "basketball", "cricket",
     "tennis", "game", "play", "plays",
+    "completed", "finished", "final", "result", "results",
+    "competition", "cup",
     "why", "work",
 }
 
@@ -671,6 +702,43 @@ def _intent_kind(query):
     ):
         return "technical"
     return "general"
+
+
+def _news_publisher_group(query):
+    normalized = query.casefold()
+    if re.search(r"\b(?:anime|manga)\b", normalized):
+        return "anime"
+    if re.search(r"\b(?:gaming|video\s+games?)\b", normalized):
+        return "gaming"
+    if re.search(
+        r"\b(?:music|billboard|recording\s+industry)\b",
+        normalized,
+    ):
+        return "music"
+    if re.search(
+        r"\b(?:entertainment|hollywood|film|television|tv)\b",
+        normalized,
+    ):
+        return "entertainment"
+    if re.search(
+        r"\b(?:sports?|football|soccer|basketball|cricket|tennis)\b",
+        normalized,
+    ):
+        return "sports"
+    return "general"
+
+
+def _publisher_score(url, request):
+    if request.intent != "news":
+        return 0.0
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    group = _news_publisher_group(request.query)
+    if any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in _PUBLISHER_GROUPS[group]
+    ):
+        return 0.75
+    return 0.0
 
 
 def _entity_from_query(query):
@@ -785,6 +853,21 @@ def _authority_score(url, intent):
         or "news" in host
     ):
         return 0.5
+    return 0.0
+
+
+def _publication_timestamp(published_at):
+    if isinstance(published_at, datetime):
+        if published_at.utcoffset() is None:
+            return 0.0
+        return published_at.timestamp()
+    if isinstance(published_at, date):
+        return datetime(
+            published_at.year,
+            published_at.month,
+            published_at.day,
+            tzinfo=timezone.utc,
+        ).timestamp()
     return 0.0
 
 
@@ -903,21 +986,44 @@ def _merge_results(primary, fallback):
         if canonical is None:
             continue
         normalized = re.sub(r"\W+", " ", result.content.lower()).strip()
+        normalized_title = re.sub(
+            r"\W+",
+            " ",
+            result.title.lower(),
+        ).strip()
         duplicate = next(
             (
                 key
                 for key, existing in merged.items()
-                if SequenceMatcher(
-                    None,
-                    normalized,
-                    existing[1],
-                ).ratio() >= 0.88
+                if (
+                    SequenceMatcher(
+                        None,
+                        normalized,
+                        existing[1],
+                    ).ratio() >= 0.88
+                    or SequenceMatcher(
+                        None,
+                        normalized_title,
+                        re.sub(
+                            r"\W+",
+                            " ",
+                            existing[2].title.lower(),
+                        ).strip(),
+                    ).ratio() >= 0.88
+                )
             ),
             None,
         )
         if duplicate is not None:
             existing = merged[duplicate]
-            if result.score > existing[0]:
+            if (
+                result.score > existing[0]
+                or (
+                    result.score == existing[0]
+                    and _publication_timestamp(result.published_at)
+                    > _publication_timestamp(existing[2].published_at)
+                )
+            ):
                 merged[duplicate] = (
                     result.score,
                     normalized,
@@ -1023,6 +1129,7 @@ def _rank_results(data, request):
             for term in terms
         )
         authority = _authority_score(url, request.intent)
+        authority += _publisher_score(url, request)
         if request.intent == "news" and item.get("category") == "news":
             authority += 0.5
         engines = item.get("engines")
@@ -1073,11 +1180,22 @@ def _rank_results(data, request):
             (
                 key
                 for key, existing in deduplicated.items()
-                if SequenceMatcher(
-                    None,
-                    normalized,
-                    existing[1],
-                ).ratio() >= 0.88
+                if (
+                    SequenceMatcher(
+                        None,
+                        normalized,
+                        existing[1],
+                    ).ratio() >= 0.88
+                    or SequenceMatcher(
+                        None,
+                        re.sub(r"\W+", " ", title.lower()).strip(),
+                        re.sub(
+                            r"\W+",
+                            " ",
+                            existing[2].title.lower(),
+                        ).strip(),
+                    ).ratio() >= 0.88
+                )
             ),
             None,
         )
@@ -1091,8 +1209,10 @@ def _rank_results(data, request):
 
     ranked = sorted(
         deduplicated.values(),
-        key=lambda item: item[0],
-        reverse=True,
+        key=lambda item: (
+            -item[0],
+            -_publication_timestamp(item[2].published_at),
+        ),
     )
     return SearchRanking(
         tuple(item[2] for item in ranked),
@@ -1573,6 +1693,28 @@ def format_search_evidence(outcome):
         "For comparisons or disputed claims, preserve disagreements and "
         "cite each side.",
     ]
+    if outcome.results and any(
+        result.kind == "snippet"
+        for result in outcome.results
+    ):
+        lines.append(
+            "Do not imply that a snippet or headline is a full article read."
+        )
+    if outcome.query and _SPORTS_INTENT.search(outcome.query):
+        lines.extend([
+            "For sports, resolve the requested team, competition, date range, "
+            "and event status before choosing a result.",
+            "For a latest completed match, choose the newest final event in "
+            "the requested competition, not a newer cup or other competition.",
+            "Keep live, final, scheduled, and postponed distinct. Never label "
+            "an event live unless current evidence verifies it.",
+            "Prefer independent source corroboration when available and "
+            "disclose conflicting evidence.",
+            "Give a compact scorecard with competition, score, status, "
+            "kickoff time and timezone, and a direct public source link. If "
+            "the evidence does not establish a field, state that it is "
+            "unverified.",
+        ])
     for index, result in enumerate(outcome.results, 1):
         source_id = result.source_id or str(index)
         chunks = result.chunks or (

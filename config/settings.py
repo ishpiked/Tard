@@ -151,16 +151,6 @@ WEATHER_DEADLINE_SECONDS = _float_setting(
     1.0,
     60.0,
 )
-SPORTS_DEADLINE_SECONDS = _float_setting(
-    "SPORTS_DEADLINE_SECONDS",
-    15.0,
-    1.0,
-    60.0,
-)
-FOOTBALL_DATA_API_KEY = os.environ.get(
-    "FOOTBALL_DATA_API_KEY",
-    "",
-).strip()
 GUEST_STREAM_EDIT_ENABLED = _bool_setting(
     "GUEST_STREAM_EDIT_ENABLED",
     False,
