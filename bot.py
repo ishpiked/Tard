@@ -29,6 +29,7 @@ from runtime.reload import run_with_reload
 from services.model import create_client
 from services.fetcher import create_reviewed_fetcher
 from services.reader import create_reader_client
+from services.news import create_news_client
 from services.search import create_search_client
 from services.weather import create_weather_client
 
@@ -58,6 +59,7 @@ async def _initialize(application):
     )
     application.bot_data["reader_client"] = create_reader_client(fetcher)
     application.bot_data["weather_client"] = create_weather_client()
+    application.bot_data["news_client"] = create_news_client()
     if WEATHER_ENABLED:
         logger.info("Structured weather provider enabled.")
     default_scope = BotCommandScopeDefault()
@@ -107,6 +109,7 @@ async def _shutdown(application):
     search_client = application.bot_data.pop("search_client", None)
     reader_client = application.bot_data.pop("reader_client", None)
     weather_client = application.bot_data.pop("weather_client", None)
+    news_client = application.bot_data.pop("news_client", None)
     await asyncio.gather(*[
         provider.close()
         for provider in (
@@ -114,6 +117,7 @@ async def _shutdown(application):
             search_client,
             reader_client,
             weather_client,
+            news_client,
         )
         if provider is not None
     ])

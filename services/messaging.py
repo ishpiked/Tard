@@ -291,8 +291,8 @@ def recover_rich_blocks(text):
     return "".join(recovered)
 
 
-def _preview_rich_message(text):
-    html = format_answer(text, streaming=True)
+def _preview_rich_message(text, sources=None):
+    html = format_answer(text, streaming=True, sources=sources)
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
     if not is_valid_rich_html(html):
@@ -315,6 +315,7 @@ class RichMessageDraft:
         self.first_research_preview_sent_ms = None
         self.first_preview_sent_ms = None
         self._text = ""
+        self._sources = None
         self._last_preview = None
         self._status = ""
         self._status_sent = ""
@@ -331,6 +332,11 @@ class RichMessageDraft:
             return
         self._text += text
         self._status = ""
+        self._revision += 1
+        self._changed.set()
+
+    async def set_sources(self, sources):
+        self._sources = sources
         self._revision += 1
         self._changed.set()
 
@@ -504,7 +510,10 @@ class RichMessageDraft:
                     return
                 continue
 
-            rich_message = _preview_rich_message(source)
+            rich_message = _preview_rich_message(
+                source,
+                sources=self._sources,
+            )
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
                     rich_message,
@@ -608,8 +617,8 @@ async def reply_answer(
         await reply_plain_answer(message, text, reply_to_original)
 
 
-async def send_answer(message, answer, bot):
-    answer = format_answer(answer)
+async def send_answer(message, answer, bot, sources=None):
+    answer = format_answer(answer, sources=sources)
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
     chunks = _split_rich_answer(answer)
@@ -618,7 +627,7 @@ async def send_answer(message, answer, bot):
             "Rich fallback (reason=single_block_limit); sending plain text."
         )
         await reply_plain_answer(message, answer)
-        return
+        return answer
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
     for index, chunk in enumerate(chunks):
@@ -628,3 +637,4 @@ async def send_answer(message, answer, bot):
             bot,
             reply_to_original=index == 0,
         )
+    return answer

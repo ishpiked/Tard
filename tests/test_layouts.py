@@ -21,7 +21,7 @@ from services.layouts import (
     render_standings,
     render_weather,
 )
-from services.messaging import is_valid_rich_html
+from services.messaging import is_valid_rich_html, plain_text
 
 
 class ResearchLayoutTests(unittest.TestCase):
@@ -137,6 +137,35 @@ class ResearchLayoutTests(unittest.TestCase):
             self.sources,
         )
         self.assertIn("feed may be delayed", live)
+
+    def test_verified_match_renders_decoded_text_and_unique_source_link(self):
+        rendered = render_match(
+            Match(
+                "Premier League",
+                "It&#x27;s Arsenal &#x3C;b&#x3E;",
+                "Chelsea",
+                MatchStatus.FINAL,
+                datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc),
+                2,
+                1,
+                datetime(2026, 12, 14, 21, 0, tzinfo=timezone.utc),
+                ("2", "2"),
+            ),
+            "Europe/London",
+            self.sources,
+        )
+        readable = plain_text(rendered)
+
+        self.assertIn("Premier League", readable)
+        self.assertIn("It's Arsenal <b>", readable)
+        self.assertIn("Final", readable)
+        self.assertIn("20:00", readable)
+        self.assertEqual(
+            rendered.count('href="https://league.example.test/match"'),
+            1,
+        )
+        self.assertIn("&lt;b&gt;", rendered)
+        self.assertTrue(is_valid_rich_html(rendered))
 
     def test_news_does_not_infer_publication_date_from_summary(self):
         rendered = render_news(

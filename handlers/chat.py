@@ -3,13 +3,15 @@ import logging
 import secrets
 import time
 from dataclasses import replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from telegram import Update
 from telegram.constants import ChatAction, ChatType
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
-from config.settings import SYSTEM_PROMPT
+from config.settings import NEWS_DEFAULT_TIMEZONE, SYSTEM_PROMPT
 from services.addressing import is_addressed
 from services.conversation import (
     conversation_history,
@@ -23,27 +25,36 @@ from services.messaging import (
     send_answer,
 )
 from services.layouts import (
+    MatchStatus,
     NewsItem,
     render_news,
     render_weather,
 )
 from services.model import generate_answer, log_generation_error
+from services.news import merge_news_results
 from services.profile import (
     execute_profile_photo_tool,
     profile_photo_requested,
 )
+from services.publishers import can_read_article
 from services.search import (
     SearchOutcome,
     SearchResult,
     SearchChunk,
     ResearchKind,
     build_research_plan,
+    citation_sources,
     citation_count,
     format_search_evidence,
     make_page_chunks,
-    resolve_search_citations,
     search_failure_message,
     snippets_need_pages,
+)
+from services.sports import (
+    format_unverified_scorecard,
+    is_today_premier_league_scores,
+    parse_scorecard_response,
+    scorecard_messages,
 )
 from services.user import user_message
 from services.weather import WEATHER_SOURCES
@@ -69,6 +80,8 @@ async def _read_research_pages(
 
     results = list(outcome.results)
     for index, result in enumerate(results[:MAX_RESEARCH_PAGE_READS]):
+        if not can_read_article(result.url):
+            continue
         try:
             page = await reader_client.read(
                 result.url,
@@ -98,7 +111,7 @@ async def _read_research_pages(
     return replace(outcome, results=tuple(results))
 
 
-def _render_dated_news(outcome):
+def _render_dated_news(outcome, timezone_name=NEWS_DEFAULT_TIMEZONE):
     dated_results = []
     for index, result in enumerate(outcome.results, 1):
         publication = result.published_at
@@ -132,13 +145,22 @@ def _render_dated_news(outcome):
         elif result.kind == "partial":
             summary = f"Partial page text: {summary}"
         elif result.kind == "structured":
-            summary = f"Structured feed item: {summary}"
+            summary = f"Publisher feed snippet: {summary}"
+        published_at = result.published_at
+        if (
+            isinstance(published_at, datetime)
+            and published_at.utcoffset() is not None
+        ):
+            published_at = published_at.astimezone(
+                ZoneInfo(timezone_name)
+            )
         items.append(
             NewsItem(
                 result.title,
                 summary,
-                result.published_at,
+                published_at,
                 source_id,
+                result.publisher,
             )
         )
     return (
@@ -266,6 +288,19 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             precomputed_answer = False
             answer = ""
+            answer_sources = None
+            news_feed_results = ()
+            if (
+                search_request is not None
+                and search_request.intent == "news"
+            ):
+                news_client = context.application.bot_data.get(
+                    "news_client"
+                )
+                if news_client is not None:
+                    news_feed_results = await news_client.headlines(
+                        search_request
+                    )
             if research_plan.kind is ResearchKind.CLARIFY:
                 search_outcome = SearchOutcome(
                     "clarify",
@@ -331,6 +366,15 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ):
                 search_outcome = SearchOutcome(
                     "reader_disabled",
+                    (),
+                    research_plan.url or "",
+                )
+            elif (
+                research_plan.kind is ResearchKind.READ_URL
+                and not can_read_article(research_plan.url)
+            ):
+                search_outcome = SearchOutcome(
+                    "reader_blocked",
                     (),
                     research_plan.url or "",
                 )
@@ -445,16 +489,35 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     search_request.query,
                 )
 
+            if (
+                search_outcome is not None
+                and search_request is not None
+                and search_request.intent == "news"
+            ):
+                search_outcome = merge_news_results(
+                    search_outcome,
+                    news_feed_results,
+                    search_request,
+                    NEWS_DEFAULT_TIMEZONE,
+                )
+
             if search_outcome is not None:
                 if search_outcome.status != "ok":
-                    answer = search_failure_message(search_outcome)
+                    answer = (
+                        "I couldn’t verify today’s Premier League scores."
+                        if is_today_premier_league_scores(
+                            update.message.text
+                        )
+                        else search_failure_message(search_outcome)
+                    )
                     precomputed_answer = True
                 elif (
                     search_request is not None
                     and search_request.intent == "news"
                 ):
                     answer, cited_count = _render_dated_news(
-                        search_outcome
+                        search_outcome,
+                        NEWS_DEFAULT_TIMEZONE,
                     )
                     precomputed_answer = True
                     logger.info(
@@ -463,7 +526,40 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         request_id,
                         cited_count,
                     )
+                elif research_plan.kind is ResearchKind.SPORTS:
+                    extraction = await generate_answer(
+                        scorecard_messages(
+                            search_request.query,
+                            search_outcome,
+                        ),
+                        context.application.bot_data["model_client"],
+                    )
+                    match = parse_scorecard_response(
+                        extraction,
+                        search_request.query,
+                        search_outcome,
+                        NEWS_DEFAULT_TIMEZONE,
+                    )
+                    if (
+                        match.status is MatchStatus.UNKNOWN
+                        and is_today_premier_league_scores(
+                            update.message.text
+                        )
+                    ):
+                        answer = (
+                            "I couldn’t verify today’s Premier League scores."
+                        )
+                    else:
+                        answer = format_unverified_scorecard(
+                            match,
+                            search_outcome,
+                            NEWS_DEFAULT_TIMEZONE,
+                        )
+                    precomputed_answer = True
                 else:
+                    answer_sources = citation_sources(search_outcome)
+                    if preview is not None:
+                        await preview.set_sources(answer_sources)
                     messages.append({
                         "role": "user",
                         "content": format_search_evidence(
@@ -543,10 +639,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         answer,
                         search_outcome,
                     )
-                    answer = resolve_search_citations(
-                        answer,
-                        search_outcome,
-                    )
                     logger.info(
                         "Chat citations delivered "
                         "(request_id=%s, cited_count=%s).",
@@ -583,11 +675,19 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             delivery_started = time.perf_counter()
-            await send_answer(
-                update.message,
-                answer,
-                context.bot,
-            )
+            if answer_sources is not None:
+                delivered_answer = await send_answer(
+                    update.message,
+                    answer,
+                    context.bot,
+                    sources=answer_sources,
+                )
+            else:
+                delivered_answer = await send_answer(
+                    update.message,
+                    answer,
+                    context.bot,
+                )
             logger.info(
                 "Telegram answer delivery "
                 "(request_id=%s, duration_ms=%.1f).",
@@ -633,4 +733,9 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             return
 
-        record_turn(history, message_context, answer)
+        history_answer = (
+            delivered_answer
+            if answer_sources is not None and delivered_answer
+            else answer
+        )
+        record_turn(history, message_context, history_answer)

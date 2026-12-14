@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -23,6 +24,7 @@ from handlers.chat import chat
 from handlers.guest import answer_guest_query, guest_chat
 from handlers.reset import reset
 from services.addressing import is_addressed
+from services.layouts import Match, MatchStatus, render_match
 from services.conversation import (
     conversation_history,
     history_messages,
@@ -154,6 +156,8 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("https://example.test/a-b", readable)
         self.assertNotIn("—", readable)
         self.assertNotIn("😀", readable)
+        self.assertNotIn("—", readable)
+        self.assertNotIn("😀", readable)
         self.assertNotIn("<i>", readable)
         self.assertNotIn("<em>", readable)
 
@@ -183,9 +187,18 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("italic", readable)
         self.assertIn("foo-bar", readable)
         self.assertIn("https://example.test/a-b", readable)
-        self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
 
+    def test_encoded_entities_are_text_not_markup(self):
+        rendered = format_answer(
+            "It&#x27;s &amp; "
+            "&#x3C;b&#x3E;publisher text&#x3C;/b&#x3E;."
+        )
+
+        self.assertIn("It&#x27;s &amp; &lt;b&gt;", rendered)
+        self.assertEqual(
+            plain_text(rendered),
+            "It's & <b>publisher text</b>.",
+        )
     def test_shared_prompt_teaches_structure_without_raw_html(self):
         from config.settings import SYSTEM_PROMPT
 
@@ -193,6 +206,8 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("numbered steps", SYSTEM_PROMPT)
         self.assertIn("compact table", SYSTEM_PROMPT)
         self.assertIn("news roundup", SYSTEM_PROMPT)
+        self.assertIn("Never write evidence URLs", SYSTEM_PROMPT)
+        self.assertIn("The renderer resolves those IDs to links", SYSTEM_PROMPT)
         self.assertIn("Do not add headings", SYSTEM_PROMPT)
         self.assertIn("Do not emit raw HTML", SYSTEM_PROMPT)
         self.assertIn("Never use dashes", SYSTEM_PROMPT)
@@ -822,6 +837,9 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
                 if self.text_started:
                     self.late_statuses.append(status)
                 self.statuses.append(status)
+
+            async def set_sources(self, sources):
+                pass
 
             async def add_text(self, text):
                 self.text_started = self.text_started or bool(text.strip())
@@ -1793,6 +1811,133 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("😀", readable)
         self.assertNotIn("<i>", rich_message["html"])
         self.assertNotIn("<em>", rich_message["html"])
+
+    async def test_citations_and_entities_match_in_draft_final_and_fallback(self):
+        source_url = "https://scores.example.test/verified-match"
+        sources = {
+            "1": {"url": source_url, "title": "Verified match"},
+            "2": {"url": source_url, "title": "Duplicate citation"},
+        }
+        answer = (
+            "It&#x27;s 2-1. [1] [1] [2] "
+            "[1] (https://untrusted.example/match)\n\n"
+            "**Sources:**\n\n"
+            "- [1] [Flashscore](https://www.flashscore.com/league/)"
+        )
+        preview = _preview_rich_message(answer, sources=sources)
+        draft_bot = SimpleNamespace(do_api_request=AsyncMock())
+        draft = RichMessageDraft(FakeMessage(), draft_bot, 0)
+        await draft.set_sources(sources)
+        await draft.add_text(answer)
+        await draft.finish()
+        await draft.run()
+        draft_html = draft_bot.do_api_request.await_args.args[1][
+            "rich_message"
+        ]["html"]
+        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
+        await send_answer(FakeMessage(), answer, rich_bot, sources=sources)
+        rich_html = rich_bot.do_api_request.await_args.args[1][
+            "rich_message"
+        ]["html"]
+
+        self.assertEqual(preview["html"], rich_html)
+        self.assertEqual(draft_html, rich_html)
+        self.assertEqual(rich_html.count(f'href="{source_url}"'), 1)
+        self.assertNotIn("Sources", plain_text(rich_html))
+        self.assertNotIn("untrusted.example", rich_html)
+        self.assertEqual(plain_text(rich_html).count(source_url), 1)
+        self.assertIn("It's 2-1.", plain_text(rich_html))
+
+        fallback_message = FakeMessage()
+        fallback_bot = SimpleNamespace(
+            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
+        )
+        await send_answer(
+            fallback_message,
+            answer,
+            fallback_bot,
+            sources=sources,
+        )
+        fallback_text = "\n".join(fallback_message.replies)
+
+        self.assertIn("It's 2-1.", fallback_text)
+        self.assertEqual(fallback_text.count(source_url), 1)
+        self.assertNotIn("&#x27;", fallback_text)
+        self.assertNotIn("Sources", fallback_text)
+        self.assertNotIn("<a ", fallback_text)
+
+    async def test_flashscore_only_reply_is_exact_in_rich_and_plain_delivery(self):
+        answer = "I couldn’t verify today’s Premier League scores."
+        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
+        await send_answer(FakeMessage(), answer, rich_bot)
+        rich_html = rich_bot.do_api_request.await_args.args[1][
+            "rich_message"
+        ]["html"]
+
+        self.assertEqual(plain_text(rich_html), answer)
+        self.assertNotIn("Goals", rich_html)
+        self.assertNotIn("Flashscore", rich_html)
+
+        fallback_message = FakeMessage()
+        fallback_bot = SimpleNamespace(
+            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
+        )
+        await send_answer(fallback_message, answer, fallback_bot)
+
+        self.assertEqual(fallback_message.replies, [answer])
+
+    async def test_verified_match_fields_survive_rich_and_plain_delivery(self):
+        source_url = "https://www.premierleague.com/fixtures"
+        scorecard = render_match(
+            Match(
+                "Premier League",
+                "It&#x27;s Arsenal",
+                "Chelsea",
+                MatchStatus.FINAL,
+                datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc),
+                2,
+                1,
+                datetime(2026, 12, 14, 21, 0, tzinfo=timezone.utc),
+                ("1", "1"),
+            ),
+            "Europe/London",
+            {"1": source_url},
+        )
+        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
+        await send_answer(FakeMessage(), scorecard, rich_bot)
+        rich_html = rich_bot.do_api_request.await_args.args[1][
+            "rich_message"
+        ]["html"]
+        readable = plain_text(rich_html)
+
+        self.assertIn("Premier League", readable)
+        self.assertIn("It's Arsenal", readable)
+        self.assertIn("Final", readable)
+        self.assertIn("2", readable)
+        self.assertIn("1", readable)
+        self.assertIn("20:00", readable)
+        self.assertEqual(readable.count(source_url), 1)
+        self.assertTrue(is_valid_rich_html(rich_html))
+
+        fallback_message = FakeMessage()
+        fallback_bot = SimpleNamespace(
+            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
+        )
+        await send_answer(
+            fallback_message,
+            scorecard,
+            fallback_bot,
+        )
+        fallback_text = "\n".join(fallback_message.replies)
+
+        self.assertIn("Premier League", fallback_text)
+        self.assertIn("It's Arsenal", fallback_text)
+        self.assertIn("Final", fallback_text)
+        self.assertIn("2", fallback_text)
+        self.assertIn("1", fallback_text)
+        self.assertIn("20:00", fallback_text)
+        self.assertEqual(fallback_text.count(source_url), 1)
+        self.assertNotIn("<a ", fallback_text)
 
     async def test_thinking_draft_is_replaced_by_answer_on_same_id(self):
         draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)

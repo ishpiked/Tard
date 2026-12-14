@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
+from urllib.parse import urlsplit
 
 from services.reader import validate_public_url
 
@@ -74,6 +75,7 @@ class NewsItem:
     summary: str
     published_at: date | datetime | None
     source_id: str
+    publisher: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,15 +166,15 @@ def normalize_forecast(payload, horizon=4):
     return tuple(result)
 
 
-def _safe_url(url):
-    return validate_public_url(url) is not None
+def _escape_text(value):
+    return html.escape(html.unescape(str(value)))
 
 
 def _citation(source_id, sources):
     if not isinstance(source_id, str) or not _SOURCE_ID.fullmatch(source_id):
         raise ValueError("Invalid evidence source identifier.")
     url = sources.get(source_id)
-    if not _safe_url(url):
+    if validate_public_url(url) is None:
         raise ValueError("Citation does not identify a validated source.")
     return (
         f'<a href="{html.escape(url, quote=True)}">'
@@ -183,7 +185,23 @@ def _citation(source_id, sources):
 def _citations(source_ids, sources):
     if not source_ids:
         return ""
-    links = [_citation(source_id, sources) for source_id in source_ids]
+    links = []
+    seen_urls = set()
+    for source_id in source_ids:
+        raw_url = sources.get(source_id)
+        if validate_public_url(raw_url) is None:
+            raise ValueError("Citation does not identify a validated source.")
+        parsed = urlsplit(raw_url)
+        key = (
+            parsed.scheme.casefold(),
+            parsed.netloc.casefold(),
+            parsed.path,
+            parsed.query,
+        )
+        if key in seen_urls:
+            continue
+        seen_urls.add(key)
+        links.append(_citation(source_id, sources))
     return " " + " ".join(links)
 
 
@@ -197,7 +215,7 @@ def _table(headers, rows, raw_cells=()):
     def cells(tag, values, row_index=None):
         return "".join(
             f"<{tag}>"
-            f"{value if row_index is not None and (row_index, index) in raw_cells else html.escape(str(value))}"
+            f"{value if row_index is not None and (row_index, index) in raw_cells else _escape_text(value)}"
             f"</{tag}>"
             for index, value in enumerate(values)
         )
@@ -264,10 +282,10 @@ def render_weather(
             f"{_citations((location_source_id,), sources)}"
         )
     return (
-        f"<b>{html.escape(str(location))}</b><br>"
-        f"Local time: {html.escape(timezone_label)}<br>"
+        f"<b>{_escape_text(location)}</b><br>"
+        f"Local time: {_escape_text(timezone_label)}<br>"
         f"Forecast retrieved: "
-        f"{html.escape(retrieved_at.isoformat(timespec='minutes'))}"
+        f"{_escape_text(retrieved_at.isoformat(timespec='minutes'))}"
         f"{attribution}"
         + _table(
             ("Date", "Low to high", "Rain chance"),
@@ -309,11 +327,11 @@ def render_match(match, timezone_label, sources):
     )
     citations = _citations(match.source_ids, sources)
     return (
-        f"<b>{html.escape(match.competition)}</b><br>"
-        f"{html.escape(status)}<br>"
-        f"Kickoff: {html.escape(kickoff)} {html.escape(timezone_label)}"
+        f"<b>{_escape_text(match.competition)}</b><br>"
+        f"{_escape_text(status)}<br>"
+        f"Kickoff: {_escape_text(kickoff)} {_escape_text(timezone_label)}"
         f"<br>As of: "
-        f"{html.escape(match.as_of.isoformat(timespec='minutes'))}"
+        f"{_escape_text(match.as_of.isoformat(timespec='minutes'))}"
         f"<br>Source:{citations}{scorecard}"
     )
 
@@ -360,11 +378,11 @@ def render_cricket_scorecard(scorecard, timezone_label, sources):
     ):
         status = "Live, feed may be delayed"
     return (
-        f"<b>{html.escape(scorecard.competition)}</b><br>"
-        f"{html.escape(status)}<br>"
+        f"<b>{_escape_text(scorecard.competition)}</b><br>"
+        f"{_escape_text(status)}<br>"
         f"As of: "
-        f"{html.escape(scorecard.as_of.isoformat(timespec='minutes'))} "
-        f"{html.escape(timezone_label)}"
+        f"{_escape_text(scorecard.as_of.isoformat(timespec='minutes'))} "
+        f"{_escape_text(timezone_label)}"
         f"{_citations(scorecard.source_ids, sources)}"
         + _table(("Team", "Runs/Wickets", "Overs"), rows)
     )
@@ -393,7 +411,7 @@ def render_standings(rows, sources):
         )
         source = _citations((row.source_id,), sources)
         table_rows.append(
-            (rank, html.escape(team) + source, points)
+            (rank, _escape_text(team) + source, points)
         )
         if source:
             raw_cells.add((index, 1))
@@ -407,8 +425,8 @@ def render_news(items, sources, expected_count=3):
         raise ValueError("News items exceed the requested story count.")
     blocks = []
     for item in items:
-        title = html.escape(item.title)
-        summary = html.escape(item.summary)
+        title = _escape_text(item.title)
+        summary = _escape_text(item.summary)
         if isinstance(item.published_at, datetime):
             published = (
                 item.published_at.isoformat(timespec="minutes")
@@ -419,10 +437,16 @@ def render_news(items, sources, expected_count=3):
             published = item.published_at.isoformat()
         else:
             published = "Publication date unverified"
+        publisher = (
+            f"{_escape_text(item.publisher)}<br>"
+            if item.publisher
+            else ""
+        )
         blocks.append(
             "<li>"
             f"<b>{title}</b><br>"
-            f"{html.escape(published)}<br>"
+            f"{publisher}"
+            f"{_escape_text(published)}<br>"
             f"{summary}"
             f"{_citations((item.source_id,), sources)}"
             "</li>"
@@ -468,18 +492,18 @@ def render_article(summary, sources):
     points = []
     for point in summary.points:
         locator = (
-            f"<br>Section: {html.escape(point.locator)}"
+            f"<br>Section: {_escape_text(point.locator)}"
             if point.locator
             else ""
         )
         points.append(
             "<li>"
-            f"{html.escape(point.text)}{locator}"
+            f"{_escape_text(point.text)}{locator}"
             f"{_citations((point.source_id,), sources)}"
             "</li>"
         )
     return (
-        f"<b>{html.escape(summary.title)}</b><br>"
-        f"{html.escape(summary.takeaway)}"
+        f"<b>{_escape_text(summary.title)}</b><br>"
+        f"{_escape_text(summary.takeaway)}"
         + ("<ul>" + "".join(points) + "</ul>" if points else "")
     )

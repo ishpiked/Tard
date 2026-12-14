@@ -304,7 +304,11 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             captured[-1]["content"],
         )
         generate_mock.assert_awaited_once()
-        self.assertIn("docs.example.test/reference", send.await_args.args[1])
+        rendered = format_answer(
+            send.await_args.args[1],
+            sources=send.await_args.kwargs["sources"],
+        )
+        self.assertIn("docs.example.test/reference", rendered)
 
     async def test_exact_url_read_failure_does_not_switch_to_search(self):
         requested_url = "https://example.test/article"
@@ -478,6 +482,72 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rendered_news.count('href="'), 1)
         self.assertIn("Search snippet:", rendered_news)
 
+    async def test_configured_feed_can_answer_when_tardxng_is_empty(self):
+        search_client = FakeSearchClient(
+            SearchOutcome("empty", (), "world news today")
+        )
+        context = self.make_context(search_client)
+        context.application.bot_data["news_client"] = SimpleNamespace(
+            headlines=AsyncMock(return_value=(
+                SearchResult(
+                    "A verified publisher headline",
+                    "https://cnn.com/world/example-story",
+                    "A brief feed summary.",
+                    kind="structured",
+                    publisher="CNN",
+                    published_at=date.today(),
+                ),
+            )),
+        )
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(return_value="Must not be generated."),
+            ) as generate,
+        ):
+            await chat(
+                self.make_update("world news today"),
+                context,
+            )
+
+        generate.assert_not_awaited()
+        rendered = send.await_args.args[1]
+        self.assertIn("A verified publisher headline", rendered)
+        self.assertIn("CNN", rendered)
+        self.assertIn("href=\"https://cnn.com/world/example-story\"", rendered)
+        self.assertIn("Publisher feed snippet:", rendered)
+
+    async def test_restricted_publisher_is_not_sent_to_article_reader(self):
+        context = self.make_context(FakeSearchClient())
+        reader = SimpleNamespace(read=AsyncMock())
+        context.application.bot_data["reader_client"] = reader
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(return_value="Must not be generated."),
+            ) as generate,
+        ):
+            await chat(
+                self.make_update("https://www.bbc.com/news/example-story"),
+                context,
+            )
+
+        reader.read.assert_not_awaited()
+        generate.assert_not_awaited()
+        self.assertIn("site access checks", send.await_args.args[1])
+
     async def test_sports_search_uses_tardxng_evidence_without_api_key(self):
         result = SearchResult(
             "Barcelona beat Real Madrid in La Liga",
@@ -521,9 +591,52 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request.requires_multiple)
         self.assertIn("La Liga", request.query)
         self.assertIn("final score", request.fallback_query)
-        evidence = captured[0][-1]["content"]
-        self.assertIn("https://scores.example.test/barcelona-la-liga", evidence)
-        self.assertIn("newer cup or other competition", evidence)
+        extraction_prompt = captured[0][-1]["content"]
+        self.assertIn("https://scores.example.test/barcelona-la-liga", extraction_prompt)
+        self.assertIn("competition_filter", extraction_prompt)
+        self.assertIn("Never use an article publication date", extraction_prompt)
+
+    async def test_today_premier_league_flashscore_page_is_not_a_result(self):
+        outcome = SearchOutcome(
+            "ok",
+            (
+                SearchResult(
+                    "Flashscore: Premier League Live Scores, Fixtures & Results",
+                    "https://www.flashscore.com/football/england/premier-league/",
+                    "Premier League scores, fixtures and results.",
+                ),
+            ),
+            "today's Premier League scores",
+        )
+        search_client = FakeSearchClient(outcome)
+        context = self.make_context(search_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(return_value="{}"),
+            ),
+        ):
+            await chat(
+                self.make_update("What are today's EPL scores?"),
+                context,
+            )
+
+        request = search_client.requests[0]
+        self.assertEqual(request.entity, "Premier League")
+        self.assertEqual(len(request.fallback_queries), 1)
+        self.assertIn("Premier League", request.fallback_queries[0])
+        self.assertIn("official", request.fallback_queries[0])
+        self.assertRegex(request.fallback_queries[0], r"\d{4}-\d{2}-\d{2}")
+        self.assertEqual(
+            send.await_args.args[1],
+            "I couldn’t verify today’s Premier League scores.",
+        )
 
     async def test_contextual_follow_up_sends_only_standalone_query(self):
         search_client = FakeSearchClient(SearchOutcome("empty", (), "Barcelona"))
@@ -793,11 +906,15 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         )
 
         answer = send_answer.await_args.args[1]
+        rendered = format_answer(
+            answer,
+            sources=send_answer.await_args.kwargs["sources"],
+        )
         self.assertIn(
             '<a href="https://example.test/current">[1]</a>',
-            answer,
+            rendered,
         )
-        self.assertNotIn("https://evil.test", answer)
+        self.assertNotIn("https://evil.test", rendered)
 
 
 class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -1095,6 +1212,91 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             _canonical_url("https://Example.com/page?edition=2#top"),
             "https://example.com/page?edition=2",
+        )
+
+    async def test_recent_match_search_uses_bounded_lookback_windows(self):
+        queries = []
+
+        async def handler(request):
+            queries.append(request.url.params["q"])
+            return httpx.Response(200, json={"results": []})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+            deadline_seconds=5,
+        )
+        request = build_research_plan(
+            "Barcelona's latest completed La Liga match"
+        ).search_request
+        try:
+            await client.search(request)
+        finally:
+            await client.close()
+
+        self.assertEqual(len(queries), 5)
+        for days in (7, 30, 90, 365):
+            self.assertTrue(any(
+                f"last {days} days" in query
+                for query in queries
+            ))
+
+    async def test_today_premier_league_search_uses_one_specific_fallback(self):
+        queries = []
+
+        async def handler(request):
+            query = request.url.params["q"]
+            queries.append(query)
+            if len(queries) == 1:
+                results = [{
+                    "title": "Flashscore Premier League scores",
+                    "url": (
+                        "https://www.flashscore.com/football/england/"
+                        "premier-league/"
+                    ),
+                    "content": "Premier League scores, fixtures and results.",
+                }]
+            else:
+                results = [{
+                    "title": "Premier League official fixtures",
+                    "url": "https://www.premierleague.com/fixtures",
+                    "content": (
+                        "Official Premier League fixtures and match results."
+                    ),
+                }]
+            return httpx.Response(200, json={"results": results})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+            deadline_seconds=5,
+        )
+        request = build_research_plan(
+            "What are today's EPL scores?"
+        ).search_request
+        try:
+            outcome = await client.search(request)
+        finally:
+            await client.close()
+
+        self.assertEqual(len(queries), 2)
+        self.assertRegex(queries[1], r"\d{4}-\d{2}-\d{2}")
+        self.assertIn("site:premierleague.com", queries[1])
+        self.assertIn("official", queries[1].casefold())
+        self.assertTrue(outcome.fallback_used)
+        self.assertEqual(
+            outcome.results[0].url,
+            "https://www.premierleague.com/fixtures",
         )
 
     async def test_actual_engine_error_shape_is_normalized(self):
@@ -2095,11 +2297,11 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             '<a href="https://example.test/current">[1]</a>',
             resolved,
         )
-        self.assertIn("<footer><b>Sources</b>", resolved)
-        self.assertIn("1 Current", resolved)
+        self.assertNotIn("<footer>", resolved)
+        self.assertNotIn("Sources", resolved)
         self.assertNotIn("Unused", resolved)
 
-    def test_plain_source_footer_keeps_urls(self):
+    def test_plain_inline_citation_keeps_source_url(self):
         outcome = SearchOutcome(
             "ok",
             (

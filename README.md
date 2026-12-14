@@ -136,24 +136,42 @@ Structured weather is controlled by `WEATHER_ENABLED` and defaults to `false`.
 It uses Open-Meteo and GeoNames location data, with attribution in the forecast.
 Enable it only for noncommercial use permitted by the provider terms.
 Sports lookups use TardXNG to discover public score pages and cite the
-evidence returned. A requested team and competition take precedence over a
-newer event in another competition. Tard does not use football-data.org or
-automate ESPN's unofficial scoreboard endpoint: the
-[Disney terms](https://disneytermsofuse.com/english/) prohibit automated
+evidence returned. The model extracts candidate details, but Tard validates
+the team, requested competition, event date, status, score, and source quote
+before rendering the existing scorecard. A requested league and final status
+are filtered before selecting the newest match, so a newer cup match cannot
+replace a league result. Latest and next match searches use bounded 7, 30, 90,
+and 365 day TardXNG windows. Kickoff times use `NEWS_DEFAULT_TIMEZONE`, which
+defaults to UTC and should be set to the deployment's IANA timezone. Tard does
+not use football-data.org or automate ESPN's unofficial scoreboard endpoint.
+The [Disney terms](https://disneytermsofuse.com/english/) prohibit automated
 extraction absent express written permission. If the retrieved evidence does
 not establish a score, competition, status, or kickoff time, Tard must say
-that field is unverified rather than infer it.
+that field is unverified rather than infer it. Live status is accepted only
+from a freshly read page, never from a search snippet.
 
 News search remains broad. BBC, Reuters, Al Jazeera, DW, CNN, Firstpost, IGN,
 Anime News Network, Billboard, Variety, Deadline, and ESPN can receive a
 relevance boost for matching news topics, but they are not an allowlist and
-other credible publishers remain eligible. Only search-result publication
-dates are treated as verified dates. Search snippets are labeled as snippets,
-not as full article text. Publisher RSS feeds are not fetched directly;
-discovery currently relies on TardXNG results. Direct article reading remains
-disabled unless a reviewed fetcher is configured; when enabled, it checks
-each publisher's robots policy and does not bypass access controls or
-paywalls.
+other credible publishers remain eligible. The source registry records each
+publisher's topic, official homepage, verified feed URL when known, and
+availability. Direct feed polling is disabled unless an operator configures
+an authorized endpoint in `NEWS_FEED_URLS`, a JSON object keyed by publisher
+id (`bbc`, `reuters`, `al_jazeera`, `dw`, `cnn`, `firstpost`, `ign`,
+`anime_news_network`, `billboard`, `variety`, or `deadline`). ESPN is
+deliberately excluded because no permitted feed is verified and its unofficial
+scoreboard API is not used. Only HTTPS endpoints on that publisher's domain
+are accepted. Feed refreshes are cached, time-bounded, and isolated per
+publisher; items use
+source publication dates, never fetch time. Set `NEWS_DEFAULT_TIMEZONE` to
+the deployment's IANA timezone for “today” filtering and local kickoff
+display. It defaults to UTC because Telegram does not provide user timezone.
+Search snippets are labeled as snippets, not as full article text. By default,
+publishers whose automated-use permission is blocked or unverified remain
+search-only, and their pages are not passed to the article reader. Other
+credible publishers remain eligible through TardXNG. Direct article reading
+remains disabled unless a reviewed fetcher is configured; when enabled, it
+checks robots policy and does not bypass access controls or paywalls.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final

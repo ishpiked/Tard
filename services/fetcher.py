@@ -18,6 +18,10 @@ from services.reader import (
 )
 
 USER_AGENT = "TardResearchBot/1.0"
+HTML_ACCEPT = "text/html,application/xhtml+xml"
+FEED_ACCEPT = (
+    "application/rss+xml,application/atom+xml,application/xml,text/xml"
+)
 MAX_ROBOTS_BYTES = 256 * 1024
 MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -64,7 +68,12 @@ class PublicResolver(AbstractResolver):
 
 
 class HTTPReviewedFetcher:
-    def __init__(self, deadline_seconds, session=None):
+    def __init__(
+        self,
+        deadline_seconds,
+        session=None,
+        accept_header=HTML_ACCEPT,
+    ):
         self.deadline_seconds = deadline_seconds
         self._resolver = None
         if session is None:
@@ -87,7 +96,7 @@ class HTTPReviewedFetcher:
                 trust_env=False,
                 headers={
                     "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept": accept_header,
                 },
             )
         self._session = session
@@ -258,5 +267,8 @@ class _FetchedResponse:
     retrieved_at: datetime
 
 
-def create_reviewed_fetcher(deadline_seconds):
-    return HTTPReviewedFetcher(deadline_seconds)
+def create_reviewed_fetcher(deadline_seconds, accept_header=HTML_ACCEPT):
+    return HTTPReviewedFetcher(
+        deadline_seconds,
+        accept_header=accept_header,
+    )
