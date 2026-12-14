@@ -73,7 +73,7 @@ def main():
 
     try:
         bot_token = required_env("BOT_TOKEN")
-        required_env("NVIDIA_API_KEY")
+        required_env("MUNITO_API_KEY")
     except ValueError as error:
         parser.error(str(error))
 

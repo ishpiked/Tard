@@ -762,7 +762,11 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             return ModelTests.StreamResponse(self.event_batches[index])
 
     async def test_client_uses_nvidia_base_url_and_environment_key(self):
-        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
+        with patch.dict(
+            os.environ,
+            {"NVIDIA_API_KEY": "test-key"},
+            clear=True,
+        ):
             client = create_client()
         try:
             self.assertEqual(

@@ -5,9 +5,18 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-API_BASE_URL = "https://integrate.api.nvidia.com/v1"
+MUNITO_API_BASE_URL = "https://api.munito.ai/inference/v1"
+NVIDIA_API_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NEMOTRON_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 STEP5_MODEL = "stepfun-ai/step-5-preview"
+DEFAULT_MUNITO_MODELS = [
+    "deepseek-ai/deepseek-v4.1-flash-1017",
+    "munito/deepseek-v4.1-flash-1017-abliterated",
+    "zai-org/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "thinkingmachines/inkling-2-mini",
+    "google/gemma-4-12b",
+]
 
 
 def _float_setting(name, default, minimum, maximum):
@@ -50,15 +59,65 @@ def _bool_setting(name, default):
     raise ValueError(f"{name} must be true or false.")
 
 
-MODEL = os.environ.get("NVIDIA_MODEL", STEP5_MODEL).strip()
+def _csv_setting(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        values = list(default)
+    else:
+        values = [item.strip() for item in value.split(",")]
+    values = [item for item in values if item]
+    if not values:
+        raise ValueError(f"{name} must contain at least one model.")
+    return values
+
+
+MUNITO_MODELS = _csv_setting("MUNITO_MODELS", DEFAULT_MUNITO_MODELS)
+MUNITO_TOOL_MODELS = _csv_setting(
+    "MUNITO_TOOL_MODELS",
+    MUNITO_MODELS[:1],
+)
+MUNITO_IMAGE_MODELS = _csv_setting(
+    "MUNITO_IMAGE_MODELS",
+    MUNITO_MODELS[:1],
+)
+for name, models in (
+    ("MUNITO_TOOL_MODELS", MUNITO_TOOL_MODELS),
+    ("MUNITO_IMAGE_MODELS", MUNITO_IMAGE_MODELS),
+):
+    unknown = set(models) - set(MUNITO_MODELS)
+    if unknown:
+        raise ValueError(
+            f"{name} contains models not listed in MUNITO_MODELS."
+        )
+
+NVIDIA_MODEL = os.environ.get("NVIDIA_MODEL", STEP5_MODEL).strip()
+MODEL = NVIDIA_MODEL
 TEMPERATURE = _float_setting("NVIDIA_TEMPERATURE", 1.0, 0.0, 2.0)
 TOP_P = _float_setting("NVIDIA_TOP_P", 0.95, 0.0, 1.0)
 MAX_TOKENS = _int_setting("NVIDIA_MAX_TOKENS", 4096, 1)
 ENABLE_THINKING = _bool_setting("NVIDIA_ENABLE_THINKING", True)
-if MODEL == STEP5_MODEL and not ENABLE_THINKING:
+if NVIDIA_MODEL == STEP5_MODEL and not ENABLE_THINKING:
     raise ValueError(
         "Step 5 Preview does not support disabling reasoning; "
         "set NVIDIA_ENABLE_THINKING=true."
+    )
+
+REQUEST_DEADLINE_SECONDS = _float_setting(
+    "REQUEST_DEADLINE_SECONDS",
+    90.0,
+    1.0,
+    300.0,
+)
+NVIDIA_RESERVE_SECONDS = _float_setting(
+    "NVIDIA_RESERVE_SECONDS",
+    30.0,
+    1.0,
+    299.0,
+)
+if NVIDIA_RESERVE_SECONDS >= REQUEST_DEADLINE_SECONDS:
+    raise ValueError(
+        "NVIDIA_RESERVE_SECONDS must be less than "
+        "REQUEST_DEADLINE_SECONDS."
     )
 
 MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
