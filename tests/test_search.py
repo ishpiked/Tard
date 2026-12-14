@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from telegram.constants import ChatType
+from telegram.error import BadRequest
 
 from config.settings import SYSTEM_PROMPT
 from services.formatting import format_answer
@@ -323,6 +324,11 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                     "https://example.test/current",
                     "Evidence",
                 ),
+                SearchResult(
+                    "Unused",
+                    "https://example.test/unused",
+                    "Not cited.",
+                ),
             ),
             "test",
         )
@@ -339,7 +345,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
         answer = send_answer.await_args.args[1]
         self.assertIn(
-            "[1](https://example.test/current)",
+            '<a href="https://example.test/current">[1]</a>',
             answer,
         )
         self.assertNotIn("https://evil.test", answer)
@@ -420,6 +426,127 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("—", call.kwargs["text"])
         self.assertNotIn("😀", call.kwargs["text"])
         self.assertNotIn("<i>", call.kwargs["text"])
+
+    async def test_preview_failure_does_not_disable_guest_final(self):
+        bot = SimpleNamespace(
+            edit_message_text=AsyncMock(
+                side_effect=[
+                    BadRequest("preview rejected"),
+                    True,
+                ]
+            ),
+        )
+        stream = GuestEditStream(bot, "guest-inline-id")
+        stream.UPDATE_INTERVAL_SECONDS = 0.01
+        task = asyncio.create_task(stream.run())
+        await stream.set_status("Thinking")
+        await asyncio.sleep(0.02)
+        await stream.finish("Final answer.")
+        await task
+
+        calls = bot.edit_message_text.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1].kwargs["text"], "Final answer.")
+        self.assertIn(
+            "rich_message",
+            calls[-1].kwargs["api_kwargs"],
+        )
+
+    async def test_rich_final_rejection_falls_back_to_plain_same_message(self):
+        bot = SimpleNamespace(
+            edit_message_text=AsyncMock(
+                side_effect=[
+                    BadRequest("rich rejected"),
+                    True,
+                ]
+            ),
+        )
+        stream = GuestEditStream(bot, "guest-inline-id")
+        await stream.finish("Final answer.")
+        await stream._edit_final()
+
+        calls = bot.edit_message_text.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0].kwargs["inline_message_id"],
+            "guest-inline-id",
+        )
+        self.assertEqual(
+            calls[1].kwargs["inline_message_id"],
+            "guest-inline-id",
+        )
+        self.assertEqual(calls[1].kwargs["text"], "Final answer.")
+        self.assertNotIn("api_kwargs", calls[1].kwargs)
+
+    async def test_guest_reset_clears_streamed_text(self):
+        stream = GuestEditStream(
+            SimpleNamespace(edit_message_text=AsyncMock()),
+            "guest-inline-id",
+        )
+        await stream.add_text("Partial")
+        await stream.reset()
+        self.assertEqual(stream._text, "")
+
+    async def test_guest_generation_wires_stream_reset(self):
+        guest_message = SimpleNamespace(
+            text="Hello",
+            caption=None,
+            guest_query_id="guest-query",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            update_id=1,
+            guest_message=guest_message,
+            effective_message=None,
+            effective_user=SimpleNamespace(
+                id=18,
+                username="alex",
+                full_name="Alex Example",
+            ),
+        )
+        bot = SimpleNamespace(
+            username="tardbot",
+            edit_message_text=AsyncMock(),
+        )
+        context = SimpleNamespace(
+            bot=bot,
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={"model_client": object()},
+            ),
+        )
+
+        async def generate(*args, **kwargs):
+            await kwargs["on_text_reset"]()
+            return "Final."
+
+        with (
+            patch(
+                "handlers.guest.GUEST_STREAM_EDIT_ENABLED",
+                True,
+            ),
+            patch(
+                "handlers.guest.answer_guest_query",
+                AsyncMock(
+                    return_value=SimpleNamespace(
+                        inline_message_id="guest-inline-id"
+                    )
+                ),
+            ),
+            patch(
+                "handlers.guest.generate_answer",
+                side_effect=generate,
+            ),
+            patch(
+                "handlers.guest.GuestEditStream.reset",
+                AsyncMock(),
+            ) as reset,
+        ):
+            await guest_chat(update, context)
+
+        reset.assert_awaited_once()
 
     async def test_ambiguous_thinking_timeout_does_not_send_second_answer(self):
         guest_message = SimpleNamespace(
@@ -1109,16 +1236,36 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             outcome,
         )
         self.assertIn(
-            "[1](https://example.test/current)",
+            '<a href="https://example.test/current">[1]</a>',
             resolved,
         )
         self.assertNotIn("https://evil.test", resolved)
         self.assertIn("[source unavailable]", resolved)
-        self.assertIn("**Sources**", resolved)
+
+    def test_citations_do_not_change_code_or_numbered_examples(self):
+        outcome = SearchOutcome(
+            "ok",
+            (
+                SearchResult(
+                    "Current",
+                    "https://example.test/current",
+                    "Evidence",
+                ),
+            ),
+            "test",
+        )
+        resolved = resolve_search_citations(
+            "`[1]` and 1. [1]",
+            outcome,
+        )
+        self.assertIn("<code>[1]</code>", resolved)
         self.assertIn(
-            "[1] [Current](https://example.test/current)",
+            '<a href="https://example.test/current">[1]</a>',
             resolved,
         )
+        self.assertIn("<footer><b>Sources</b>", resolved)
+        self.assertIn("1 Current", resolved)
+        self.assertNotIn("Unused", resolved)
 
     def test_plain_source_footer_keeps_urls(self):
         outcome = SearchOutcome(
@@ -1132,8 +1279,8 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             ),
             "test",
         )
-        resolved = resolve_search_citations("Answer.", outcome)
-        plain = plain_text(format_answer(resolved))
+        resolved = resolve_search_citations("Answer [1].", outcome)
+        plain = plain_text(resolved)
         self.assertIn("https://example.test/current", plain)
 
 

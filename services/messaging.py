@@ -513,7 +513,6 @@ async def reply_answer(
     text,
     bot,
     reply_to_original=True,
-    draft_id=None,
 ):
     if not is_valid_rich_html(text):
         logger.warning(
@@ -526,8 +525,6 @@ async def reply_answer(
         "chat_id": message.chat_id,
         "rich_message": {"html": text},
     }
-    if draft_id is not None:
-        parameters["draft_id"] = draft_id
     if reply_to_original:
         parameters["reply_parameters"] = {
             "message_id": message.message_id,
@@ -546,7 +543,7 @@ async def reply_answer(
         await reply_plain_answer(message, text, reply_to_original)
 
 
-async def send_answer(message, answer, bot, draft_id=None):
+async def send_answer(message, answer, bot):
     answer = format_answer(answer)
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
@@ -565,5 +562,4 @@ async def send_answer(message, answer, bot, draft_id=None):
             chunk,
             bot,
             reply_to_original=index == 0,
-            draft_id=draft_id if index == 0 else None,
         )

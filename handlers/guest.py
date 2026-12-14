@@ -194,6 +194,7 @@ class GuestEditStream:
         self._finished = False
         self._final_answer = ""
         self._disabled = False
+        self._preview_failed = False
 
     async def set_status(self, status):
         status = status.strip()
@@ -206,6 +207,11 @@ class GuestEditStream:
             self._text += text
             self._status = ""
             self._changed.set()
+
+    async def reset(self):
+        self._text = ""
+        self._status = ""
+        self._changed.set()
 
     async def finish(self, answer):
         self._final_answer = answer
@@ -220,6 +226,8 @@ class GuestEditStream:
             if self._finished:
                 await self._edit_final()
                 return
+            if self._preview_failed:
+                continue
             if self._text:
                 await self._edit_plain(self._text)
             elif self._status:
@@ -236,7 +244,7 @@ class GuestEditStream:
                 "Guest inline edit stopped (reason=%s).",
                 type(error).__name__,
             )
-            self._disabled = True
+            self._preview_failed = True
 
     async def _edit_final(self):
         html, plain, safe_html = _prepare_guest_answer(
@@ -253,6 +261,18 @@ class GuestEditStream:
                 await self.bot.edit_message_text(
                     text=plain,
                     inline_message_id=self.inline_message_id,
+                )
+        except BadRequest:
+            try:
+                await self.bot.edit_message_text(
+                    text=plain,
+                    inline_message_id=self.inline_message_id,
+                )
+            except TelegramError as error:
+                logger.warning(
+                    "Guest inline plain final edit failed "
+                    "(reason=%s).",
+                    type(error).__name__,
                 )
         except TelegramError as error:
             logger.warning(
@@ -373,6 +393,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if edit_stream is not None:
                     await edit_stream.add_text(text)
 
+            async def on_text_reset():
+                if edit_stream is not None:
+                    await edit_stream.reset()
+
             answer = await generate_answer(
                 messages,
                 context.application.bot_data["model_client"],
@@ -382,6 +406,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     context,
                 ),
                 on_text_delta=on_text_delta,
+                on_text_reset=on_text_reset,
             )
         if search_outcome is not None and search_outcome.status == "ok":
             answer = resolve_search_citations(answer, search_outcome)

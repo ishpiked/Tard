@@ -1680,6 +1680,13 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             {"html": "<p>A <b>short</b> preview.</p>"},
         )
 
+    async def test_final_rich_send_does_not_pass_draft_id(self):
+        message = FakeMessage("hello")
+        await send_answer(message, "Final answer.", self.bot)
+        call = self.request.calls[-1]
+        self.assertTrue(call["url"].endswith("/sendRichMessage"))
+        self.assertNotIn("draft_id", call["parameters"])
+
     async def test_messy_model_output_is_clean_before_final_delivery(self):
         message = FakeMessage("hello")
         await send_answer(

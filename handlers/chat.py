@@ -249,7 +249,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message,
                 answer,
                 context.bot,
-                draft_id=preview.draft_id if preview else None,
             )
             logger.info(
                 "Telegram answer delivery (duration_ms=%.1f).",

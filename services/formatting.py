@@ -1,5 +1,6 @@
 import re
 from html import escape
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 
@@ -56,6 +57,16 @@ def _safe_link(url):
     if url.startswith(("mailto:", "tel:")):
         return bool(url.split(":", 1)[1])
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
+
+
+def _canonical_url(url):
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return (
+        f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        f"{parsed.path.rstrip('/')}"
+    )
 
 
 def _protect_style_text(text):
@@ -551,3 +562,87 @@ def format_answer(text, streaming=False):
     if streaming:
         text = _streaming_source(text)
     return _render_markdown(text, streaming=streaming)
+
+
+class _CitationHTMLParser(HTMLParser):
+    def __init__(self, sources):
+        super().__init__(convert_charrefs=True)
+        self.sources = sources
+        self.parts = []
+        self.code_depth = 0
+        self.link_depth = 0
+        self.cited = []
+        self.allowed_urls = {
+            _canonical_url(source["url"])
+            for source in sources.values()
+        }
+
+    def handle_starttag(self, tag, attrs):
+        self.parts.append(self.get_starttag_text())
+        if tag in {"code", "pre"}:
+            self.code_depth += 1
+        if tag == "a":
+            self.link_depth += 1
+
+    def handle_startendtag(self, tag, attrs):
+        self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        if tag in {"code", "pre"}:
+            self.code_depth = max(0, self.code_depth - 1)
+        if tag == "a":
+            self.link_depth = max(0, self.link_depth - 1)
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if self.code_depth or self.link_depth:
+            self.parts.append(escape(data))
+            return
+        position = 0
+        pattern = re.compile(
+            r"\[(\d+)\]|https?://[^\s<>)]+"
+        )
+        for match in pattern.finditer(data):
+            self.parts.append(escape(data[position:match.start()]))
+            value = match.group(0)
+            if value.startswith(("http://", "https://")):
+                if _canonical_url(value) in self.allowed_urls:
+                    self.parts.append(escape(value))
+                else:
+                    self.parts.append("[source unavailable]")
+                position = match.end()
+                continue
+            source_id = match.group(1)
+            source = self.sources.get(source_id)
+            if source is None:
+                self.parts.append("[source unavailable]")
+                position = match.end()
+                continue
+            if source_id not in self.cited:
+                self.cited.append(source_id)
+            self.parts.append(
+                f'<a href="{escape(source["url"], quote=True)}">'
+                f"{escape(value)}</a>"
+            )
+            position = match.end()
+        self.parts.append(escape(data[position:]))
+
+
+def resolve_citations_in_rich_html(html, sources):
+    parser = _CitationHTMLParser(sources)
+    parser.feed(html)
+    parser.close()
+    if not parser.cited:
+        return "".join(parser.parts)
+
+    footer = ["<footer><b>Sources</b><br/>"]
+    for source_id in parser.cited:
+        source = sources[source_id]
+        footer.append(
+            f'<a href="{escape(source["url"], quote=True)}">'
+            f'{escape(source_id)} {escape(source["title"])}</a>'
+        )
+        if source_id != parser.cited[-1]:
+            footer.append("<br/>")
+    footer.append("</footer>")
+    return "".join(parser.parts) + "".join(footer)

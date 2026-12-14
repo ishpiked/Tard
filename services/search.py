@@ -14,6 +14,10 @@ from config.settings import (
     SEARCH_DEADLINE_SECONDS,
     TARDXNG_BASE_URL,
 )
+from services.formatting import (
+    format_answer,
+    resolve_citations_in_rich_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -891,52 +895,17 @@ def format_search_evidence(outcome):
 def resolve_search_citations(answer, outcome):
     if not isinstance(answer, str) or outcome.status != "ok":
         return answer
-    by_id = {
-        result.source_id or str(index): result.url
+    sources = {
+        result.source_id or str(index): {
+            "url": result.url,
+            "title": re.sub(r"[\r\n]+", " ", result.title).strip(),
+        }
         for index, result in enumerate(outcome.results, 1)
     }
-    allowed = {
-        _canonical_url(result.url)
-        for result in outcome.results
-    }
-
-    answer = re.sub(
-        r"\[(\d+)\]",
-        lambda match: (
-            f"[{match.group(1)}]({by_id[match.group(1)]})"
-            if match.group(1) in by_id
-            else "[source unavailable]"
-        ),
-        answer,
+    return resolve_citations_in_rich_html(
+        format_answer(answer),
+        sources,
     )
-    answer = re.sub(
-        r"\[([^\]]+)\]\((https?://[^)]+)\)",
-        lambda match: (
-            match.group(0)
-            if _canonical_url(match.group(2)) in allowed
-            else match.group(1)
-        ),
-        answer,
-    )
-    answer = re.sub(
-        r"(?<!\()https?://[^\s<>)]+",
-        lambda match: (
-            match.group(0)
-            if _canonical_url(match.group(0)) in allowed
-            else "[source unavailable]"
-        ),
-        answer,
-    )
-    source_lines = ["", "**Sources**", ""]
-    for index, result in enumerate(outcome.results, 1):
-        source_id = result.source_id or str(index)
-        title = re.sub(r"[\r\n]+", " ", result.title)
-        title = re.sub(r"[\[\]]", "", title).strip()
-        source_lines.append(
-            f"- [{source_id}] [{title}]({result.url})"
-        )
-    answer += "\n".join(source_lines)
-    return answer
 
 
 def search_failure_message(outcome):

@@ -173,10 +173,16 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
                 )
                 rendered = format_answer(resolved)
                 self.assertTrue(is_valid_rich_html(rendered))
-                self.assertIn(
-                    result["url"],
-                    plain_text(rendered),
-                )
+                if fixture["expected_claim"]:
+                    self.assertIn(
+                        result["url"],
+                        plain_text(rendered),
+                    )
+                else:
+                    self.assertNotIn(
+                        result["url"],
+                        plain_text(rendered),
+                    )
 
     async def test_messy_fixtures_render_clean_for_every_configured_model(self):
         fixtures = (
