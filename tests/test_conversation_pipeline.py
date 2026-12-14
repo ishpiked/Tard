@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -12,19 +11,12 @@ from telegram import Bot, Message, Update
 from telegram.constants import ChatType
 from telegram.error import BadRequest
 from telegram.request import BaseRequest
-from telegram.ext import CommandHandler
 
-from bot import (
-    COMMANDS,
-    _initialize,
-    build_application,
-    command_menu,
-)
+from bot import build_application
 from handlers.chat import chat
 from handlers.guest import answer_guest_query, guest_chat
 from handlers.reset import reset
 from services.addressing import is_addressed
-from services.layouts import Match, MatchStatus, render_match
 from services.conversation import (
     conversation_history,
     history_messages,
@@ -48,7 +40,6 @@ from services.model import (
     create_client,
     generate_answer,
 )
-from services.search import SearchOutcome, SearchResult
 from services.user import user_message
 
 
@@ -138,82 +129,6 @@ class FormattingTests(unittest.TestCase):
         )
         self.assertTrue(is_valid_rich_html(mixed_blocks))
 
-    def test_style_rules_apply_to_streaming_and_final_output(self):
-        source = (
-            "A — B. *italic* _under_ 😀 "
-            "<i>HTML italic</i> <em>HTML emphasis</em> "
-            "`foo-bar` https://example.test/a-b"
-        )
-        final = format_answer(source)
-        self.assertTrue(is_valid_rich_html(final))
-        readable = plain_text(final)
-        self.assertIn("A, B.", readable)
-        self.assertIn("italic", readable)
-        self.assertIn("under", readable)
-        self.assertIn("HTML italic", readable)
-        self.assertIn("HTML emphasis", readable)
-        self.assertIn("foo-bar", readable)
-        self.assertIn("https://example.test/a-b", readable)
-        self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
-        self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
-        self.assertNotIn("<i>", readable)
-        self.assertNotIn("<em>", readable)
-
-        for boundary in range(1, len(source)):
-            preview = format_answer(
-                source[:boundary],
-                streaming=True,
-            )
-            if preview:
-                self.assertTrue(is_valid_rich_html(preview))
-                preview_text = plain_text(preview)
-                self.assertNotIn("—", preview_text, f"boundary={boundary}")
-                self.assertNotIn("😀", preview_text, f"boundary={boundary}")
-                self.assertNotIn("<i>", preview_text, f"boundary={boundary}")
-                self.assertNotIn("<em>", preview_text, f"boundary={boundary}")
-                self.assertNotIn("*italic*", preview_text)
-                self.assertNotIn("_under_", preview_text)
-
-    def test_plain_fallback_preserves_code_but_cleans_prose(self):
-        source = (
-            "<p>A — B 😀 <i>italic</i> "
-            "<code>foo-bar</code> "
-            "<a href=\"https://example.test/a-b\">link</a></p>"
-        )
-        readable = plain_text(source)
-        self.assertIn("A, B", readable)
-        self.assertIn("italic", readable)
-        self.assertIn("foo-bar", readable)
-        self.assertIn("https://example.test/a-b", readable)
-
-    def test_encoded_entities_are_text_not_markup(self):
-        rendered = format_answer(
-            "It&#x27;s &amp; "
-            "&#x3C;b&#x3E;publisher text&#x3C;/b&#x3E;."
-        )
-
-        self.assertIn("It&#x27;s &amp; &lt;b&gt;", rendered)
-        self.assertEqual(
-            plain_text(rendered),
-            "It's & <b>publisher text</b>.",
-        )
-    def test_shared_prompt_teaches_structure_without_raw_html(self):
-        from config.settings import SYSTEM_PROMPT
-
-        self.assertIn("one-line answer plain", SYSTEM_PROMPT)
-        self.assertIn("numbered steps", SYSTEM_PROMPT)
-        self.assertIn("compact table", SYSTEM_PROMPT)
-        self.assertIn("news roundup", SYSTEM_PROMPT)
-        self.assertIn("Never write evidence URLs", SYSTEM_PROMPT)
-        self.assertIn("The renderer resolves those IDs to links", SYSTEM_PROMPT)
-        self.assertIn("Do not add headings", SYSTEM_PROMPT)
-        self.assertIn("Do not emit raw HTML", SYSTEM_PROMPT)
-        self.assertIn("Never use dashes", SYSTEM_PROMPT)
-        self.assertIn("Never generate or echo emoji", SYSTEM_PROMPT)
-        self.assertIn("Render Markdown italics", SYSTEM_PROMPT)
-
     def test_code_tags_are_escaped_and_malformed_markup_stays_readable(self):
         code = format_answer('```html\n<div>& "text"</div>\n```')
         self.assertIn("&lt;div&gt;&amp; &quot;text&quot;&lt;/div&gt;", code)
@@ -292,31 +207,6 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("<p>Keep this paragraph.</p>", recovered)
         self.assertIn("<p>unfinished</p>", recovered)
         self.assertIn("<h2>Keep this heading</h2>", recovered)
-
-    def test_malformed_table_degrades_to_bullets_without_guessing(self):
-        source = format_answer(
-            "| Name | Cost |\n"
-            "| --- | --- |\n"
-            "| A | 1 | extra |\n"
-            "| B | 2 |"
-        )
-        recovered = recover_rich_blocks(source)
-        self.assertTrue(is_valid_rich_html(recovered))
-        self.assertIn("<ul>", recovered)
-        readable = plain_text(recovered)
-        self.assertIn("A | 1 | extra", readable)
-        self.assertIn("B | 2", readable)
-
-    def test_ordinary_prose_does_not_become_a_heading(self):
-        source = format_answer(
-            "Barcelona won the match.\n"
-            "The next match is on Friday."
-        )
-        self.assertEqual(
-            source,
-            "<p>Barcelona won the match.<br/>"
-            "The next match is on Friday.</p>",
-        )
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
@@ -818,94 +708,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("Discarded first pass", final_draft_html)
 
-    async def test_late_search_progress_is_ignored_after_answer_text_starts(self):
-        previews = []
-
-        class RecordingPreview:
-            def __init__(self, *args):
-                self.statuses = []
-                self.text_started = False
-                self.late_statuses = []
-                self.first_preview_sent_ms = None
-                self.stopped = asyncio.Event()
-                previews.append(self)
-
-            async def run(self):
-                await self.stopped.wait()
-
-            async def set_status(self, status):
-                if self.text_started:
-                    self.late_statuses.append(status)
-                self.statuses.append(status)
-
-            async def set_sources(self, sources):
-                pass
-
-            async def add_text(self, text):
-                self.text_started = self.text_started or bool(text.strip())
-
-            async def reset(self):
-                self.text_started = False
-
-        class LateProgressSearch:
-            async def search(self, request, on_event=None, request_id=None):
-                self.on_event = on_event
-                await on_event(SimpleNamespace(
-                    state="searching",
-                    query_label="",
-                    result_count=0,
-                    domains=(),
-                ))
-                return SearchOutcome(
-                    "ok",
-                    (
-                        SearchResult(
-                            "Source",
-                            "https://example.test/source",
-                            "A factual source snippet.",
-                            source_id="1",
-                        ),
-                    ),
-                    request.query,
-                )
-
-        search_client = LateProgressSearch()
-        bot = self.SendingBot()
-        context = self.make_context(bot)
-        context.application.bot_data["search_client"] = search_client
-        update = self.make_update("Search the web for a precise fact")
-
-        async def generate(
-            messages,
-            client,
-            tool_handler=None,
-            timings=None,
-            on_text_delta=None,
-            on_text_reset=None,
-        ):
-            await on_text_delta("Visible answer. ")
-            await search_client.on_event(SimpleNamespace(
-                state="searching",
-                query_label="late event",
-                result_count=0,
-                domains=(),
-            ))
-            return "Visible answer."
-
-        with (
-            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
-            patch("handlers.chat._show_typing", AsyncMock()),
-            patch("handlers.chat.RichMessageDraft", RecordingPreview),
-            patch("handlers.chat.send_answer", AsyncMock()) as send,
-            patch("handlers.chat.generate_answer", side_effect=generate),
-        ):
-            await chat(update, context)
-
-        self.assertEqual(previews[0].statuses, ["Searching"])
-        self.assertEqual(previews[0].late_statuses, [])
-        self.assertTrue(previews[0].text_started)
-        send.assert_awaited_once()
-
     async def test_partial_delivery_failure_does_not_commit_history(self):
         class FailSecondSendBot(self.SendingBot):
             async def do_api_request(self, endpoint, parameters):
@@ -960,11 +762,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             return ModelTests.StreamResponse(self.event_batches[index])
 
     async def test_client_uses_nvidia_base_url_and_environment_key(self):
-        with patch.dict(
-            os.environ,
-            {"NVIDIA_API_KEY": "test-key"},
-            clear=True,
-        ):
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
             client = create_client()
         try:
             self.assertEqual(
@@ -1602,157 +1400,6 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(guest_filter.check_update(guest_update))
         self.assertFalse(guest_filter.check_update(ordinary_group_update))
 
-    async def test_command_registry_registers_and_publishes_menu(self):
-        app = build_application("123456:placeholder")
-        command_handlers = [
-            handler
-            for group_handlers in app.handlers.values()
-            for handler in group_handlers
-            if isinstance(handler, CommandHandler)
-        ]
-        self.assertEqual(
-            {
-                command
-                for handler in command_handlers
-                for command in handler.commands
-            },
-            {"start", "reset"},
-        )
-        self.assertEqual(
-            command_menu(),
-            [
-                ("start", "Start a conversation"),
-                ("reset", "Clear this chat or topic’s history"),
-            ],
-        )
-        self.assertEqual(
-            [command for command, _, _ in COMMANDS],
-            ["start", "reset"],
-        )
-
-    async def test_initialize_publishes_and_verifies_default_menu(self):
-        bot = SimpleNamespace(
-            delete_my_commands=AsyncMock(),
-            set_my_commands=AsyncMock(),
-            get_my_commands=AsyncMock(return_value=[
-                SimpleNamespace(
-                    command="start",
-                    description="Start a conversation",
-                ),
-                SimpleNamespace(
-                    command="reset",
-                    description="Clear this chat or topic’s history",
-                ),
-            ]),
-        )
-        application = SimpleNamespace(
-            bot=bot,
-            bot_data={},
-        )
-        with (
-            patch("bot.create_client", return_value=object()),
-            patch("bot.create_search_client", return_value=object()),
-        ):
-            await _initialize(application)
-
-        bot.delete_my_commands.assert_awaited_once()
-        delete_kwargs = bot.delete_my_commands.await_args.kwargs
-        self.assertEqual(delete_kwargs["language_code"], "")
-        self.assertEqual(
-            delete_kwargs["scope"].type,
-            "default",
-        )
-        bot.set_my_commands.assert_awaited_once()
-        set_kwargs = bot.set_my_commands.await_args.kwargs
-        set_args = bot.set_my_commands.await_args.args
-        self.assertEqual(
-            set_args[0],
-            command_menu(),
-        )
-        self.assertEqual(set_kwargs["language_code"], "")
-        self.assertEqual(set_kwargs["scope"].type, "default")
-        bot.get_my_commands.assert_awaited_once()
-
-    async def test_initialize_keeps_starting_when_menu_publish_fails(self):
-        bot = SimpleNamespace(
-            delete_my_commands=AsyncMock(),
-            set_my_commands=AsyncMock(
-                side_effect=RuntimeError("publish failed")
-            ),
-            get_my_commands=AsyncMock(),
-        )
-        application = SimpleNamespace(
-            bot=bot,
-            bot_data={},
-        )
-        with (
-            patch("bot.create_client", return_value=object()),
-            patch("bot.create_search_client", return_value=object()),
-        ):
-            await _initialize(application)
-
-        self.assertIn("model_client", application.bot_data)
-        self.assertIn("search_client", application.bot_data)
-        bot.get_my_commands.assert_not_awaited()
-
-    async def test_initialize_publishes_when_override_clear_fails(self):
-        bot = SimpleNamespace(
-            delete_my_commands=AsyncMock(
-                side_effect=RuntimeError("clear failed")
-            ),
-            set_my_commands=AsyncMock(),
-            get_my_commands=AsyncMock(return_value=[
-                SimpleNamespace(
-                    command="start",
-                    description="Start a conversation",
-                ),
-                SimpleNamespace(
-                    command="reset",
-                    description="Clear this chat or topic’s history",
-                ),
-            ]),
-        )
-        application = SimpleNamespace(
-            bot=bot,
-            bot_data={},
-        )
-        with (
-            patch("bot.create_client", return_value=object()),
-            patch("bot.create_search_client", return_value=object()),
-        ):
-            await _initialize(application)
-
-        bot.set_my_commands.assert_awaited_once()
-        bot.get_my_commands.assert_awaited_once()
-
-    async def test_initialize_does_not_publish_search_command(self):
-        bot = SimpleNamespace(
-            delete_my_commands=AsyncMock(),
-            set_my_commands=AsyncMock(),
-            get_my_commands=AsyncMock(return_value=[
-                SimpleNamespace(
-                    command="start",
-                    description="Start a conversation",
-                ),
-                SimpleNamespace(
-                    command="reset",
-                    description="Clear this chat or topic’s history",
-                ),
-            ]),
-        )
-        application = SimpleNamespace(
-            bot=bot,
-            bot_data={},
-        )
-        with (
-            patch("bot.create_client", return_value=object()),
-            patch("bot.create_search_client", return_value=object()),
-        ):
-            await _initialize(application)
-
-        commands = bot.set_my_commands.await_args.args[0]
-        self.assertNotIn("search", [command for command, _ in commands])
-
     async def test_regular_rich_send_uses_sdk_serialization_and_targets_topic(self):
         message = FakeMessage("hello")
         from services.messaging import reply_answer
@@ -1784,161 +1431,6 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             {"html": "<p>A <b>short</b> preview.</p>"},
         )
 
-    async def test_final_rich_send_does_not_pass_draft_id(self):
-        message = FakeMessage("hello")
-        await send_answer(message, "Final answer.", self.bot)
-        call = self.request.calls[-1]
-        self.assertTrue(call["url"].endswith("/sendRichMessage"))
-        self.assertNotIn("draft_id", call["parameters"])
-
-    async def test_messy_model_output_is_clean_before_final_delivery(self):
-        message = FakeMessage("hello")
-        await send_answer(
-            message,
-            "A — B. *italic* _under_ 😀 "
-            "<i>HTML italic</i> <em>HTML emphasis</em>",
-            self.bot,
-        )
-        call = self.request.calls[-1]
-        rich_message = json.loads(call["parameters"]["rich_message"])
-        readable = plain_text(rich_message["html"])
-        self.assertIn("A, B.", readable)
-        self.assertIn("italic", readable)
-        self.assertIn("under", readable)
-        self.assertIn("HTML italic", readable)
-        self.assertIn("HTML emphasis", readable)
-        self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
-        self.assertNotIn("<i>", rich_message["html"])
-        self.assertNotIn("<em>", rich_message["html"])
-
-    async def test_citations_and_entities_match_in_draft_final_and_fallback(self):
-        source_url = "https://scores.example.test/verified-match"
-        sources = {
-            "1": {"url": source_url, "title": "Verified match"},
-            "2": {"url": source_url, "title": "Duplicate citation"},
-        }
-        answer = (
-            "It&#x27;s 2-1. [1] [1] [2] "
-            "[1] (https://untrusted.example/match)\n\n"
-            "**Sources:**\n\n"
-            "- [1] [Flashscore](https://www.flashscore.com/league/)"
-        )
-        preview = _preview_rich_message(answer, sources=sources)
-        draft_bot = SimpleNamespace(do_api_request=AsyncMock())
-        draft = RichMessageDraft(FakeMessage(), draft_bot, 0)
-        await draft.set_sources(sources)
-        await draft.add_text(answer)
-        await draft.finish()
-        await draft.run()
-        draft_html = draft_bot.do_api_request.await_args.args[1][
-            "rich_message"
-        ]["html"]
-        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
-        await send_answer(FakeMessage(), answer, rich_bot, sources=sources)
-        rich_html = rich_bot.do_api_request.await_args.args[1][
-            "rich_message"
-        ]["html"]
-
-        self.assertEqual(preview["html"], rich_html)
-        self.assertEqual(draft_html, rich_html)
-        self.assertEqual(rich_html.count(f'href="{source_url}"'), 1)
-        self.assertNotIn("Sources", plain_text(rich_html))
-        self.assertNotIn("untrusted.example", rich_html)
-        self.assertEqual(plain_text(rich_html).count(source_url), 1)
-        self.assertIn("It's 2-1.", plain_text(rich_html))
-
-        fallback_message = FakeMessage()
-        fallback_bot = SimpleNamespace(
-            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
-        )
-        await send_answer(
-            fallback_message,
-            answer,
-            fallback_bot,
-            sources=sources,
-        )
-        fallback_text = "\n".join(fallback_message.replies)
-
-        self.assertIn("It's 2-1.", fallback_text)
-        self.assertEqual(fallback_text.count(source_url), 1)
-        self.assertNotIn("&#x27;", fallback_text)
-        self.assertNotIn("Sources", fallback_text)
-        self.assertNotIn("<a ", fallback_text)
-
-    async def test_flashscore_only_reply_is_exact_in_rich_and_plain_delivery(self):
-        answer = "I couldn’t verify today’s Premier League scores."
-        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
-        await send_answer(FakeMessage(), answer, rich_bot)
-        rich_html = rich_bot.do_api_request.await_args.args[1][
-            "rich_message"
-        ]["html"]
-
-        self.assertEqual(plain_text(rich_html), answer)
-        self.assertNotIn("Goals", rich_html)
-        self.assertNotIn("Flashscore", rich_html)
-
-        fallback_message = FakeMessage()
-        fallback_bot = SimpleNamespace(
-            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
-        )
-        await send_answer(fallback_message, answer, fallback_bot)
-
-        self.assertEqual(fallback_message.replies, [answer])
-
-    async def test_verified_match_fields_survive_rich_and_plain_delivery(self):
-        source_url = "https://www.premierleague.com/fixtures"
-        scorecard = render_match(
-            Match(
-                "Premier League",
-                "It&#x27;s Arsenal",
-                "Chelsea",
-                MatchStatus.FINAL,
-                datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc),
-                2,
-                1,
-                datetime(2026, 12, 14, 21, 0, tzinfo=timezone.utc),
-                ("1", "1"),
-            ),
-            "Europe/London",
-            {"1": source_url},
-        )
-        rich_bot = SimpleNamespace(do_api_request=AsyncMock())
-        await send_answer(FakeMessage(), scorecard, rich_bot)
-        rich_html = rich_bot.do_api_request.await_args.args[1][
-            "rich_message"
-        ]["html"]
-        readable = plain_text(rich_html)
-
-        self.assertIn("Premier League", readable)
-        self.assertIn("It's Arsenal", readable)
-        self.assertIn("Final", readable)
-        self.assertIn("2", readable)
-        self.assertIn("1", readable)
-        self.assertIn("20:00", readable)
-        self.assertEqual(readable.count(source_url), 1)
-        self.assertTrue(is_valid_rich_html(rich_html))
-
-        fallback_message = FakeMessage()
-        fallback_bot = SimpleNamespace(
-            do_api_request=AsyncMock(side_effect=BadRequest("rejected")),
-        )
-        await send_answer(
-            fallback_message,
-            scorecard,
-            fallback_bot,
-        )
-        fallback_text = "\n".join(fallback_message.replies)
-
-        self.assertIn("Premier League", fallback_text)
-        self.assertIn("It's Arsenal", fallback_text)
-        self.assertIn("Final", fallback_text)
-        self.assertIn("2", fallback_text)
-        self.assertIn("1", fallback_text)
-        self.assertIn("20:00", fallback_text)
-        self.assertEqual(fallback_text.count(source_url), 1)
-        self.assertNotIn("<a ", fallback_text)
-
     async def test_thinking_draft_is_replaced_by_answer_on_same_id(self):
         draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
         draft.THINKING_DELAY_SECONDS = 0.01
@@ -1957,7 +1449,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             call for call in self.request.calls
             if call["url"].endswith("/sendRichMessageDraft")
         ]
-        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(len(calls), 2)
         parameters = [call["parameters"] for call in calls]
         self.assertEqual(
             json.loads(parameters[0]["rich_message"]),
@@ -1971,115 +1463,6 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             parameters[0]["draft_id"],
             parameters[1]["draft_id"],
         )
-        self.assertIsNotNone(draft.first_preview_sent_ms)
-
-    async def test_search_status_is_replaced_by_answer_on_same_draft_id(self):
-        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
-        draft.STATUS_DELAY_SECONDS = 0.01
-        task = asyncio.create_task(draft.run())
-        await draft.set_status("Searching\nquery")
-        async def wait_for_status():
-            while not draft._status_sent:
-                await asyncio.sleep(0.001)
-
-        await asyncio.wait_for(wait_for_status(), 1)
-        await draft.add_text("A visible answer.")
-        await asyncio.sleep(0.01)
-        await draft.finish()
-        await task
-
-        calls = [
-            call for call in self.request.calls
-            if call["url"].endswith("/sendRichMessageDraft")
-        ]
-        self.assertGreaterEqual(len(calls), 2)
-        parameters = [call["parameters"] for call in calls]
-        status_parameters = next(
-            parameter for parameter in parameters
-            if "Searching" in json.loads(
-                parameter["rich_message"]
-            )["html"]
-        )
-        answer_parameters = next(
-            parameter for parameter in parameters
-            if "A visible answer." in json.loads(
-                parameter["rich_message"]
-            )["html"]
-        )
-        self.assertEqual(
-            json.loads(status_parameters["rich_message"]),
-            {
-                "html": (
-                    "<tg-thinking>Searching\nquery"
-                    "</tg-thinking>"
-                ),
-            },
-        )
-        self.assertEqual(
-            json.loads(answer_parameters["rich_message"]),
-            {"html": "<p>A visible answer.</p>"},
-        )
-        self.assertEqual(
-            status_parameters["draft_id"],
-            answer_parameters["draft_id"],
-        )
-        self.assertIsNotNone(draft.first_research_preview_sent_ms)
-        self.assertIsNotNone(draft.first_preview_sent_ms)
-
-    async def test_fast_request_skips_search_status_card(self):
-        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
-        draft.STATUS_DELAY_SECONDS = 0.35
-        task = asyncio.create_task(draft.run())
-        await draft.set_status("Searching the web")
-        await draft.add_text("Fast answer.")
-        await draft.finish()
-        await task
-
-        calls = [
-            call for call in self.request.calls
-            if call["url"].endswith("/sendRichMessageDraft")
-        ]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(
-            json.loads(calls[0]["parameters"]["rich_message"]),
-            {"html": "<p>Fast answer.</p>"},
-        )
-
-    async def test_first_partial_answer_replaces_a_research_status(self):
-        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
-        draft.STATUS_DELAY_SECONDS = 0.001
-        task = asyncio.create_task(draft.run())
-        await draft.set_status("Searching")
-
-        async def wait_for_status():
-            while not draft._status_sent:
-                await asyncio.sleep(0.001)
-
-        await asyncio.wait_for(wait_for_status(), 1)
-        await draft.add_text("Hel")
-
-        async def wait_for_answer_preview():
-            while not draft._has_answer_preview:
-                await asyncio.sleep(0.001)
-
-        await asyncio.wait_for(wait_for_answer_preview(), 1)
-        await draft.finish()
-        await task
-
-        calls = [
-            call for call in self.request.calls
-            if call["url"].endswith("/sendRichMessageDraft")
-        ]
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(
-            json.loads(calls[0]["parameters"]["rich_message"]),
-            {"html": "<tg-thinking>Searching</tg-thinking>"},
-        )
-        self.assertEqual(
-            json.loads(calls[1]["parameters"]["rich_message"]),
-            {"html": "<p>Hel</p>"},
-        )
-        self.assertIsNotNone(draft.first_research_preview_sent_ms)
         self.assertIsNotNone(draft.first_preview_sent_ms)
 
     async def test_plain_fallback_keeps_reply_and_forum_thread_targeting(self):

@@ -1,12 +1,10 @@
 import re
-from html import escape, unescape
-from html.parser import HTMLParser
+from html import escape
 from urllib.parse import urlsplit
 
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
-    r"|(?P<html_italic></?(?:i|em)(?:\s+[^<>]*?)?/?>)"
     r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
     r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
     r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
@@ -34,96 +32,6 @@ _LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
-_CUSTOM_EMOJI_PATTERN = re.compile(
-    r"<tg-emoji(?:\s[^<>]*?)?>.*?</tg-emoji>"
-    r"|<tg-emoji(?:\s[^<>]*?)?/?>",
-    re.IGNORECASE | re.DOTALL,
-)
-_EMOJI_PATTERN = re.compile(
-    "["
-    "\U0001F000-\U0001FAFF"
-    "\u2600-\u27BF"
-    "\ufe0f"
-    "\u20e3"
-    "]"
-)
-_PROTECTED_PLACEHOLDER = "\ue000"
-_SOURCE_SECTION_PATTERN = re.compile(
-    r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?"
-    r"[ \t]*sources[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*"
-    r"(?:\*\*|__)?[ \t]*$"
-)
-_CODE_TEXT_PATTERN = re.compile(
-    r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$"
-    r"|(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)"
-)
-
-
-def _escape_text(text):
-    return escape(unescape(text))
-
-
-def _escape_prose(text):
-    return escape(clean_user_text(unescape(text)))
-
-
-def _protect_code(text):
-    protected = []
-
-    def replace(match):
-        placeholder = (
-            f"{_PROTECTED_PLACEHOLDER}{len(protected)}"
-            f"{_PROTECTED_PLACEHOLDER}"
-        )
-        protected.append(match.group(0))
-        return placeholder
-
-    text = _CODE_TEXT_PATTERN.sub(replace, text)
-
-    def restore(value):
-        for index, original in enumerate(protected):
-            value = value.replace(
-                f"{_PROTECTED_PLACEHOLDER}{index}{_PROTECTED_PLACEHOLDER}",
-                original,
-            )
-        return value
-
-    return text, restore
-
-
-def _strip_model_sources(text):
-    text, restore = _protect_code(text)
-    match = _SOURCE_SECTION_PATTERN.search(text)
-    if match is not None:
-        text = text[:match.start()].rstrip()
-    return restore(text)
-
-
-def _strip_model_links(text):
-    text, restore = _protect_code(text)
-    text = re.sub(
-        r"<a\b[^>]*>(.*?)</a>",
-        r"\1",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    text = re.sub(
-        r"\[(\d+)\]\s*\(\s*[^)\r\n]+\)",
-        r"[\1]",
-        text,
-    )
-    text = re.sub(
-        r"\[([^\]]+)\]\(\s*<?(?:https?://|mailto:|tel:|tg://)"
-        r"[^)\s>]+>?\s*\)",
-        r"\1",
-        text,
-    )
-    text = re.sub(
-        r"(?:https?://|mailto:|tel:|tg://)[^\s<>)]+",
-        "",
-        text,
-    )
-    return restore(text)
 
 
 def _safe_link(url):
@@ -135,90 +43,15 @@ def _safe_link(url):
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
 
 
-def _canonical_url(url):
-    parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return None
-    return (
-        f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-        f"{parsed.path.rstrip('/')}"
-        + (f"?{parsed.query}" if parsed.query else "")
-    )
-
-
-def _protect_style_text(text):
-    protected = []
-
-    def replace(match):
-        placeholder = f"{_PROTECTED_PLACEHOLDER}{len(protected)}{_PROTECTED_PLACEHOLDER}"
-        protected.append(match.group(0))
-        return placeholder
-
-    patterns = (
-        r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$",
-        r"(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)",
-        r"\]\((?:https?://|mailto:|tel:|tg://)[^) \t]+\)",
-        r"https?://[^\s<>)]+",
-        r"<[^<>]+>",
-    )
-    for pattern in patterns:
-        text = re.sub(pattern, replace, text)
-
-    def restore(value):
-        for index, original in enumerate(protected):
-            value = value.replace(
-                f"{_PROTECTED_PLACEHOLDER}{index}{_PROTECTED_PLACEHOLDER}",
-                original,
-            )
-        return value
-
-    return text, restore
-
-
-def clean_user_text(text):
-    if not isinstance(text, str):
-        return text
-    text = _CUSTOM_EMOJI_PATTERN.sub("", text)
-    text = re.sub(
-        r"</?(?:i|em)(?:\s+[^<>]*?)?/?>",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text, restore = _protect_style_text(text)
-    text = _EMOJI_PATTERN.sub("", text)
-    text = re.sub(r"\s+[–—](?=\s|$)", ",", text)
-    text = re.sub(r"\s+[–—]\s+", ", ", text)
-    text = re.sub(r"(?<=\w)[–—](?=\w)", ", ", text)
-    text = re.sub(r"\s+-\s+", ", ", text)
-    text = re.sub(r"(?<=\w)-(?=\s|$)", ",", text)
-    text = re.sub(r"\s+-(?=\w)", ", ", text)
-    text = re.sub(
-        r"(?<!\*)\*([^*\n]+?)\*(?!\*)",
-        r"\1",
-        text,
-    )
-    text = re.sub(
-        r"(?<![\w_])_([^_\n]+?)_(?![\w_])",
-        r"\1",
-        text,
-    )
-    return restore(text)
-
-
 def _inline(text):
     output = []
     position = 0
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(_escape_prose(text[position:match.start()]))
+        output.append(escape(text[position:match.start()]))
         groups = match.groupdict()
 
         if groups["code"] is not None:
-            output.append(
-                f"<code>{_escape_text(groups['code_text'])}</code>"
-            )
-        elif groups["html_italic"] is not None:
-            output.append("")
+            output.append(f"<code>{escape(groups['code_text'])}</code>")
         elif groups["html_tag"] is not None:
             output.append(groups["html_tag"])
         elif groups["bold"] is not None:
@@ -233,7 +66,7 @@ def _inline(text):
         elif groups["mark"] is not None:
             output.append(f"<mark>{_inline(groups['mark_text'])}</mark>")
         elif groups["image"] is not None:
-            output.append(_escape_text(groups["image_text"]))
+            output.append(escape(groups["image_text"]))
         elif groups["link"] is not None:
             label = _inline(groups["link_text"])
             url = groups["link_url"]
@@ -242,18 +75,16 @@ def _inline(text):
                     f'<a href="{escape(url, quote=True)}">{label}</a>'
                 )
             else:
-                output.append(f"{label} ({_escape_text(url)})")
+                output.append(f"{label} ({escape(url)})")
         elif groups["math"] is not None:
-            output.append(
-                f"<tg-math>{_escape_text(groups['math_text'])}</tg-math>"
-            )
+            output.append(f"<tg-math>{escape(groups['math_text'])}</tg-math>")
         else:
             content = groups["plain_star"] or groups["plain_under"]
-            output.append(_escape_prose(content))
+            output.append(escape(content))
 
         position = match.end()
 
-    output.append(_escape_prose(text[position:]))
+    output.append(escape(text[position:]))
     return "".join(output)
 
 
@@ -306,21 +137,8 @@ def _render_table(lines, index, streaming=False):
         index += 1
 
     if not valid_rows:
-        readable = []
-        for row in raw_rows:
-            if row == raw_rows[1]:
-                continue
-            cells = _table_cells(row)
-            readable.append(
-                " | ".join(
-                    _inline(cell)
-                    for cell in cells
-                )
-            )
         return (
-            "<ul>"
-            + "".join(f"<li>{item}</li>" for item in readable)
-            + "</ul>",
+            f"<p>{'<br/>'.join(escape(row) for row in raw_rows)}</p>",
             index,
         )
 
@@ -373,7 +191,7 @@ def _render_markdown(text, streaming=False):
                 index += 1
             if index < len(lines):
                 index += 1
-            code = _escape_text("\n".join(code_lines))
+            code = escape("\n".join(code_lines))
             if re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", language):
                 blocks.append(
                     f'<pre><code class="language-{language}">{code}</code></pre>'
@@ -391,7 +209,7 @@ def _render_markdown(text, streaming=False):
             if index < len(lines):
                 index += 1
             blocks.append(
-                f"<tg-math-block>{_escape_text(chr(10).join(formula_lines))}"
+                f"<tg-math-block>{escape(chr(10).join(formula_lines))}"
                 "</tg-math-block>"
             )
             continue
@@ -587,15 +405,7 @@ def _streaming_source(text):
             marker = next(
                 (
                     candidate
-                    for candidate in (
-                        "**",
-                        "__",
-                        "~~",
-                        "||",
-                        "==",
-                        "*",
-                        "_",
-                    )
+                    for candidate in ("**", "__", "~~", "||", "==")
                     if body.startswith(candidate, index)
                 ),
                 None,
@@ -604,21 +414,6 @@ def _streaming_source(text):
                 output.append(body[index])
                 index += 1
                 continue
-            if marker == "_" and marker not in open_markers:
-                previous = body[index - 1] if index else ""
-                following = (
-                    body[index + 1]
-                    if index + 1 < len(body)
-                    else ""
-                )
-                if (
-                    previous.isalnum()
-                    or following.isspace()
-                    or not following
-                ):
-                    output.append(body[index])
-                    index += 1
-                    continue
             if open_markers and open_markers[-1] == marker:
                 open_markers.pop()
             elif marker in open_markers:
@@ -637,82 +432,7 @@ def _streaming_source(text):
     return "".join(output)
 
 
-def format_answer(text, streaming=False, sources=None):
-    if sources is not None:
-        text = _strip_model_links(_strip_model_sources(text))
+def format_answer(text, streaming=False):
     if streaming:
         text = _streaming_source(text)
-    rendered = _render_markdown(text, streaming=streaming)
-    if sources is not None:
-        return resolve_citations_in_rich_html(rendered, sources)
-    return rendered
-
-
-class _CitationHTMLParser(HTMLParser):
-    def __init__(self, sources):
-        super().__init__(convert_charrefs=True)
-        self.sources = sources
-        self.parts = []
-        self.code_depth = 0
-        self.link_depth = 0
-        self.cited_urls = set()
-
-    def handle_starttag(self, tag, _attrs):
-        self.parts.append(self.get_starttag_text())
-        if tag in {"code", "pre"}:
-            self.code_depth += 1
-        if tag == "a":
-            self.link_depth += 1
-
-    def handle_startendtag(self, _tag, _attrs):
-        self.parts.append(self.get_starttag_text())
-
-    def handle_endtag(self, tag):
-        if tag in {"code", "pre"}:
-            self.code_depth = max(0, self.code_depth - 1)
-        if tag == "a":
-            self.link_depth = max(0, self.link_depth - 1)
-        self.parts.append(f"</{tag}>")
-
-    def handle_data(self, data):
-        if self.code_depth or self.link_depth:
-            self.parts.append(escape(data))
-            return
-        position = 0
-        pattern = re.compile(
-            r"\[(\d+)\]|https?://[^\s<>)]+"
-        )
-        for match in pattern.finditer(data):
-            self.parts.append(escape(data[position:match.start()]))
-            value = match.group(0)
-            if value.startswith(("http://", "https://")):
-                position = match.end()
-                continue
-            source_id = match.group(1)
-            source = self.sources.get(source_id)
-            if source is None:
-                self.parts.append("[source unavailable]")
-                position = match.end()
-                continue
-            canonical_url = _canonical_url(source["url"])
-            if canonical_url is None:
-                self.parts.append("[source unavailable]")
-                position = match.end()
-                continue
-            if canonical_url in self.cited_urls:
-                self.parts.append(escape(value))
-            else:
-                self.cited_urls.add(canonical_url)
-                self.parts.append(
-                    f'<a href="{escape(source["url"], quote=True)}">'
-                    f"{escape(value)}</a>"
-                )
-            position = match.end()
-        self.parts.append(escape(data[position:]))
-
-
-def resolve_citations_in_rich_html(html, sources):
-    parser = _CitationHTMLParser(sources)
-    parser.feed(html)
-    parser.close()
-    return "".join(parser.parts)
+    return _render_markdown(text, streaming=streaming)

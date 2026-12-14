@@ -1,74 +1,33 @@
-import asyncio
 import logging
-import os
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 
 import httpx
 import openai
 from openai import AsyncOpenAI
 
 from config.settings import (
+    API_BASE_URL,
     ENABLE_THINKING,
     MAX_TOKENS,
-    MODEL_COOLDOWN_SECONDS,
     MODEL,
-    MUNITO_API_BASE_URL,
-    MUNITO_IMAGE_MODELS,
-    MUNITO_MODELS,
-    MUNITO_TOOL_MODELS,
-    NVIDIA_API_BASE_URL,
-    NVIDIA_MODEL,
-    NVIDIA_RESERVE_SECONDS,
     NEMOTRON_MODEL,
-    REQUEST_DEADLINE_SECONDS,
     STEP5_MODEL,
     TEMPERATURE,
     TOP_P,
+    required_env,
 )
 from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
-_MODEL_COOLDOWN_UNTIL = {}
 
 
-class EmptyStreamError(Exception):
-    pass
-
-
-class ModelClients:
-    def __init__(self, munito=None, nvidia=None):
-        self.munito = munito
-        self.nvidia = nvidia
-
-    @property
-    def base_url(self):
-        return self.munito.base_url if self.munito else self.nvidia.base_url
-
-    @property
-    def api_key(self):
-        return self.munito.api_key if self.munito else self.nvidia.api_key
-
-    @property
-    def max_retries(self):
-        return self.munito.max_retries if self.munito else self.nvidia.max_retries
-
-    async def close(self):
-        clients = [self.munito, self.nvidia]
-        await asyncio.gather(*[
-            client.close()
-            for client in clients
-            if client is not None
-        ])
-
-
-def _create_provider_client(base_url, api_key):
+def create_client():
+    api_key = required_env("NVIDIA_API_KEY")
     http_client = httpx.AsyncClient(
         limits=httpx.Limits(keepalive_expiry=60),
     )
     return AsyncOpenAI(
-        base_url=base_url,
+        base_url=API_BASE_URL,
         api_key=api_key,
         timeout=httpx.Timeout(120, connect=10),
         max_retries=0,
@@ -76,97 +35,46 @@ def _create_provider_client(base_url, api_key):
     )
 
 
-def create_client():
-    munito_key = os.environ.get("MUNITO_API_KEY")
-    nvidia_key = os.environ.get("NVIDIA_API_KEY")
+def _request_settings(model):
+    if model == STEP5_MODEL:
+        return {
+            "temperature": TEMPERATURE,
+            "top_p": TOP_P,
+            "max_tokens": MAX_TOKENS,
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        }
 
-    if munito_key:
-        return ModelClients(
-            munito=_create_provider_client(
-                MUNITO_API_BASE_URL,
-                munito_key,
-            ),
-            nvidia=(
-                _create_provider_client(
-                    NVIDIA_API_BASE_URL,
-                    nvidia_key,
-                )
-                if nvidia_key
-                else None
-            ),
-        )
-
-    if nvidia_key:
-        return _create_provider_client(
-            NVIDIA_API_BASE_URL,
-            nvidia_key,
-        )
-
-    raise ValueError("Required environment variable MUNITO_API_KEY is not set.")
-
-
-def _request_settings(model, provider):
     settings = {
         "temperature": TEMPERATURE,
         "top_p": TOP_P,
         "max_tokens": MAX_TOKENS,
-    }
-    if provider != "nvidia":
-        return settings
-    if model == STEP5_MODEL:
-        settings["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": True},
-        }
-    else:
-        settings["extra_body"] = {
+        "extra_body": {
             "chat_template_kwargs": {
                 "enable_thinking": ENABLE_THINKING,
             },
-        }
+        },
+    }
     return settings
 
 
 async def _stream_completion(
     messages,
     client,
-    model,
-    provider,
-    tools=None,
-    on_text_delta=None,
-):
-    for attempt in range(2):
-        result = await _stream_once(
-            messages,
-            client,
-            model,
-            provider,
-            tools,
-            on_text_delta,
-        )
-        answer, tool_calls, _ = result
-        if answer.strip() or tool_calls:
-            return result
-    raise EmptyStreamError("Chat API stream completed without content.")
-
-
-async def _stream_once(
-    messages,
-    client,
-    model,
-    provider,
     tools=None,
     on_text_delta=None,
 ):
     request = {
-        "model": model,
+        "model": MODEL,
         "messages": messages,
-        **_request_settings(model, provider),
+        **_request_settings(MODEL),
         "stream": True,
     }
     if tools:
         request["tools"] = tools
         request["tool_choice"] = "auto"
-        if provider == "nvidia" and model == NEMOTRON_MODEL:
+        if MODEL == NEMOTRON_MODEL:
             request["extra_body"]["chat_template_kwargs"][
                 "force_nonempty_content"
             ] = True
@@ -231,218 +139,27 @@ async def _stream_once(
     if first_visible_text_at is not None:
         first_visible_text_ms = (first_visible_text_at - started_at) * 1000
         logger.info(
-            "Model first answer text "
-            "(provider=%s, model=%s, duration_ms=%.1f).",
-            provider,
-            model,
+            "Model first answer text (duration_ms=%.1f).",
             first_visible_text_ms,
         )
     else:
         first_visible_text_ms = None
     logger.info(
-        "Model completion "
-        "(provider=%s, model=%s, duration_ms=%.1f, "
-        "finish_reasons=%s, reasoning_events=%s).",
-        provider,
-        model,
+        "Model completion (duration_ms=%.1f, finish_reasons=%s, "
+        "reasoning_events=%s).",
         (finished_at - started_at) * 1000,
         ",".join(sorted(finish_reasons)) or "none",
         reasoning_events,
     )
 
     answer = "".join(answer_parts)
+    if not answer.strip() and not tool_calls:
+        logger.warning("Chat API stream completed without text content.")
     return (
         answer,
         [tool_calls[index] for index in sorted(tool_calls)],
         first_visible_text_at,
     )
-
-
-def _retry_after(error):
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return 0.0
-    value = headers.get("retry-after")
-    if value is None:
-        return 0.0
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(value)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(
-                0.0,
-                (retry_at - datetime.now(timezone.utc)).total_seconds(),
-            )
-        except (TypeError, ValueError, OverflowError):
-            return 0.0
-
-
-def _error_kind(error):
-    if isinstance(error, EmptyStreamError):
-        return "model", 0.0
-    if isinstance(error, openai.APIStatusError):
-        status = error.status_code
-        if status in {401, 403, 400, 422}:
-            return "surface", 0.0
-        if status == 429:
-            return "cap", _retry_after(error)
-        if status in {404, 408, 409, 424, 425, 529, 503}:
-            return "model", 0.0
-        if status >= 500:
-            return "provider", 0.0
-        return "surface", 0.0
-    if isinstance(error, (
-        openai.APIConnectionError,
-        openai.APITimeoutError,
-        asyncio.TimeoutError,
-    )):
-        return "provider", 0.0
-    return "surface", 0.0
-
-
-def _deduplicate(models):
-    return list(dict.fromkeys(models))
-
-
-def _legacy_attempt(client):
-    provider = "nvidia" if MODEL in {
-        STEP5_MODEL,
-        NEMOTRON_MODEL,
-    } else "munito"
-    return [(provider, MODEL, client)]
-
-
-def _attempts(client, capability=None):
-    if not isinstance(client, ModelClients):
-        return _legacy_attempt(client)
-
-    if capability == "tool":
-        munito_models = MUNITO_TOOL_MODELS
-    elif capability == "image":
-        munito_models = MUNITO_IMAGE_MODELS
-    else:
-        munito_models = MUNITO_MODELS
-
-    now = time.perf_counter()
-    attempts = [
-        ("munito", model, client.munito)
-        for model in _deduplicate(munito_models)
-        if client.munito is not None
-        and _MODEL_COOLDOWN_UNTIL.get(
-            ("munito", model),
-            0.0,
-        ) <= now
-    ]
-    if client.nvidia is not None:
-        attempts.append(("nvidia", NVIDIA_MODEL, client.nvidia))
-    return attempts
-
-
-async def _run_attempts(
-    messages,
-    client,
-    capability,
-    tools,
-    on_text_delta,
-    on_text_reset,
-    pipeline_started,
-):
-    attempts = _attempts(client, capability)
-    if not attempts:
-        raise ValueError("No inference provider is configured.")
-
-    overall_deadline = (
-        pipeline_started + REQUEST_DEADLINE_SECONDS
-    )
-    munito_deadline = (
-        overall_deadline - NVIDIA_RESERVE_SECONDS
-    )
-    last_error = None
-    fallback_reason = "primary"
-    munito_provider_wide = False
-    munito_budget_exhausted = False
-    attempted_nvidia = False
-
-    for index, (provider, model, provider_client) in enumerate(attempts):
-        if provider == "nvidia":
-            attempted_nvidia = True
-            deadline = overall_deadline
-        else:
-            if munito_provider_wide or munito_budget_exhausted:
-                continue
-            deadline = munito_deadline
-
-        now = time.perf_counter()
-        remaining = deadline - now
-        if remaining <= 0:
-            if provider == "nvidia":
-                break
-            fallback_reason = "Munito attempt budget exhausted"
-            munito_budget_exhausted = True
-            continue
-
-        try:
-            result = await asyncio.wait_for(
-                _stream_completion(
-                    messages,
-                    provider_client,
-                    model,
-                    provider,
-                    tools,
-                    on_text_delta,
-                ),
-                timeout=remaining,
-            )
-        except Exception as error:
-            last_error = error
-            kind, retry_after = _error_kind(error)
-            if kind == "surface":
-                raise
-
-            next_attempt = index + 1 < len(attempts)
-            if provider == "nvidia":
-                raise
-
-            if kind == "provider":
-                munito_provider_wide = True
-                fallback_reason = "Munito provider unavailable"
-            elif kind == "cap":
-                fallback_reason = "Munito model capped"
-                retry_remaining = munito_deadline - time.perf_counter()
-                cooldown = retry_after or MODEL_COOLDOWN_SECONDS
-                _MODEL_COOLDOWN_UNTIL[
-                    ("munito", model)
-                ] = time.perf_counter() + cooldown
-                if retry_after > 0 and retry_after <= retry_remaining:
-                    await asyncio.sleep(retry_after)
-            else:
-                fallback_reason = "Munito model unavailable"
-
-            if not next_attempt:
-                if attempted_nvidia:
-                    raise
-                continue
-
-            if on_text_reset is not None:
-                await on_text_reset()
-            continue
-
-        logger.info(
-            "Model selected "
-            "(provider=%s, model=%s, fallback_reason=%s).",
-            provider,
-            model,
-            fallback_reason,
-        )
-        return result
-
-    if last_error is not None:
-        raise last_error
-    raise ValueError("No inference attempt completed.")
 
 
 async def generate_answer(
@@ -453,34 +170,30 @@ async def generate_answer(
     on_text_delta=None,
     on_text_reset=None,
 ):
-    pipeline_started = time.perf_counter()
+    pipeline_started_at = time.perf_counter()
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
-    result = await _run_attempts(
+    answer, tool_calls, first_visible_text_at = await _stream_completion(
         messages,
         client,
-        "tool" if tool_handler is not None else None,
         tools,
         on_text_delta,
-        on_text_reset,
-        pipeline_started,
     )
-    answer, tool_calls, first_visible_text_at = result
     if not tool_calls or tool_handler is None:
         finished_at = time.perf_counter()
         if timings is not None:
             timings.update({
                 "first_visible_text_ms": (
-                    (first_visible_text_at - pipeline_started) * 1000
+                    (first_visible_text_at - pipeline_started_at) * 1000
                     if first_visible_text_at is not None
                     else None
                 ),
                 "completion_ms": (
-                    finished_at - pipeline_started
+                    finished_at - pipeline_started_at
                 ) * 1000,
             })
             logger.info(
-                "Model pipeline completion "
-                "(duration_ms=%.1f, first_answer_text_ms=%s).",
+                "Model pipeline completion (duration_ms=%.1f, "
+                "first_answer_text_ms=%s).",
                 timings["completion_ms"],
                 (
                     "%.1f" % timings["first_visible_text_ms"]
@@ -535,29 +248,24 @@ async def generate_answer(
             })
 
     followup_messages.extend(image_messages)
-    result = await _run_attempts(
+    answer, _, first_visible_text_at = await _stream_completion(
         followup_messages,
         client,
-        "image" if image_messages else "tool",
-        None,
-        on_text_delta,
-        on_text_reset,
-        pipeline_started,
+        on_text_delta=on_text_delta,
     )
-    answer, _, first_visible_text_at = result
     finished_at = time.perf_counter()
     if timings is not None:
         timings.update({
             "first_visible_text_ms": (
-                (first_visible_text_at - pipeline_started) * 1000
+                (first_visible_text_at - pipeline_started_at) * 1000
                 if first_visible_text_at is not None
                 else None
             ),
-            "completion_ms": (finished_at - pipeline_started) * 1000,
+            "completion_ms": (finished_at - pipeline_started_at) * 1000,
         })
         logger.info(
-            "Model pipeline completion "
-            "(duration_ms=%.1f, first_answer_text_ms=%s).",
+            "Model pipeline completion (duration_ms=%.1f, "
+            "first_answer_text_ms=%s).",
             timings["completion_ms"],
             (
                 "%.1f" % timings["first_visible_text_ms"]
