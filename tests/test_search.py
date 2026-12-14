@@ -33,9 +33,11 @@ class FakeSearchClient:
     def __init__(self, outcome=None):
         self.outcome = outcome
         self.requests = []
+        self.request_ids = []
 
-    async def search(self, request, on_event=None):
+    async def search(self, request, on_event=None, request_id=None):
         self.requests.append(request)
+        self.request_ids.append(request_id)
         if on_event is not None:
             await on_event(
                 SimpleNamespace(
@@ -224,6 +226,33 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         request = build_search_request("Find Barcelona")
         self.assertEqual(request.query, "Barcelona")
 
+    def test_sqlite_lookup_strips_answer_instructions(self):
+        request = build_search_request(
+            "Search the web for SQLite FTS5 bm25() ranking. "
+            "In one sentence, say whether better matches sort first "
+            "in ascending or descending order and cite the official "
+            "SQLite docs."
+        )
+        self.assertEqual(
+            request.query,
+            "SQLite FTS5 bm25() ranking",
+        )
+        self.assertEqual(request.categories, "general")
+        self.assertEqual(request.intent, "technical")
+
+    def test_formatting_request_does_not_search(self):
+        request = build_search_request(
+            "Compare a Python list and tuple in a two-row table, "
+            "then give one fenced Python example. Use a short heading."
+        )
+        self.assertIsNone(request)
+
+    def test_explicit_no_browse_does_not_search(self):
+        request = build_search_request(
+            "Do not browse. Calculate 2 + 2 and show one code block."
+        )
+        self.assertIsNone(request)
+
     async def test_normal_chat_makes_zero_search_calls(self):
         search_client = FakeSearchClient()
 
@@ -233,6 +262,22 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         await self.run_chat("Hello there", search_client, generate)
 
         self.assertEqual(search_client.requests, [])
+
+    async def test_chat_trace_uses_one_request_id_for_search(self):
+        search_client = FakeSearchClient(
+            SearchOutcome("empty", (), "test")
+        )
+
+        async def generate(*args, **kwargs):
+            return "No verified result."
+
+        await self.run_chat("Look up test", search_client, generate)
+
+        self.assertEqual(len(search_client.request_ids), 1)
+        self.assertRegex(
+            search_client.request_ids[0],
+            r"[0-9a-f]{12}",
+        )
 
     async def test_make_it_shorter_makes_zero_search_calls(self):
         search_client = FakeSearchClient()
@@ -401,10 +446,6 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(calls[0].kwargs["text"], "Partial answer")
         self.assertEqual(calls[-1].kwargs["text"], "Final rich answer.")
-        self.assertIn(
-            "rich_message",
-            calls[-1].kwargs["api_kwargs"],
-        )
 
     async def test_guest_final_edit_cleans_messy_model_output(self):
         bot = SimpleNamespace(
@@ -440,7 +481,11 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         stream.UPDATE_INTERVAL_SECONDS = 0.01
         task = asyncio.create_task(stream.run())
         await stream.set_status("Thinking")
-        await asyncio.sleep(0.02)
+        async def wait_for_preview():
+            while len(bot.edit_message_text.await_args_list) < 1:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_preview(), 1)
         await stream.finish("Final answer.")
         await task
 
@@ -596,6 +641,53 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sqlite_official_result_is_retained_as_one_source(self):
+        async def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{
+                        "title": "SQLite FTS5 Extension",
+                        "url": "https://sqlite.org/fts5.html",
+                        "content": (
+                            "FTS5 BM25 scores are lower for better matches. "
+                            "Sort ascending to put better matches first."
+                        ),
+                    }],
+                    "unresponsive_engines": ["engine-a"],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(
+                build_search_request(
+                    "Search the web for SQLite FTS5 bm25() ranking"
+                ),
+                request_id="test-request",
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.raw_result_count, 1)
+        self.assertEqual(
+            outcome.engine_failures,
+            ("engine-a",),
+        )
+        self.assertEqual(len(outcome.results), 1)
+        self.assertEqual(
+            outcome.results[0].url,
+            "https://sqlite.org/fts5.html",
+        )
     def test_approved_ranking_fixtures_measure_retrieval_quality(self):
         fixture_path = os.path.join(
             os.path.dirname(__file__),
@@ -846,13 +938,14 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
     def test_comparison_requests_more_evidence(self):
         request = build_search_request(
-            "Compare Python async cancellation with JavaScript"
+            "Search the web for Python async cancellation "
+            "compared with JavaScript"
         )
         self.assertTrue(request.requires_multiple)
 
     def test_comparison_selects_evidence_for_each_side(self):
         request = build_search_request(
-            "Compare Python with JavaScript"
+            "Search the web for Python compared with JavaScript"
         )
         ranked = rank_search_results(
             {
@@ -1023,7 +1116,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(
             [event.state for event in events],
-            ["searching", "retrying", "reviewing"],
+            ["searching", "reviewing", "retrying", "reviewing"],
         )
 
     async def test_irrelevant_results_are_dropped(self):

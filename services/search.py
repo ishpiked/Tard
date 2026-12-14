@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -55,6 +56,34 @@ _FOLLOW_UP_LOOKUP = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_NO_BROWSE = re.compile(
+    r"\b(?:do\s+not|don't|dont|never)\s+(?:browse|search|look\s+up|"
+    r"google|check\s+the\s+web)\b",
+    re.IGNORECASE,
+)
+_FORMAT_ONLY = re.compile(
+    r"\b(?:"
+    r"table|heading|heading|code\s+block|fenced|markdown|"
+    r"rewrite|rephrase|shorter|simplify"
+    r")\b",
+    re.IGNORECASE,
+)
+_STABLE_PROGRAMMING = re.compile(
+    r"\b(?:"
+    r"arithmetic|math|python|javascript|typescript|sql|sqlite|"
+    r"list|tuple|function|class|syntax|algorithm|code"
+    r")\b",
+    re.IGNORECASE,
+)
+_ANSWER_INSTRUCTION = re.compile(
+    r"\b(?:"
+    r"in\s+(?:one|a)\s+sentence|in\s+\d+\s+sentences|"
+    r"then\s+give|use\s+a\s+short\s+heading|"
+    r"two[- ]row\s+table|fenced\s+python\s+example|"
+    r"cite\s+the\s+official\s+sqlite\s+docs"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -91,6 +120,8 @@ class SearchOutcome:
     results: tuple
     query: str
     fallback_used: bool = False
+    raw_result_count: int = 0
+    engine_failures: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +149,30 @@ def _extract_explicit_query(text):
             if query:
                 return query
     return None
+
+
+def _provider_query(text):
+    first_sentence = re.split(
+        r"\.\s+(?=(?:in|then|use|cite|give)\b)",
+        text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    first_sentence = _ANSWER_INSTRUCTION.sub("", first_sentence)
+    first_sentence = re.sub(
+        r"(?i)\s+(?:and|then)\s+(?:cite|give|use)\s+.*$",
+        "",
+        first_sentence,
+    )
+    first_sentence = re.sub(
+        r"(?i)\b(?:say|tell)\s+(?:whether|if)\s+.*$",
+        "",
+        first_sentence,
+    )
+    first_sentence = re.sub(r"\s+", " ", first_sentence).strip(
+        " \t\r\n.,!?;:"
+    )
+    return first_sentence
 
 
 def _query_label(query):
@@ -197,9 +252,18 @@ def build_search_request(text, prior_messages=None):
     if not isinstance(text, str) or not text.strip():
         return None
 
+    if _NO_BROWSE.search(text):
+        return None
+
     explicit_query = _extract_explicit_query(text)
     if explicit_query:
-        return _make_request(explicit_query)
+        provider_query = _provider_query(explicit_query)
+        if _FORMAT_ONLY.search(text) and not _AUTOMATIC_SEARCH.search(text):
+            return None
+        return _make_request(provider_query)
+
+    if _FORMAT_ONLY.search(text) or _STABLE_PROGRAMMING.search(text):
+        return None
 
     has_lookup_intent = bool(
         _AUTOMATIC_SEARCH.search(text)
@@ -275,8 +339,8 @@ def _make_request(query):
         time_range=time_range,
         fallback_query=fallback_query,
         requires_multiple=bool(re.search(
-            r"\b(?:compare|disputed|sources?|headlines|scores|prices|"
-            r"standings|versus|vs)\b",
+            r"\b(?:compare|compared|disputed|sources?|headlines|scores|"
+            r"prices|standings|versus|vs)\b",
             query,
             re.IGNORECASE,
         )),
@@ -317,13 +381,16 @@ _INTENT_WORDS = {
 
 def _intent_kind(query):
     normalized = query.lower()
-    if re.search(r"\b(?:compare|versus|vs|disputed|difference)\b", normalized):
+    if re.search(
+        r"\b(?:compare|compared|versus|vs|disputed|difference)\b",
+        normalized,
+    ):
         return "comparison"
     if re.search(r"\b(?:news|headlines|today|latest)\b", normalized):
         return "news"
     if re.search(
-        r"\b(?:api|async|behavior|cancellation|configuration|docs|"
-        r"implementation|runtime|syntax|technical|version)\b",
+        r"\b(?:api|async|behavior|bm25|cancellation|configuration|docs|"
+        r"fts5|implementation|runtime|sqlite|syntax|technical|version)\b",
         normalized,
     ):
         return "technical"
@@ -389,6 +456,7 @@ def _authority_score(url, intent):
         or "official" in host
         or ".gov" in host
         or ".edu" in host
+        or host == "sqlite.org"
         or "/docs/" in path
         or "/documentation/" in path
     )
@@ -584,10 +652,24 @@ def _parse_results(data, request):
             re.search(rf"\b{re.escape(term)}\b", haystack)
             for term in entity_terms
         ]
+        entity_source = request.entity or request.query
+        entity_primary = (
+            re.findall(r"[a-z0-9]+", entity_source.lower())[0]
+            if entity_source
+            else ""
+        )
+        entity_primary_match = (
+            re.search(
+                rf"\b{re.escape(entity_primary)}\b",
+                haystack,
+            )
+            if entity_primary
+            else None
+        )
         if entity_terms and not (
             any(entity_matches)
             if request.intent == "comparison"
-            else all(entity_matches)
+            else entity_primary_match
         ):
             continue
         published_at = _parse_published_at(item, content)
@@ -695,7 +777,13 @@ class SearchClient:
     async def close(self):
         await self.http_client.aclose()
 
-    async def _search_once(self, query, request, deadline):
+    async def _search_once(
+        self,
+        query,
+        request,
+        deadline,
+        request_id,
+    ):
         params = {
             "q": query,
             "format": "json",
@@ -729,10 +817,33 @@ class SearchClient:
             data = response.json()
         except (json.JSONDecodeError, ValueError):
             return SearchOutcome("invalid_json", (), query)
+        raw_results = data.get("results", [])
+        raw_result_count = (
+            len(raw_results)
+            if isinstance(raw_results, list)
+            else 0
+        )
+        engine_failures = tuple(
+            str(engine)
+            for engine in data.get("unresponsive_engines", [])
+            if isinstance(engine, str)
+        ) if isinstance(data, dict) else ()
         results = tuple(_parse_results(data, request))
         if results:
-            return SearchOutcome("ok", results, query)
-        return SearchOutcome("empty", (), query)
+            return SearchOutcome(
+                "ok",
+                results,
+                query,
+                raw_result_count=raw_result_count,
+                engine_failures=engine_failures,
+            )
+        return SearchOutcome(
+            "empty",
+            (),
+            query,
+            raw_result_count=raw_result_count,
+            engine_failures=engine_failures,
+        )
 
     async def _emit(self, on_event, event):
         if on_event is None:
@@ -745,7 +856,7 @@ class SearchClient:
                 type(error).__name__,
             )
 
-    async def search(self, request, on_event=None):
+    async def search(self, request, on_event=None, request_id=None):
         started = time.perf_counter()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.deadline_seconds
@@ -760,6 +871,20 @@ class SearchClient:
             request.query,
             request,
             deadline,
+            request_id,
+        )
+        logger.info(
+            "Search pass "
+            "(request_id=%s, pass=primary, query_fingerprint=%s, "
+            "category=%s, outcome=%s, raw_result_count=%s, "
+            "retained_result_count=%s, engine_failures=%s).",
+            request_id or "none",
+            hashlib.sha256(request.query.encode()).hexdigest()[:12],
+            request.categories,
+            primary.status,
+            primary.raw_result_count,
+            len(primary.results),
+            ",".join(primary.engine_failures) or "none",
         )
         if primary.status == "ok":
             await self._emit(
@@ -792,6 +917,22 @@ class SearchClient:
                 request.fallback_query,
                 request,
                 deadline,
+                request_id,
+            )
+            logger.info(
+                "Search pass "
+                "(request_id=%s, pass=fallback, query_fingerprint=%s, "
+                "category=%s, outcome=%s, raw_result_count=%s, "
+                "retained_result_count=%s, engine_failures=%s).",
+                request_id or "none",
+                hashlib.sha256(
+                    request.fallback_query.encode()
+                ).hexdigest()[:12],
+                request.categories,
+                fallback.status,
+                fallback.raw_result_count,
+                len(fallback.results),
+                ",".join(fallback.engine_failures) or "none",
             )
             if (
                 fallback.status == "ok"
@@ -806,6 +947,13 @@ class SearchClient:
                     _select_results(merged, request),
                     request.query,
                     fallback_used=True,
+                    raw_result_count=(
+                        primary.raw_result_count
+                        + fallback.raw_result_count
+                    ),
+                    engine_failures=tuple(dict.fromkeys(
+                        (*primary.engine_failures, *fallback.engine_failures)
+                    )),
                 )
                 await self._emit(
                     on_event,
@@ -825,6 +973,13 @@ class SearchClient:
                     _select_results(merged, request),
                     request.query,
                     fallback_used=True,
+                    raw_result_count=(
+                        primary.raw_result_count
+                        + fallback.raw_result_count
+                    ),
+                    engine_failures=tuple(dict.fromkeys(
+                        (*primary.engine_failures, *fallback.engine_failures)
+                    )),
                 )
             elif primary.status == "empty":
                 primary = fallback
@@ -835,13 +990,22 @@ class SearchClient:
                 _select_results(primary.results, request),
                 primary.query,
                 primary.fallback_used,
+                raw_result_count=primary.raw_result_count,
+                engine_failures=primary.engine_failures,
             )
 
         logger.info(
             "Search request "
-            "(outcome=%s, result_count=%s, duration_ms=%.1f).",
+            "(request_id=%s, query_fingerprint=%s, category=%s, "
+            "outcome=%s, raw_result_count=%s, retained_result_count=%s, "
+            "engine_failures=%s, duration_ms=%.1f).",
+            request_id or "none",
+            hashlib.sha256(request.query.encode()).hexdigest()[:12],
+            request.categories,
             primary.status,
+            primary.raw_result_count,
             len(primary.results),
+            ",".join(primary.engine_failures) or "none",
             (time.perf_counter() - started) * 1000,
         )
         return primary

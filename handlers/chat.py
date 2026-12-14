@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import secrets
 import time
 
 from telegram import Update
@@ -64,6 +65,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await is_addressed(update, context):
         return
+    request_id = secrets.token_hex(6)
+    logger.info(
+        "Chat request accepted (request_id=%s).",
+        request_id,
+    )
 
     chat_started = time.perf_counter()
     lock = conversation_lock(context, update)
@@ -122,6 +128,17 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message.text,
                 prior_messages,
             )
+            logger.info(
+                "Chat search routing "
+                "(request_id=%s, route=%s, category=%s).",
+                request_id,
+                "search" if search_request is not None else "model",
+                (
+                    search_request.categories
+                    if search_request is not None
+                    else "none"
+                ),
+            )
             search_outcome = None
             if search_client is not None and search_request is not None:
                 try:
@@ -134,6 +151,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     search_outcome = await search_client.search(
                         search_request,
                         on_event=on_search_event,
+                        request_id=request_id,
                     )
                 except Exception as error:
                     logger.warning(
@@ -213,6 +231,15 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         on_text_delta=on_text_delta,
                         on_text_reset=on_text_reset,
                     )
+                    logger.info(
+                        "Chat model completion "
+                        "(request_id=%s, duration_ms=%.1f).",
+                        request_id,
+                        (
+                            time.perf_counter()
+                            - generation_started_at
+                        ) * 1000,
+                    )
                 if (
                     search_outcome is not None
                     and search_outcome.status == "ok"
@@ -235,6 +262,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             "Telegram rich draft handoff timed out."
                         )
         except Exception as error:
+            logger.error(
+                "Chat request failed "
+                "(request_id=%s, stage=handler, reason=%s).",
+                request_id,
+                type(error).__name__,
+            )
             log_generation_error(error)
             await update.message.reply_text("Something went wrong. Try again.")
             return
@@ -251,13 +284,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.bot,
             )
             logger.info(
-                "Telegram answer delivery (duration_ms=%.1f).",
+                "Telegram answer delivery "
+                "(request_id=%s, duration_ms=%.1f).",
+                request_id,
                 (time.perf_counter() - delivery_started) * 1000,
             )
             logger.info(
-                "Chat end-to-end (duration_ms=%.1f, "
+                "Chat end-to-end (request_id=%s, duration_ms=%.1f, "
                 "model_first_answer_text_ms=%s, "
                 "telegram_first_preview_sent_ms=%s).",
+                request_id,
                 (time.perf_counter() - chat_started) * 1000,
                 (
                     "%.1f" % model_timings["first_visible_text_ms"]
@@ -273,10 +309,23 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as error:
             logger.error(
-                "Telegram answer delivery failed (%s, duration_ms=%.1f).",
+                "Telegram answer delivery failed "
+                "(request_id=%s, reason=%s, duration_ms=%.1f).",
+                request_id,
                 type(error).__name__,
                 (time.perf_counter() - delivery_started) * 1000,
             )
+            try:
+                await update.message.reply_text(
+                    "I could not send the answer. Please try again."
+                )
+            except Exception as reply_error:
+                logger.error(
+                    "Telegram concise error delivery failed "
+                    "(request_id=%s, reason=%s).",
+                    request_id,
+                    type(reply_error).__name__,
+                )
             return
 
         record_turn(history, message_context, answer)
