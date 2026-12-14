@@ -29,6 +29,7 @@ from services.profile import (
 from services.search import (
     SearchOutcome,
     build_search_request,
+    citation_count,
     format_search_evidence,
     resolve_search_citations,
     search_failure_message,
@@ -244,9 +245,19 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     search_outcome is not None
                     and search_outcome.status == "ok"
                 ):
+                    cited_count = citation_count(
+                        answer,
+                        search_outcome,
+                    )
                     answer = resolve_search_citations(
                         answer,
                         search_outcome,
+                    )
+                    logger.info(
+                        "Chat citations delivered "
+                        "(request_id=%s, cited_count=%s).",
+                        request_id,
+                        cited_count,
                     )
             finally:
                 answer_started.set()

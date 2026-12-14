@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
@@ -29,10 +29,17 @@ _STOP_WORDS = {
 }
 _AUTOMATIC_SEARCH = re.compile(
     r"\b(?:"
-    r"latest|current|this\s+week|compare|disputed|versus|"
+    r"latest|current|this\s+week|"
     r"score|scores|standings|price|prices|cost|costs|"
     r"weather|forecast|exchange\s+rate|"
     r"source|sources|citation|citations|reference|references"
+    r")\b",
+    re.IGNORECASE,
+)
+_SOURCE_BACKED = re.compile(
+    r"\b(?:"
+    r"nist|official|docs?|documentation|source|sources|"
+    r"citation|citations|reference|references|exact\s+value"
     r")\b",
     re.IGNORECASE,
 )
@@ -84,6 +91,18 @@ _ANSWER_INSTRUCTION = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_FORMAT_INSTRUCTION = re.compile(
+    r"\b(?:"
+    r"put\s+(?:it|this|the\s+answer|the\s+result)\s+"
+    r"(?:in|as)\s+(?:a\s+)?(?:table|heading|code\s+block|"
+    r"fenced\s+python\s+example)"
+    r"|(?:use|give|show|return|render)\s+(?:a\s+)?"
+    r"(?:short\s+)?(?:heading|table|code\s+block)"
+    r"|in\s+(?:a\s+)?(?:two[- ]row\s+)?table"
+    r"|(?:one|a)\s+fenced\s+python\s+example"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -105,13 +124,20 @@ class SearchResult:
     source_id: str = ""
     chunks: tuple = ()
     score: float = 0.0
-    published_at: datetime | None = None
+    published_at: datetime | date | None = None
 
 
 @dataclass(frozen=True)
 class SearchChunk:
     text: str
     score: float = 0.0
+
+
+@dataclass(frozen=True)
+class SearchRanking:
+    results: tuple
+    valid_snippet_count: int
+    drop_counts: dict
 
 
 @dataclass(frozen=True)
@@ -122,6 +148,8 @@ class SearchOutcome:
     fallback_used: bool = False
     raw_result_count: int = 0
     engine_failures: tuple = ()
+    valid_snippet_count: int = 0
+    drop_counts: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +187,7 @@ def _provider_query(text):
         flags=re.IGNORECASE,
     )[0]
     first_sentence = _ANSWER_INSTRUCTION.sub("", first_sentence)
+    first_sentence = _FORMAT_INSTRUCTION.sub("", first_sentence)
     first_sentence = re.sub(
         r"(?i)\s+(?:and|then)\s+(?:cite|give|use)\s+.*$",
         "",
@@ -169,10 +198,23 @@ def _provider_query(text):
         "",
         first_sentence,
     )
+    first_sentence = re.sub(
+        r"(?i)\s+(?:and|then)\s*$",
+        "",
+        first_sentence,
+    )
     first_sentence = re.sub(r"\s+", " ", first_sentence).strip(
         " \t\r\n.,!?;:"
     )
     return first_sentence
+
+
+def _unquoted_text(text):
+    return re.sub(
+        r"[“][^”]*[”]|[‘][^’]*[’]|\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'",
+        "",
+        text,
+    )
 
 
 def _query_label(query):
@@ -252,22 +294,18 @@ def build_search_request(text, prior_messages=None):
     if not isinstance(text, str) or not text.strip():
         return None
 
-    if _NO_BROWSE.search(text):
+    if _NO_BROWSE.search(_unquoted_text(text)):
         return None
 
     explicit_query = _extract_explicit_query(text)
     if explicit_query:
         provider_query = _provider_query(explicit_query)
-        if _FORMAT_ONLY.search(text) and not _AUTOMATIC_SEARCH.search(text):
-            return None
         return _make_request(provider_query)
-
-    if _FORMAT_ONLY.search(text) or _STABLE_PROGRAMMING.search(text):
-        return None
 
     has_lookup_intent = bool(
         _AUTOMATIC_SEARCH.search(text)
         or _NEWS_CATEGORY.search(text)
+        or _SOURCE_BACKED.search(text)
     )
     if not has_lookup_intent:
         if (
@@ -303,7 +341,7 @@ def build_search_request(text, prior_messages=None):
         query = re.sub(r"(?i)\s+up$", "", query)
         return _make_request(query)
 
-    query = text.strip(" \t\r\n.,!?;:")
+    query = _provider_query(text)
     return _make_request(query)
 
 
@@ -390,7 +428,7 @@ def _intent_kind(query):
         return "news"
     if re.search(
         r"\b(?:api|async|behavior|bm25|cancellation|configuration|docs|"
-        r"fts5|implementation|runtime|sqlite|syntax|technical|version)\b",
+        r"fts5|implementation|nist|runtime|sqlite|syntax|technical|version)\b",
         normalized,
     ):
         return "technical"
@@ -416,35 +454,60 @@ def _ask_terms(query):
     return terms & _INTENT_WORDS
 
 
-def _parse_published_at(item, content):
-    value = item.get("publishedDate") or item.get("date")
-    candidates = [value] if isinstance(value, str) else []
-    candidates.extend(re.findall(
-        r"\b(?:"
-        r"\d{4}-\d{2}-\d{2}"
-        r"|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|"
-        r"May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|"
-        r"Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4}"
-        r")\b",
-        content,
-        re.IGNORECASE,
-    ))
-    for candidate in candidates:
-        if not isinstance(candidate, str):
-            continue
-        for pattern in (
-            "%Y-%m-%d",
-            "%B %d, %Y",
-            "%B %d %Y",
-            "%b %d, %Y",
-            "%b %d %Y",
-        ):
-            try:
-                parsed = datetime.strptime(candidate.strip(), pattern)
-                return parsed.replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue
+def parse_iso_publication(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    try:
+        if len(value) == 10:
+            return date.fromisoformat(value)
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is not None:
+            return parsed.astimezone(timezone.utc)
+    except ValueError:
+        pass
     return None
+
+
+def _parse_published_at(item):
+    value = item.get("publishedDate") or item.get("date")
+    return parse_iso_publication(value)
+
+
+def _normalize_engine_failures(value):
+    if not isinstance(value, list):
+        return ()
+    failures = []
+    for entry in value:
+        if isinstance(entry, str):
+            failures.append(entry)
+            continue
+        if not isinstance(entry, list) or len(entry) < 2:
+            continue
+        engine, error = entry[:2]
+        if not isinstance(engine, str) or not isinstance(error, str):
+            continue
+        safe_engine = re.sub(r"[^A-Za-z0-9_. +\-]", "", engine).strip()
+        normalized = error.lower()
+        if "timeout" in normalized or "timed out" in normalized:
+            code = "timeout"
+        elif "limit" in normalized or "rate" in normalized:
+            code = "rate_limited"
+        elif "connection" in normalized or "network" in normalized:
+            code = "network"
+        elif "parse" in normalized or "json" in normalized:
+            code = "invalid_response"
+        elif "unavailable" in normalized or "service" in normalized:
+            code = "unavailable"
+        elif "result" in normalized or "empty" in normalized:
+            code = "empty_response"
+        else:
+            code = "other"
+        if safe_engine:
+            failures.append(f"{safe_engine}:{code}")
+    return tuple(dict.fromkeys(failures))
 
 
 def _authority_score(url, intent):
@@ -475,27 +538,29 @@ def _entity_conflict(text, entity):
     if not entity:
         return False
     entity_words = set(re.findall(r"[A-Za-z0-9]+", entity.lower()))
-    candidates = re.findall(r"\b[A-Z][A-Za-z0-9]+\b", text)
-    for candidate in candidates:
-        normalized = candidate.lower()
-        if (
-            normalized not in entity_words
-            and normalized not
-            in {"the", "a", "an", "today", "new", "next"}
-        ):
-            return True
+    match = re.search(r"\b[A-Z][A-Za-z0-9]+\b", text)
+    if match is None:
+        return False
+    candidate = match.group(0).lower()
+    if candidate not in entity_words:
+        return True
     return False
 
 
 def _freshness_score(published_at, intent):
     if published_at is None:
         return 0.0
-    age_days = max(
-        0.0,
-        (
-            datetime.now(timezone.utc) - published_at
-        ).total_seconds() / 86400,
-    )
+    now = datetime.now(timezone.utc)
+    if isinstance(published_at, datetime):
+        age_days = max(
+            0.0,
+            (now - published_at).total_seconds() / 86400,
+        )
+    else:
+        age_days = max(
+            0.0,
+            (now.date() - published_at).days,
+        )
     if intent == "news":
         if age_days <= 1:
             return 1.0
@@ -617,10 +682,10 @@ def _select_results(results, request):
     return tuple(selected)
 
 
-def _parse_results(data, request):
+def _rank_results(data, request):
     raw_results = data.get("results") if isinstance(data, dict) else None
     if not isinstance(raw_results, list):
-        return []
+        return SearchRanking((), 0, {})
 
     terms = _query_terms(request.query)
     entity_terms = (
@@ -629,8 +694,18 @@ def _parse_results(data, request):
         else _query_terms(request.query) - _INTENT_WORDS
     )
     deduplicated = {}
+    valid_snippet_count = 0
+    drop_counts = {
+        "invalid_item": 0,
+        "missing_text": 0,
+        "invalid_url": 0,
+        "entity_mismatch": 0,
+        "irrelevant": 0,
+        "duplicate": 0,
+    }
     for item in raw_results:
         if not isinstance(item, dict):
+            drop_counts["invalid_item"] += 1
             continue
         title = item.get("title")
         url = item.get("url")
@@ -640,46 +715,25 @@ def _parse_results(data, request):
             url,
             content,
         )):
+            drop_counts["invalid_item"] += 1
             continue
         title = title.strip()
         url = url.strip()
         content = content.strip()
         canonical = _canonical_url(url)
-        if not title or not content or canonical is None:
+        if not title or not content:
+            drop_counts["missing_text"] += 1
             continue
+        if canonical is None:
+            drop_counts["invalid_url"] += 1
+            continue
+        valid_snippet_count += 1
         haystack = f"{title} {content}".lower()
         entity_matches = [
             re.search(rf"\b{re.escape(term)}\b", haystack)
             for term in entity_terms
         ]
-        entity_source = request.entity or request.query
-        entity_primary = (
-            re.findall(r"[a-z0-9]+", entity_source.lower())[0]
-            if entity_source
-            else ""
-        )
-        entity_primary_match = (
-            re.search(
-                rf"\b{re.escape(entity_primary)}\b",
-                haystack,
-            )
-            if entity_primary
-            else None
-        )
-        if entity_terms and not (
-            any(entity_matches)
-            if request.intent == "comparison"
-            else entity_primary_match
-        ):
-            continue
-        published_at = _parse_published_at(item, content)
-        if request.time_range == "day" and (
-            published_at is None
-            or (
-                datetime.now(timezone.utc) - published_at
-            ).total_seconds() > 86400
-        ):
-            continue
+        published_at = _parse_published_at(item)
         exact_entity = bool(entity_terms) and (
             any(entity_matches)
             if request.intent == "comparison"
@@ -694,6 +748,18 @@ def _parse_results(data, request):
             for term in terms
         )
         authority = _authority_score(url, request.intent)
+        if request.intent == "news" and item.get("category") == "news":
+            authority += 0.5
+        engines = item.get("engines")
+        if isinstance(engines, list):
+            authority += min(
+                0.5,
+                0.25 * len({
+                    engine
+                    for engine in engines
+                    if isinstance(engine, str)
+                }),
+            )
         freshness = _freshness_score(published_at, request.intent)
         score = (
             (4.0 if exact_entity else 0.0)
@@ -702,11 +768,21 @@ def _parse_results(data, request):
             + authority
             + freshness
         )
-        if _entity_conflict(
+        if score < 0.5 and not (
+            request.intent == "technical"
+            and authority >= 1.0
+        ):
+            drop_counts["irrelevant"] += 1
+            continue
+        conflict = _entity_conflict(
             f"{title} {content}",
             request.entity,
-        ):
+        )
+        if conflict and request.intent != "news":
             score -= 3.0
+            if request.intent != "comparison":
+                drop_counts["entity_mismatch"] += 1
+                continue
         result = SearchResult(
             title=title,
             url=url,
@@ -729,6 +805,7 @@ def _parse_results(data, request):
             None,
         )
         if duplicate is not None:
+            drop_counts["duplicate"] += 1
             existing = deduplicated[duplicate]
             if score > existing[0]:
                 deduplicated[duplicate] = (score, normalized, result)
@@ -740,11 +817,19 @@ def _parse_results(data, request):
         key=lambda item: item[0],
         reverse=True,
     )
-    return [item[2] for item in ranked]
+    return SearchRanking(
+        tuple(item[2] for item in ranked),
+        valid_snippet_count,
+        drop_counts,
+    )
+
+
+def _parse_results(data, request):
+    return _rank_results(data, request).results
 
 
 def rank_search_results(data, request):
-    return tuple(_parse_results(data, request))
+    return _rank_results(data, request).results
 
 
 class SearchClient:
@@ -807,8 +892,10 @@ class SearchClient:
         except httpx.RequestError:
             return SearchOutcome("http", (), query)
 
-        if response.status_code in {401, 403}:
+        if response.status_code == 401:
             return SearchOutcome("auth", (), query)
+        if response.status_code == 403:
+            return SearchOutcome("forbidden", (), query)
         if 300 <= response.status_code < 400:
             return SearchOutcome("redirect", (), query)
         if response.status_code >= 400:
@@ -817,18 +904,24 @@ class SearchClient:
             data = response.json()
         except (json.JSONDecodeError, ValueError):
             return SearchOutcome("invalid_json", (), query)
-        raw_results = data.get("results", [])
+        if not isinstance(data, dict):
+            return SearchOutcome("invalid_envelope", (), query)
+        if "results" not in data or not isinstance(
+            data.get("results"),
+            list,
+        ):
+            return SearchOutcome("invalid_envelope", (), query)
+        raw_results = data["results"]
         raw_result_count = (
             len(raw_results)
             if isinstance(raw_results, list)
             else 0
         )
-        engine_failures = tuple(
-            str(engine)
-            for engine in data.get("unresponsive_engines", [])
-            if isinstance(engine, str)
-        ) if isinstance(data, dict) else ()
-        results = tuple(_parse_results(data, request))
+        engine_failures = _normalize_engine_failures(
+            data.get("unresponsive_engines")
+        )
+        ranking = _rank_results(data, request)
+        results = ranking.results
         if results:
             return SearchOutcome(
                 "ok",
@@ -836,6 +929,8 @@ class SearchClient:
                 query,
                 raw_result_count=raw_result_count,
                 engine_failures=engine_failures,
+                valid_snippet_count=ranking.valid_snippet_count,
+                drop_counts=ranking.drop_counts,
             )
         return SearchOutcome(
             "empty",
@@ -843,6 +938,8 @@ class SearchClient:
             query,
             raw_result_count=raw_result_count,
             engine_failures=engine_failures,
+            valid_snippet_count=ranking.valid_snippet_count,
+            drop_counts=ranking.drop_counts,
         )
 
     async def _emit(self, on_event, event):
@@ -877,13 +974,16 @@ class SearchClient:
             "Search pass "
             "(request_id=%s, pass=primary, query_fingerprint=%s, "
             "category=%s, outcome=%s, raw_result_count=%s, "
-            "retained_result_count=%s, engine_failures=%s).",
+            "valid_snippet_count=%s, retained_result_count=%s, "
+            "drop_counts=%s, engine_failures=%s).",
             request_id or "none",
             hashlib.sha256(request.query.encode()).hexdigest()[:12],
             request.categories,
             primary.status,
             primary.raw_result_count,
+            primary.valid_snippet_count,
             len(primary.results),
+            primary.drop_counts or {},
             ",".join(primary.engine_failures) or "none",
         )
         if primary.status == "ok":
@@ -923,7 +1023,8 @@ class SearchClient:
                 "Search pass "
                 "(request_id=%s, pass=fallback, query_fingerprint=%s, "
                 "category=%s, outcome=%s, raw_result_count=%s, "
-                "retained_result_count=%s, engine_failures=%s).",
+                "valid_snippet_count=%s, retained_result_count=%s, "
+                "drop_counts=%s, engine_failures=%s).",
                 request_id or "none",
                 hashlib.sha256(
                     request.fallback_query.encode()
@@ -931,7 +1032,9 @@ class SearchClient:
                 request.categories,
                 fallback.status,
                 fallback.raw_result_count,
+                fallback.valid_snippet_count,
                 len(fallback.results),
+                fallback.drop_counts or {},
                 ",".join(fallback.engine_failures) or "none",
             )
             if (
@@ -954,6 +1057,24 @@ class SearchClient:
                     engine_failures=tuple(dict.fromkeys(
                         (*primary.engine_failures, *fallback.engine_failures)
                     )),
+                    valid_snippet_count=(
+                        primary.valid_snippet_count
+                        + fallback.valid_snippet_count
+                    ),
+                    drop_counts={
+                        reason: (
+                            (primary.drop_counts or {}).get(reason, 0)
+                            + (fallback.drop_counts or {}).get(reason, 0)
+                        )
+                        for reason in {
+                            "invalid_item",
+                            "missing_text",
+                            "invalid_url",
+                            "entity_mismatch",
+                            "irrelevant",
+                            "duplicate",
+                        }
+                    },
                 )
                 await self._emit(
                     on_event,
@@ -980,6 +1101,24 @@ class SearchClient:
                     engine_failures=tuple(dict.fromkeys(
                         (*primary.engine_failures, *fallback.engine_failures)
                     )),
+                    valid_snippet_count=(
+                        primary.valid_snippet_count
+                        + fallback.valid_snippet_count
+                    ),
+                    drop_counts={
+                        reason: (
+                            (primary.drop_counts or {}).get(reason, 0)
+                            + (fallback.drop_counts or {}).get(reason, 0)
+                        )
+                        for reason in {
+                            "invalid_item",
+                            "missing_text",
+                            "invalid_url",
+                            "entity_mismatch",
+                            "irrelevant",
+                            "duplicate",
+                        }
+                    },
                 )
             elif primary.status == "empty":
                 primary = fallback
@@ -992,12 +1131,15 @@ class SearchClient:
                 primary.fallback_used,
                 raw_result_count=primary.raw_result_count,
                 engine_failures=primary.engine_failures,
+                valid_snippet_count=primary.valid_snippet_count,
+                drop_counts=primary.drop_counts,
             )
 
         logger.info(
             "Search request "
             "(request_id=%s, query_fingerprint=%s, category=%s, "
             "outcome=%s, raw_result_count=%s, retained_result_count=%s, "
+            "valid_snippet_count=%s, drop_counts=%s, "
             "engine_failures=%s, duration_ms=%.1f).",
             request_id or "none",
             hashlib.sha256(request.query.encode()).hexdigest()[:12],
@@ -1005,6 +1147,8 @@ class SearchClient:
             primary.status,
             primary.raw_result_count,
             len(primary.results),
+            primary.valid_snippet_count,
+            primary.drop_counts or {},
             ",".join(primary.engine_failures) or "none",
             (time.perf_counter() - started) * 1000,
         )
@@ -1051,6 +1195,18 @@ def format_search_evidence(outcome):
             f"[{source_id}] {result.title}",
             f"URL: {result.url}",
         ])
+        if isinstance(result.published_at, datetime):
+            lines.append(
+                "Published: "
+                f"{result.published_at.isoformat()} UTC"
+            )
+        elif isinstance(result.published_at, date):
+            lines.append(
+                "Published date: "
+                f"{result.published_at.isoformat()} (date only)"
+            )
+        else:
+            lines.append("Published date: unknown")
         for chunk in chunks:
             lines.append(f"Excerpt: {chunk.text}")
     return "\n".join(lines)
@@ -1072,12 +1228,28 @@ def resolve_search_citations(answer, outcome):
     )
 
 
+def citation_count(answer, outcome):
+    if outcome.status != "ok":
+        return 0
+    valid_ids = {
+        result.source_id or str(index)
+        for index, result in enumerate(outcome.results, 1)
+    }
+    return len({
+        match.group(1)
+        for match in re.finditer(r"\[(\d+)\]", answer)
+        if match.group(1) in valid_ids
+    })
+
+
 def search_failure_message(outcome):
     reason = {
         "auth": "the search service rejected authentication",
         "timeout": "the live search timed out",
         "empty": "the live search returned no usable results",
         "invalid_json": "the search service returned invalid data",
+        "invalid_envelope": "the search service returned an invalid response",
+        "forbidden": "the search service rejected the request",
         "redirect": "the search service redirected unexpectedly",
         "http": "the search service was unavailable",
     }.get(outcome.status, "the live search failed")

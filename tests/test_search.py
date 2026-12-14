@@ -4,6 +4,7 @@ import os
 import re
 import time
 import unittest
+from datetime import date, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -21,6 +22,7 @@ from services.search import (
     SearchRequest,
     SearchResult,
     build_search_request,
+    parse_iso_publication,
     format_search_evidence,
     rank_search_results,
     resolve_search_citations,
@@ -641,6 +643,94 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_engine_error_shape_is_normalized(self):
+        async def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [],
+                    "unresponsive_engines": [
+                        ["duckduckgo", "timeout"],
+                        ["google cse", "other arbitrary text"],
+                    ],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(
+                SearchRequest("test", fallback_query=None)
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "empty")
+        self.assertEqual(
+            outcome.engine_failures,
+            ("duckduckgo:timeout", "google cse:other"),
+        )
+
+    async def test_invalid_envelope_is_separate_from_valid_empty(self):
+        async def handler(request):
+            return httpx.Response(200, json={"unexpected": []})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(
+                SearchRequest("test", fallback_query=None)
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "invalid_envelope")
+
+    async def test_forbidden_is_separate_from_bad_auth(self):
+        async def handler(request):
+            return httpx.Response(403)
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(
+                SearchRequest("test", fallback_query=None)
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "forbidden")
+
+    def test_iso_publication_keeps_date_precision(self):
+        timestamp = parse_iso_publication(
+            "2026-12-14T10:30:00-05:00"
+        )
+        date_only = parse_iso_publication("2026-12-14")
+        self.assertEqual(timestamp.tzinfo, timezone.utc)
+        self.assertEqual(timestamp.hour, 15)
+        self.assertEqual(date_only, date(2026, 12, 14))
+        self.assertIsNone(parse_iso_publication("not a date"))
     async def test_sqlite_official_result_is_retained_as_one_source(self):
         async def handler(request):
             return httpx.Response(
@@ -688,6 +778,51 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             outcome.results[0].url,
             "https://sqlite.org/fts5.html",
         )
+
+    async def test_drop_counts_distinguish_invalid_and_irrelevant_rows(self):
+        async def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "missing",
+                            "url": "not a url",
+                            "content": "missing",
+                        },
+                        {
+                            "title": "unrelated",
+                            "url": "https://example.test/unrelated",
+                            "content": "nothing about the requested subject.",
+                        },
+                    ],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(
+                SearchRequest(
+                    "exact runtime limit",
+                    fallback_query=None,
+                )
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "empty")
+        self.assertEqual(outcome.raw_result_count, 2)
+        self.assertEqual(outcome.valid_snippet_count, 1)
+        self.assertEqual(outcome.drop_counts["invalid_url"], 1)
+        self.assertEqual(outcome.drop_counts["irrelevant"], 1)
     def test_approved_ranking_fixtures_measure_retrieval_quality(self):
         fixture_path = os.path.join(
             os.path.dirname(__file__),
@@ -1116,7 +1251,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(
             [event.state for event in events],
-            ["searching", "reviewing", "retrying", "reviewing"],
+            ["searching", "retrying", "reviewing"],
         )
 
     async def test_irrelevant_results_are_dropped(self):
