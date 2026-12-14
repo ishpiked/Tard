@@ -492,35 +492,55 @@ class RichMessageDraft:
 
 def format_search_progress(event):
     if event.state == "searching":
-        label = event.query_label
-        return "Searching the web" + (
-            f"\n{label}" if label else ""
-        )
+        return "Searching the web"
     if event.state == "reviewing":
         text = f"Reviewing {event.result_count} result"
         if event.result_count != 1:
             text += "s"
-        if event.domains:
-            text += "\n" + ", ".join(event.domains)
+        domains = [
+            domain
+            for domain in (
+                _safe_progress_domain(value)
+                for value in event.domains
+            )
+            if domain
+        ][:3]
+        if domains:
+            text += "\n" + ", ".join(domains)
         return text
     if event.state == "retrying":
         return "Trying a broader query"
     if event.state == "opening":
+        domain = _safe_progress_domain(event.domain)
         return (
             "Opening"
-            + (f": {event.domain}" if event.domain else "")
+            + (f": {domain}" if domain else "")
         )
     if event.state == "read":
+        domain = _safe_progress_domain(event.domain)
         return (
             "Read"
-            + (f": {event.domain}" if event.domain else "")
+            + (f": {domain}" if domain else "")
         )
     if event.state == "unavailable":
+        domain = _safe_progress_domain(event.domain)
         return (
             "Unavailable"
-            + (f": {event.domain}" if event.domain else "")
+            + (f": {domain}" if domain else "")
         )
     return ""
+
+
+def _safe_progress_domain(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        domain = value.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return ""
+    if not re.fullmatch(r"[a-z0-9.-]{1,253}", domain):
+        return ""
+    return domain
 
 
 async def reply_answer(

@@ -36,7 +36,6 @@ from services.search import (
     SearchResult,
     SearchChunk,
     ResearchKind,
-    build_search_request,
     build_research_plan,
     format_search_evidence,
     resolve_search_citations,
@@ -322,16 +321,29 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     search_client = context.application.bot_data.get("search_client")
     reader_client = context.application.bot_data.get("reader_client")
     research_plan = build_research_plan(request_text)
-    search_request = (
-        research_plan.search_request
-        if research_plan.kind is ResearchKind.SEARCH
-        else None
-    )
+    search_request = research_plan.search_request
     search_outcome = None
     edit_stream = None
     edit_task = None
     sent_guest = None
     guest_edit_attempted = GUEST_STREAM_EDIT_ENABLED
+
+    if research_plan.kind is ResearchKind.CLARIFY:
+        search_outcome = SearchOutcome(
+            "clarify",
+            (),
+            research_plan.clarification or "",
+        )
+
+    if (
+        research_plan.kind is ResearchKind.READ_URL
+        and reader_client is None
+    ):
+        search_outcome = SearchOutcome(
+            "reader_disabled",
+            (),
+            research_plan.url or "",
+        )
 
     if GUEST_STREAM_EDIT_ENABLED:
         try:
@@ -366,7 +378,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reader_outcome = await reader_client.read(
                 research_plan.url
             )
-            if reader_outcome.status == "ok":
+            if (
+                reader_outcome.status == "ok"
+                and reader_outcome.result is not None
+            ):
                 result = reader_outcome.result
                 search_outcome = SearchOutcome(
                     "ok",
@@ -376,15 +391,19 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             url=result.url,
                             content=result.content,
                             chunks=(SearchChunk(result.content),),
+                            kind=result.evidence_kind,
+                            publisher=result.publisher,
+                            retrieved_at=result.retrieved_at,
+                            published_at=result.published_at,
                         ),
                     ),
                     result.url,
                 )
             else:
                 search_outcome = SearchOutcome(
-                    "reader",
+                    reader_outcome.status,
                     (),
-                    research_plan.url,
+                    research_plan.url or "",
                 )
         except Exception as error:
             logger.warning(
@@ -392,9 +411,9 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 type(error).__name__,
             )
             search_outcome = SearchOutcome(
-                "reader",
+                "unavailable",
                 (),
-                research_plan.url,
+                research_plan.url or "",
             )
     elif search_client is not None and search_request is not None:
         try:

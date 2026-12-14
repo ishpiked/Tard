@@ -31,7 +31,6 @@ from services.search import (
     SearchResult,
     SearchChunk,
     ResearchKind,
-    build_search_request,
     build_research_plan,
     citation_count,
     format_search_evidence,
@@ -133,24 +132,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message.text,
                 prior_messages,
             )
-            search_request = (
-                research_plan.search_request
-                if research_plan.kind is ResearchKind.SEARCH
-                else None
-            )
+            search_request = research_plan.search_request
             logger.info(
                 "Chat search routing "
                 "(request_id=%s, route=%s, category=%s).",
                 request_id,
-                (
-                    "search"
-                    if research_plan.kind is ResearchKind.SEARCH
-                    else (
-                        "read_url"
-                        if research_plan.kind is ResearchKind.READ_URL
-                        else "model"
-                    )
-                ),
+                research_plan.kind.value,
                 (
                     search_request.categories
                     if search_request is not None
@@ -161,6 +148,26 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reader_client = context.application.bot_data.get(
                 "reader_client"
             )
+            if research_plan.kind is ResearchKind.CLARIFY:
+                search_outcome = SearchOutcome(
+                    "clarify",
+                    (),
+                    research_plan.clarification or "",
+                )
+                answer = (
+                    research_plan.clarification
+                    or "I need one detail before I can check that."
+                )
+            if (
+                research_plan.kind is ResearchKind.READ_URL
+                and reader_client is None
+            ):
+                search_outcome = SearchOutcome(
+                    "reader_disabled",
+                    (),
+                    research_plan.url or "",
+                )
+                answer = search_failure_message(search_outcome)
             if (
                 reader_client is not None
                 and research_plan.kind is ResearchKind.READ_URL
@@ -176,7 +183,10 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         research_plan.url,
                         on_event=on_reader_event,
                     )
-                    if reader_outcome.status == "ok":
+                    if (
+                        reader_outcome.status == "ok"
+                        and reader_outcome.result is not None
+                    ):
                         result = reader_outcome.result
                         search_outcome = SearchOutcome(
                             "ok",
@@ -188,34 +198,32 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                     chunks=(
                                         SearchChunk(result.content),
                                     ),
+                                    kind=result.evidence_kind,
+                                    publisher=result.publisher,
+                                    retrieved_at=result.retrieved_at,
+                                    published_at=result.published_at,
                                 ),
                             ),
                             result.url,
                         )
                     else:
                         search_outcome = SearchOutcome(
-                            "reader",
+                            reader_outcome.status,
                             (),
-                            research_plan.url,
+                            research_plan.url or "",
                         )
-                        answer = (
-                            "I could not read that page. "
-                            "The page was unavailable or not readable."
-                        )
+                        answer = search_failure_message(search_outcome)
                 except Exception as error:
                     logger.warning(
                         "Reader request failed (%s).",
                         type(error).__name__,
                     )
                     search_outcome = SearchOutcome(
-                        "reader",
+                        "unavailable",
                         (),
-                        research_plan.url,
+                        research_plan.url or "",
                     )
-                    answer = (
-                        "I could not read that page. "
-                        "The page was unavailable or not readable."
-                    )
+                    answer = search_failure_message(search_outcome)
             elif search_client is not None and search_request is not None:
                 try:
                     async def on_search_event(event):

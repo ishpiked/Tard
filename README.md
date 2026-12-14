@@ -34,6 +34,8 @@ context when available, and Telegram rich messages.
 - A Munito API key with access to the configured models
 - An optional NVIDIA API key for final fallback
 - A TardXNG API key for live web search
+- On-demand page reading is disabled by default until a reviewed fetch
+  service is connected
 - Guest Mode enabled in BotFather if you want to handle Guest Mode updates
 
 Dependencies are pinned in [`requirements.txt`](requirements.txt).
@@ -124,6 +126,14 @@ requests use the bearer key, never include it in the URL, and do not follow
 redirects with the bearer token. Search results are untrusted evidence and
 are cited only when they are supplied for the current request.
 
+Direct URL reading is controlled by `READER_ENABLED` and defaults to `false`.
+This checkout has no reviewed fetch adapter wired to the bot. Setting the flag
+to `true` without one fails closed at startup; the bot never falls back to a
+generic HTTP client for user supplied URLs. A production adapter must enforce
+public egress against the actual destination on every connection and redirect,
+and must handle robots policy, response limits, and cancellation before the
+feature can be enabled.
+
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final
 answer. Guest Mode keeps its existing final-only reply by default.
@@ -209,9 +219,11 @@ runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
+services/layouts.py     Typed, fixture-tested research result layouts
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
+services/reader.py      Reviewed-fetcher interface and bounded extraction
 services/search.py     Bounded TardXNG search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
 ```

@@ -1,44 +1,70 @@
 import asyncio
 import ipaddress
-import socket
-from dataclasses import dataclass
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+import inspect
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from enum import Enum
+from typing import Literal, Protocol
+from urllib.parse import urlsplit
 
-import httpx
+from config.settings import READER_DEADLINE_SECONDS, READER_ENABLED
 
-from config.settings import SEARCH_DEADLINE_SECONDS
+logger = logging.getLogger(__name__)
+
+MAX_PAGE_BYTES = 2 * 1024 * 1024
+MAX_EXTRACTED_CHARS = 24000
+_INTERSTITIAL_TEXT = re.compile(
+    r"\b(?:access denied|captcha|cookie consent|enable javascript|"
+    r"verify you are human|checking your browser)\b",
+    re.IGNORECASE,
+)
+_THREAD_PATH = re.compile(r"/(?:thread|status|posts?)/", re.IGNORECASE)
+_DOCS_PATH = re.compile(
+    r"/(?:api|docs?|documentation|manual|reference|guide)(?:/|$)",
+    re.IGNORECASE,
+)
+_DOCS_HOST = re.compile(r"^(?:docs?|developer|manual)\.", re.IGNORECASE)
 
 
-_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-_MAX_REDIRECTS = 5
-_IGNORED_TAGS = {
-    "aside",
-    "footer",
-    "form",
-    "head",
-    "header",
-    "nav",
-    "script",
-    "style",
-    "svg",
-    "template",
-}
-_BLOCK_TAGS = {
-    "blockquote",
-    "br",
-    "div",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "li",
-    "p",
-    "pre",
-    "section",
-}
+class PageKind(str, Enum):
+    ARTICLE = "article"
+    DOCUMENTATION = "documentation"
+    THREAD = "thread"
+    HOMEPAGE = "homepage"
+    INTERSTITIAL = "interstitial"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Page:
+    final_url: str
+    body: bytes
+    status_code: int = 200
+    content_type: str = "text/html"
+    retrieved_at: datetime = field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class ReviewedFetcher(Protocol):
+    async def __call__(self, url: str, *, deadline: float) -> Page:
+        """Fetch using enforced per-connection public egress and redirect checks."""
+        ...
+
+
+class FetchFailure(Exception):
+    def __init__(self, status):
+        if status not in {
+            "blocked",
+            "http",
+            "timeout",
+            "unavailable",
+        }:
+            raise ValueError("Unsupported reviewed-fetcher failure status.")
+        self.status = status
+        super().__init__(status)
 
 
 @dataclass(frozen=True)
@@ -52,6 +78,21 @@ class ReaderResult:
     title: str
     url: str
     content: str
+    publisher: str
+    kind: PageKind
+    retrieved_at: datetime
+    published_at: date | datetime | None = None
+    partial: bool = False
+
+    @property
+    def evidence_kind(self) -> Literal["page", "partial"]:
+        if self.partial or self.kind in {
+            PageKind.THREAD,
+            PageKind.HOMEPAGE,
+            PageKind.UNKNOWN,
+        }:
+            return "partial"
+        return "page"
 
 
 @dataclass(frozen=True)
@@ -60,62 +101,14 @@ class ReaderOutcome:
     result: ReaderResult | None = None
 
 
-class _BodyParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.title_parts = []
-        self.body_parts = []
-        self._ignored_depth = 0
-        self._in_title = False
-
-    def handle_starttag(self, tag, attrs):
-        del attrs
-        if tag in _IGNORED_TAGS:
-            self._ignored_depth += 1
-        if tag == "title":
-            self._in_title = True
-        if not self._ignored_depth and tag in _BLOCK_TAGS:
-            self.body_parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in _IGNORED_TAGS and self._ignored_depth:
-            self._ignored_depth -= 1
-        if tag == "title":
-            self._in_title = False
-        if not self._ignored_depth and tag in _BLOCK_TAGS:
-            self.body_parts.append("\n")
-
-    def handle_data(self, data):
-        if self._in_title:
-            self.title_parts.append(data)
-        if not self._ignored_depth:
-            self.body_parts.append(data)
-
-
-def extract_body(document):
-    if not isinstance(document, str) or not document:
-        return None
-    parser = _BodyParser()
-    parser.feed(document)
-    text = " ".join("".join(parser.body_parts).split())
-    return text or None
-
-
-def _is_public_address(hostname):
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        return True
-    return address.is_global
-
-
 def validate_public_url(url):
+    """Validate URL syntax only; this does not authorize or resolve a fetch."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         return None
     try:
-        parsed = urlsplit(url)
+        parsed = urlsplit(url.strip())
         hostname = parsed.hostname
-        port = parsed.port
+        parsed.port
     except ValueError:
         return None
     if (
@@ -131,147 +124,266 @@ def validate_public_url(url):
         not hostname
         or hostname == "localhost"
         or hostname.endswith((".localhost", ".local", ".internal"))
-        or not _is_public_address(hostname)
     ):
         return None
-    if port is not None and not 1 <= port <= 65535:
-        return None
     try:
-        hostname.encode("idna")
-    except UnicodeError:
-        return None
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            hostname.encode("idna")
+        except UnicodeError:
+            return None
+    else:
+        if not address.is_global:
+            return None
     return parsed
 
 
-async def _resolve_public_host(hostname, port):
-    try:
-        addresses = await asyncio.wait_for(
-            asyncio.get_running_loop().getaddrinfo(
-                hostname,
-                port,
-                type=socket.SOCK_STREAM,
-            ),
-            timeout=3,
-        )
-    except (asyncio.TimeoutError, OSError):
-        return False
-    resolved = {
-        address[4][0]
-        for address in addresses
-        if address and len(address) > 4 and address[4]
-    }
-    return bool(resolved) and all(
-        _is_public_address(address) for address in resolved
+def extract_body(page):
+    if not isinstance(page, Page) or not page.body:
+        return None
+    from trafilatura import extract
+
+    return extract(
+        page.body,
+        url=page.final_url,
+        favor_precision=True,
+        include_comments=False,
+        include_tables=True,
+        include_formatting=True,
+        output_format="markdown",
     )
+
+
+def _extract_metadata(page):
+    from trafilatura.metadata import extract_metadata
+
+    metadata = extract_metadata(
+        page.body,
+        default_url=page.final_url,
+        extensive=False,
+    )
+    title = metadata.title.strip() if metadata.title else ""
+    publisher = metadata.sitename.strip() if metadata.sitename else ""
+    published_at = _parse_publication(metadata.date)
+    return title, publisher, published_at
+
+
+def _parse_publication(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return date.fromisoformat(value)
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _classify_page(page, content, title, published_at):
+    parsed = urlsplit(page.final_url)
+    hostname = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    if _INTERSTITIAL_TEXT.search(f"{title} {content[:4000]}"):
+        return PageKind.INTERSTITIAL
+    if _THREAD_PATH.search(path):
+        return PageKind.THREAD
+    if _DOCS_HOST.search(hostname) or _DOCS_PATH.search(path):
+        return PageKind.DOCUMENTATION
+    if path == "/" and published_at is None and len(content) < 4000:
+        return PageKind.HOMEPAGE
+    if published_at is not None or title:
+        return PageKind.ARTICLE
+    return PageKind.UNKNOWN
 
 
 class ReaderClient:
     def __init__(
         self,
-        http_client=None,
-        deadline_seconds=SEARCH_DEADLINE_SECONDS,
+        fetcher: ReviewedFetcher,
+        deadline_seconds=READER_DEADLINE_SECONDS,
+        extractor=extract_body,
     ):
+        if fetcher is None:
+            raise ValueError("A reviewed fetcher is required.")
+        self.fetcher = fetcher
         self.deadline_seconds = deadline_seconds
-        self.http_client = http_client or httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=httpx.Timeout(deadline_seconds, connect=10),
-        )
+        self.extractor = extractor
 
     async def close(self):
-        await self.http_client.aclose()
+        close = getattr(self.fetcher, "close", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def _emit(self, on_event, event):
+        if on_event is None:
+            return
+        try:
+            await on_event(event)
+        except Exception as error:
+            logger.warning(
+                "Reader progress callback failed (%s).",
+                type(error).__name__,
+            )
 
     async def read(self, url, on_event=None):
         parsed = validate_public_url(url)
         if parsed is None:
             return ReaderOutcome("invalid_url")
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.deadline_seconds
-        try:
-            return await asyncio.wait_for(
-                self._read(url.strip(), parsed, on_event, deadline),
-                timeout=self.deadline_seconds,
-            )
-        except (asyncio.TimeoutError, httpx.TimeoutException):
-            return ReaderOutcome("timeout")
-        except httpx.RequestError:
-            return ReaderOutcome("http")
-
-    async def _read(self, url, parsed, on_event, deadline):
         hostname = parsed.hostname
         if hostname is None:
             return ReaderOutcome("invalid_url")
-        if on_event is not None:
-            await on_event(ReaderProgress("opening", hostname))
 
-        for redirect_count in range(_MAX_REDIRECTS + 1):
-            current_url = urlsplit(url)
-            port = current_url.port or (
-                443 if current_url.scheme == "https" else 80
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.deadline_seconds
+        await self._emit(
+            on_event,
+            ReaderProgress("opening", hostname),
+        )
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return await self._unavailable(
+                on_event,
+                hostname,
+                "timeout",
             )
-            if not await _resolve_public_host(hostname, port):
-                return ReaderOutcome("invalid_url")
-
-            timeout = max(
-                0.01,
-                deadline - asyncio.get_running_loop().time(),
+        try:
+            page = await asyncio.wait_for(
+                self.fetcher(url.strip(), deadline=deadline),
+                timeout=remaining,
             )
-            async with self.http_client.stream(
-                "GET",
-                url,
-                headers={"User-Agent": "TardBot/1.0"},
-                timeout=timeout,
-            ) as response:
-                if 300 <= response.status_code < 400:
-                    location = response.headers.get("location")
-                    if not location or redirect_count == _MAX_REDIRECTS:
-                        return ReaderOutcome("redirect")
-                    url = urljoin(url, location)
-                    parsed = validate_public_url(url)
-                    if parsed is None:
-                        return ReaderOutcome("redirect")
-                    hostname = parsed.hostname
-                    if hostname is None:
-                        return ReaderOutcome("redirect")
-                    continue
-                if response.status_code >= 400:
-                    return ReaderOutcome("http")
+        except asyncio.TimeoutError:
+            return await self._unavailable(on_event, hostname, "timeout")
+        except FetchFailure as error:
+            return await self._unavailable(
+                on_event,
+                hostname,
+                error.status,
+            )
 
-                content_type = response.headers.get("content-type", "")
-                if "text/html" not in content_type.lower():
-                    return ReaderOutcome("unreadable")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > _MAX_RESPONSE_BYTES:
-                        return ReaderOutcome("too_large")
-                try:
-                    document = bytes(body).decode(
-                        response.encoding or "utf-8",
-                        errors="replace",
-                    )
-                except LookupError:
-                    document = bytes(body).decode(
-                        "utf-8",
-                        errors="replace",
-                    )
-                content = extract_body(document)
-                if not content:
-                    return ReaderOutcome("empty")
-                parser = _BodyParser()
-                parser.feed(document)
-                title = " ".join("".join(parser.title_parts).split())
-                if not title:
-                    title = hostname
-                if on_event is not None:
-                    await on_event(ReaderProgress("read", hostname))
-                return ReaderOutcome(
-                    "ok",
-                    ReaderResult(title, str(response.url), content),
+        page_result = self._validate_page(page)
+        if isinstance(page_result, str):
+            return await self._unavailable(
+                on_event,
+                hostname,
+                page_result,
+            )
+
+        try:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return await self._unavailable(
+                    on_event,
+                    hostname,
+                    "timeout",
                 )
+            content = await asyncio.wait_for(
+                asyncio.to_thread(self.extractor, page),
+                timeout=remaining,
+            )
+            if not isinstance(content, str) or not content.strip():
+                return await self._unavailable(
+                    on_event,
+                    hostname,
+                    "empty",
+                )
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return await self._unavailable(
+                    on_event,
+                    hostname,
+                    "timeout",
+                )
+            title, publisher, published_at = await asyncio.wait_for(
+                asyncio.to_thread(_extract_metadata, page),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            return await self._unavailable(on_event, hostname, "timeout")
+        except (LookupError, ValueError, UnicodeError):
+            return await self._unavailable(
+                on_event,
+                hostname,
+                "unreadable",
+            )
 
-        return ReaderOutcome("redirect")
+        final_host = urlsplit(page.final_url).hostname or hostname
+        title = title or final_host
+        publisher = publisher or final_host
+        kind = _classify_page(page, content, title, published_at)
+        if kind is PageKind.INTERSTITIAL:
+            return await self._unavailable(
+                on_event,
+                hostname,
+                "unreadable",
+            )
+        content = content.strip()
+        partial = len(content) > MAX_EXTRACTED_CHARS
+        if partial:
+            content = content[:MAX_EXTRACTED_CHARS]
+            content = content.rsplit("\n", 1)[0].rstrip() or content
+        result = ReaderResult(
+            title=title,
+            url=page.final_url,
+            content=content,
+            publisher=publisher,
+            kind=kind,
+            retrieved_at=page.retrieved_at,
+            published_at=published_at,
+            partial=partial,
+        )
+        await self._emit(
+            on_event,
+            ReaderProgress("read", final_host),
+        )
+        return ReaderOutcome("ok", result)
+
+    def _validate_page(self, page):
+        if not isinstance(page, Page):
+            return "unreadable"
+        if page.status_code != 200:
+            return "http"
+        if not isinstance(page.body, bytes):
+            return "unreadable"
+        if (
+            not isinstance(page.retrieved_at, datetime)
+            or page.retrieved_at.utcoffset() is None
+        ):
+            return "unreadable"
+        if len(page.body) > MAX_PAGE_BYTES:
+            return "too_large"
+        if not page.body:
+            return "empty"
+        if not isinstance(page.content_type, str):
+            return "unreadable"
+        content_type = page.content_type.split(";", 1)[0].strip().lower()
+        if content_type not in {"text/html", "application/xhtml+xml"}:
+            return "unreadable"
+        if validate_public_url(page.final_url) is None:
+            return "blocked"
+        return page
+
+    async def _unavailable(self, on_event, hostname, status):
+        await self._emit(
+            on_event,
+            ReaderProgress("unavailable", hostname),
+        )
+        return ReaderOutcome(status)
 
 
-def create_reader_client():
-    return ReaderClient()
+def create_reader_client(fetcher=None):
+    if not READER_ENABLED:
+        return None
+    if fetcher is None:
+        raise RuntimeError(
+            "READER_ENABLED requires a configured reviewed fetcher."
+        )
+    return ReaderClient(fetcher)
