@@ -33,7 +33,11 @@ from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool
 from services.search import (
     SearchOutcome,
+    SearchResult,
+    SearchChunk,
+    ResearchKind,
     build_search_request,
+    build_research_plan,
     format_search_evidence,
     resolve_search_citations,
     search_failure_message,
@@ -316,7 +320,13 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     search_client = context.application.bot_data.get("search_client")
-    search_request = build_search_request(request_text)
+    reader_client = context.application.bot_data.get("reader_client")
+    research_plan = build_research_plan(request_text)
+    search_request = (
+        research_plan.search_request
+        if research_plan.kind is ResearchKind.SEARCH
+        else None
+    )
     search_outcome = None
     edit_stream = None
     edit_task = None
@@ -348,7 +358,45 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             edit_task = asyncio.create_task(edit_stream.run())
 
-    if search_client is not None and search_request is not None:
+    if (
+        reader_client is not None
+        and research_plan.kind is ResearchKind.READ_URL
+    ):
+        try:
+            reader_outcome = await reader_client.read(
+                research_plan.url
+            )
+            if reader_outcome.status == "ok":
+                result = reader_outcome.result
+                search_outcome = SearchOutcome(
+                    "ok",
+                    (
+                        SearchResult(
+                            title=result.title,
+                            url=result.url,
+                            content=result.content,
+                            chunks=(SearchChunk(result.content),),
+                        ),
+                    ),
+                    result.url,
+                )
+            else:
+                search_outcome = SearchOutcome(
+                    "reader",
+                    (),
+                    research_plan.url,
+                )
+        except Exception as error:
+            logger.warning(
+                "Guest reader request failed (%s).",
+                type(error).__name__,
+            )
+            search_outcome = SearchOutcome(
+                "reader",
+                (),
+                research_plan.url,
+            )
+    elif search_client is not None and search_request is not None:
         try:
             async def on_search_event(event):
                 if edit_stream is not None:

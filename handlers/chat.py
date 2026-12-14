@@ -28,7 +28,11 @@ from services.profile import (
 )
 from services.search import (
     SearchOutcome,
+    SearchResult,
+    SearchChunk,
+    ResearchKind,
     build_search_request,
+    build_research_plan,
     citation_count,
     format_search_evidence,
     resolve_search_citations,
@@ -125,15 +129,28 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             search_client = context.application.bot_data.get(
                 "search_client"
             )
-            search_request = build_search_request(
+            research_plan = build_research_plan(
                 update.message.text,
                 prior_messages,
+            )
+            search_request = (
+                research_plan.search_request
+                if research_plan.kind is ResearchKind.SEARCH
+                else None
             )
             logger.info(
                 "Chat search routing "
                 "(request_id=%s, route=%s, category=%s).",
                 request_id,
-                "search" if search_request is not None else "model",
+                (
+                    "search"
+                    if research_plan.kind is ResearchKind.SEARCH
+                    else (
+                        "read_url"
+                        if research_plan.kind is ResearchKind.READ_URL
+                        else "model"
+                    )
+                ),
                 (
                     search_request.categories
                     if search_request is not None
@@ -141,7 +158,65 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ),
             )
             search_outcome = None
-            if search_client is not None and search_request is not None:
+            reader_client = context.application.bot_data.get(
+                "reader_client"
+            )
+            if (
+                reader_client is not None
+                and research_plan.kind is ResearchKind.READ_URL
+            ):
+                try:
+                    async def on_reader_event(event):
+                        if preview is not None:
+                            status = format_search_progress(event)
+                            if status:
+                                await preview.set_status(status)
+
+                    reader_outcome = await reader_client.read(
+                        research_plan.url,
+                        on_event=on_reader_event,
+                    )
+                    if reader_outcome.status == "ok":
+                        result = reader_outcome.result
+                        search_outcome = SearchOutcome(
+                            "ok",
+                            (
+                                SearchResult(
+                                    title=result.title,
+                                    url=result.url,
+                                    content=result.content,
+                                    chunks=(
+                                        SearchChunk(result.content),
+                                    ),
+                                ),
+                            ),
+                            result.url,
+                        )
+                    else:
+                        search_outcome = SearchOutcome(
+                            "reader",
+                            (),
+                            research_plan.url,
+                        )
+                        answer = (
+                            "I could not read that page. "
+                            "The page was unavailable or not readable."
+                        )
+                except Exception as error:
+                    logger.warning(
+                        "Reader request failed (%s).",
+                        type(error).__name__,
+                    )
+                    search_outcome = SearchOutcome(
+                        "reader",
+                        (),
+                        research_plan.url,
+                    )
+                    answer = (
+                        "I could not read that page. "
+                        "The page was unavailable or not readable."
+                    )
+            elif search_client is not None and search_request is not None:
                 try:
                     async def on_search_event(event):
                         if preview is not None:

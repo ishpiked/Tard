@@ -505,6 +505,21 @@ def format_search_progress(event):
         return text
     if event.state == "retrying":
         return "Trying a broader query"
+    if event.state == "opening":
+        return (
+            "Opening"
+            + (f": {event.domain}" if event.domain else "")
+        )
+    if event.state == "read":
+        return (
+            "Read"
+            + (f": {event.domain}" if event.domain else "")
+        )
+    if event.state == "unavailable":
+        return (
+            "Unavailable"
+            + (f": {event.domain}" if event.domain else "")
+        )
     return ""
 
 

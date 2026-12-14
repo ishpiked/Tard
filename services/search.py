@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
+from enum import Enum
 from urllib.parse import urlsplit
 
 import httpx
@@ -160,6 +161,19 @@ class SearchProgress:
     domains: tuple = ()
 
 
+class ResearchKind(str, Enum):
+    CHAT = "chat"
+    SEARCH = "search"
+    READ_URL = "read_url"
+
+
+@dataclass(frozen=True)
+class ResearchPlan:
+    kind: ResearchKind
+    search_request: SearchRequest | None = None
+    url: str | None = None
+
+
 def _extract_explicit_query(text):
     patterns = (
         r"\bsearch(?:\s+the\s+web)?(?:\s+for)?\s+(.+)",
@@ -177,6 +191,17 @@ def _extract_explicit_query(text):
             if query:
                 return query
     return None
+
+
+def _extract_explicit_url(text):
+    match = re.search(
+        r"https?://[^\s<>]+",
+        text,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match.group(0).rstrip(".,!?;:")
 
 
 def _provider_query(text):
@@ -343,6 +368,26 @@ def build_search_request(text, prior_messages=None):
 
     query = _provider_query(text)
     return _make_request(query)
+
+
+def build_research_plan(text, prior_messages=None):
+    if not isinstance(text, str) or not text.strip():
+        return ResearchPlan(ResearchKind.CHAT)
+    if _NO_BROWSE.search(_unquoted_text(text)):
+        return ResearchPlan(ResearchKind.CHAT)
+    explicit_url = _extract_explicit_url(text)
+    if explicit_url is not None:
+        return ResearchPlan(
+            ResearchKind.READ_URL,
+            url=explicit_url,
+        )
+    search_request = build_search_request(text, prior_messages)
+    if search_request is not None:
+        return ResearchPlan(
+            ResearchKind.SEARCH,
+            search_request=search_request,
+        )
+    return ResearchPlan(ResearchKind.CHAT)
 
 
 def _make_request(query):
@@ -1252,6 +1297,7 @@ def search_failure_message(outcome):
         "forbidden": "the search service rejected the request",
         "redirect": "the search service redirected unexpectedly",
         "http": "the search service was unavailable",
+        "reader": "the page could not be read",
     }.get(outcome.status, "the live search failed")
     return (
         f"I couldn’t verify that with live search because {reason}. "

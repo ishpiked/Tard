@@ -22,6 +22,7 @@ from handlers.reset import reset
 from handlers.start import start
 from runtime.reload import run_with_reload
 from services.model import create_client
+from services.reader import create_reader_client
 from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ def command_menu():
 async def _initialize(application):
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
+    application.bot_data["reader_client"] = create_reader_client()
     default_scope = BotCommandScopeDefault()
     menu = command_menu()
     try:
@@ -88,9 +90,10 @@ async def _initialize(application):
 async def _shutdown(application):
     client = application.bot_data.pop("model_client", None)
     search_client = application.bot_data.pop("search_client", None)
+    reader_client = application.bot_data.pop("reader_client", None)
     await asyncio.gather(*[
         provider.close()
-        for provider in (client, search_client)
+        for provider in (client, search_client, reader_client)
         if provider is not None
     ])
 
