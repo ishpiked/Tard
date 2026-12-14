@@ -2,6 +2,7 @@ import asyncio
 import logging
 import secrets
 import time
+from dataclasses import replace
 
 from telegram import Update
 from telegram.constants import ChatAction, ChatType
@@ -21,6 +22,12 @@ from services.messaging import (
     format_search_progress,
     send_answer,
 )
+from services.layouts import (
+    NewsItem,
+    render_match,
+    render_news,
+    render_weather,
+)
 from services.model import generate_answer, log_generation_error
 from services.profile import (
     execute_profile_photo_tool,
@@ -34,12 +41,108 @@ from services.search import (
     build_research_plan,
     citation_count,
     format_search_evidence,
+    make_page_chunks,
     resolve_search_citations,
     search_failure_message,
+    snippets_need_pages,
 )
 from services.user import user_message
+from services.weather import WEATHER_SOURCES
 
 logger = logging.getLogger(__name__)
+
+MAX_RESEARCH_PAGE_READS = 2
+NEWS_STORY_COUNT = 3
+
+
+async def _read_research_pages(
+    outcome,
+    request,
+    reader_client,
+    on_event,
+):
+    if (
+        outcome.status != "ok"
+        or reader_client is None
+        or not snippets_need_pages(outcome.results)
+    ):
+        return outcome
+
+    results = list(outcome.results)
+    for index, result in enumerate(results[:MAX_RESEARCH_PAGE_READS]):
+        try:
+            page = await reader_client.read(
+                result.url,
+                on_event=on_event,
+            )
+        except Exception as error:
+            logger.warning(
+                "Research page read failed (reason=%s).",
+                type(error).__name__,
+            )
+            continue
+        if page.status != "ok" or page.result is None:
+            continue
+        content = page.result.content
+        results[index] = replace(
+            result,
+            url=page.result.url,
+            content=content,
+            chunks=make_page_chunks(content, request),
+            kind=page.result.evidence_kind,
+            publisher=page.result.publisher or result.publisher,
+            retrieved_at=page.result.retrieved_at,
+            published_at=(
+                page.result.published_at or result.published_at
+            ),
+        )
+    return replace(outcome, results=tuple(results))
+
+
+def _render_dated_news(outcome):
+    dated_results = []
+    for index, result in enumerate(outcome.results, 1):
+        publication = result.published_at
+        if publication is None:
+            continue
+        if (
+            hasattr(publication, "utcoffset")
+            and publication.utcoffset() is None
+        ):
+            continue
+        dated_results.append((index, result))
+        if len(dated_results) == NEWS_STORY_COUNT:
+            break
+    if not dated_results:
+        return (
+            "<p>No news stories with a source supplied publication date "
+            "were available.</p>",
+            0,
+        )
+
+    sources = {}
+    items = []
+    for index, result in enumerate(outcome.results, 1):
+        source_id = result.source_id or str(index)
+        sources[source_id] = result.url
+    for index, result in dated_results:
+        source_id = result.source_id or str(index)
+        items.append(
+            NewsItem(
+                result.title,
+                result.content,
+                result.published_at,
+                source_id,
+            )
+        )
+    return (
+        render_news(
+            tuple(items),
+            sources,
+            expected_count=NEWS_STORY_COUNT,
+        ),
+        len(items),
+    )
 
 
 async def _show_typing(context, chat_id):
@@ -99,6 +202,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 len(prior_messages) // 2,
             )
             answer_started = asyncio.Event()
+            answer_visible_started = asyncio.Event()
             generation_started_at = time.perf_counter()
             message = update.effective_message
             preview = None
@@ -133,32 +237,149 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 prior_messages,
             )
             search_request = research_plan.search_request
+            category = (
+                search_request.categories
+                if search_request is not None
+                else (
+                    research_plan.kind.value
+                    if research_plan.kind
+                    in {ResearchKind.WEATHER, ResearchKind.SPORTS}
+                    else "none"
+                )
+            )
             logger.info(
                 "Chat search routing "
                 "(request_id=%s, route=%s, category=%s).",
                 request_id,
                 research_plan.kind.value,
-                (
-                    search_request.categories
-                    if search_request is not None
-                    else "none"
-                ),
+                category,
             )
             search_outcome = None
             reader_client = context.application.bot_data.get(
                 "reader_client"
             )
+            precomputed_answer = False
+            answer = ""
             if research_plan.kind is ResearchKind.CLARIFY:
                 search_outcome = SearchOutcome(
                     "clarify",
                     (),
                     research_plan.clarification or "",
                 )
-                answer = (
-                    research_plan.clarification
-                    or "I need one detail before I can check that."
+            elif research_plan.kind is ResearchKind.WEATHER:
+                weather_client = context.application.bot_data.get(
+                    "weather_client"
                 )
-            if (
+                if weather_client is None:
+                    answer = (
+                        "I can’t check the forecast because structured "
+                        "weather data is disabled."
+                    )
+                else:
+                    outcome = await weather_client.forecast(
+                        search_request.entity
+                    )
+                    logger.info(
+                        "Weather provider result "
+                        "(request_id=%s, outcome=%s).",
+                        request_id,
+                        outcome.status,
+                    )
+                    if (
+                        outcome.status == "ok"
+                        and outcome.forecast is not None
+                    ):
+                        forecast = outcome.forecast
+                        answer = render_weather(
+                            forecast.location.display_name,
+                            forecast.location.timezone,
+                            forecast.retrieved_at,
+                            forecast.days,
+                            "1",
+                            WEATHER_SOURCES,
+                            location_source_id="2",
+                        )
+                    elif outcome.status == "ambiguous":
+                        choices = ", ".join(
+                            location.display_name
+                            for location in outcome.locations
+                        )
+                        answer = (
+                            "Which location did you mean? "
+                            f"{choices}"
+                        )
+                    elif outcome.status == "not_found":
+                        answer = (
+                            "I couldn’t find that city in the weather "
+                            "location database."
+                        )
+                    else:
+                        answer = (
+                            "I couldn’t retrieve a verified forecast from "
+                            "the weather data provider."
+                        )
+                precomputed_answer = True
+            elif research_plan.kind is ResearchKind.SPORTS:
+                sports_client = context.application.bot_data.get(
+                    "sports_client"
+                )
+                if sports_client is None:
+                    answer = (
+                        "Sports data is unavailable because "
+                        "FOOTBALL_DATA_API_KEY is not configured."
+                    )
+                else:
+                    outcome = await sports_client.scorecard(
+                        search_request.entity,
+                        update.message.text,
+                    )
+                    logger.info(
+                        "Sports provider result "
+                        "(request_id=%s, outcome=%s).",
+                        request_id,
+                        outcome.status,
+                    )
+                    if (
+                        outcome.status == "ok"
+                        and outcome.match is not None
+                    ):
+                        answer = render_match(
+                            outcome.match,
+                            "UTC",
+                            {"1": outcome.source_url},
+                        )
+                    elif outcome.status == "ambiguous":
+                        answer = (
+                            "Which team did you mean? "
+                            + ", ".join(outcome.candidates)
+                        )
+                    elif outcome.status == "team_not_found":
+                        answer = (
+                            "I couldn’t match that team in the configured "
+                            "football data provider."
+                        )
+                    elif outcome.status == "no_fixture":
+                        answer = (
+                            "The football data provider returned no fixture "
+                            "for that team in the checked date range."
+                        )
+                    elif outcome.status == "auth":
+                        answer = (
+                            "The football data provider rejected its "
+                            "configured key."
+                        )
+                    elif outcome.status == "rate_limited":
+                        answer = (
+                            "The football data provider is rate limiting "
+                            "requests."
+                        )
+                    else:
+                        answer = (
+                            "I couldn’t retrieve a verified scorecard from "
+                            "the football data provider."
+                        )
+                precomputed_answer = True
+            elif (
                 research_plan.kind is ResearchKind.READ_URL
                 and reader_client is None
             ):
@@ -167,14 +388,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     (),
                     research_plan.url or "",
                 )
-                answer = search_failure_message(search_outcome)
-            if (
+            elif (
                 reader_client is not None
                 and research_plan.kind is ResearchKind.READ_URL
             ):
                 try:
                     async def on_reader_event(event):
-                        if preview is not None:
+                        if (
+                            preview is not None
+                            and not answer_visible_started.is_set()
+                        ):
                             status = format_search_progress(event)
                             if status:
                                 await preview.set_status(status)
@@ -196,7 +419,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                     url=result.url,
                                     content=result.content,
                                     chunks=(
-                                        SearchChunk(result.content),
+                                        make_page_chunks(
+                                            result.content,
+                                            search_request,
+                                        )
+                                        if search_request is not None
+                                        else (SearchChunk(result.content),)
                                     ),
                                     kind=result.evidence_kind,
                                     publisher=result.publisher,
@@ -208,26 +436,27 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                     else:
                         search_outcome = SearchOutcome(
-                            reader_outcome.status,
+                            f"reader_{reader_outcome.status}",
                             (),
                             research_plan.url or "",
                         )
-                        answer = search_failure_message(search_outcome)
                 except Exception as error:
                     logger.warning(
                         "Reader request failed (%s).",
                         type(error).__name__,
                     )
                     search_outcome = SearchOutcome(
-                        "unavailable",
+                        "reader_unavailable",
                         (),
                         research_plan.url or "",
                     )
-                    answer = search_failure_message(search_outcome)
             elif search_client is not None and search_request is not None:
                 try:
                     async def on_search_event(event):
-                        if preview is not None:
+                        if (
+                            preview is not None
+                            and not answer_visible_started.is_set()
+                        ):
                             status = format_search_progress(event)
                             if status:
                                 await preview.set_status(status)
@@ -247,22 +476,59 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         (),
                         search_request.query,
                     )
-                if (
-                    search_outcome is not None
-                    and search_outcome.status == "ok"
+                if search_outcome.status == "ok":
+                    async def on_page_event(event):
+                        if (
+                            preview is not None
+                            and not answer_visible_started.is_set()
+                        ):
+                            status = format_search_progress(event)
+                            if status:
+                                await preview.set_status(status)
+
+                    search_outcome = await _read_research_pages(
+                        search_outcome,
+                        search_request,
+                        reader_client,
+                        on_page_event,
+                    )
+            elif search_request is not None:
+                search_outcome = SearchOutcome(
+                    "http",
+                    (),
+                    search_request.query,
+                )
+
+            if search_outcome is not None:
+                if search_outcome.status != "ok":
+                    answer = search_failure_message(search_outcome)
+                    precomputed_answer = True
+                elif (
+                    search_request is not None
+                    and search_request.intent == "news"
                 ):
+                    answer, cited_count = _render_dated_news(
+                        search_outcome
+                    )
+                    precomputed_answer = True
+                    logger.info(
+                        "Chat citations delivered "
+                        "(request_id=%s, cited_count=%s).",
+                        request_id,
+                        cited_count,
+                    )
+                else:
                     messages.append({
                         "role": "user",
                         "content": format_search_evidence(
                             search_outcome
                         ),
                     })
-                elif search_outcome is not None:
-                    answer = search_failure_message(search_outcome)
 
             async def on_text_delta(text):
                 if text.strip():
                     answer_started.set()
+                    answer_visible_started.set()
                 if preview is not None:
                     await preview.add_text(text)
 
@@ -293,7 +559,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                     )
 
-            if search_outcome is not None and search_outcome.status != "ok":
+            if precomputed_answer:
                 await on_text_delta(answer)
 
             try:
@@ -304,9 +570,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         update,
                         context,
                     )
-                if search_outcome is None or search_outcome.status == "ok":
-                    if preview is not None and search_request is not None:
-                        await preview.set_status("Writing the answer")
+                if not precomputed_answer:
                     answer = await generate_answer(
                         messages,
                         context.application.bot_data["model_client"],
@@ -325,7 +589,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         ) * 1000,
                     )
                 if (
-                    search_outcome is not None
+                    not precomputed_answer
+                    and search_outcome is not None
                     and search_outcome.status == "ok"
                 ):
                     cited_count = citation_count(

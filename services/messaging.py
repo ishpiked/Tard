@@ -312,6 +312,7 @@ class RichMessageDraft:
         self.bot = bot
         self.started_at = started_at
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
+        self.first_research_preview_sent_ms = None
         self.first_preview_sent_ms = None
         self._text = ""
         self._last_preview = None
@@ -406,8 +407,18 @@ class RichMessageDraft:
         if revision != self._revision:
             return
         self._last_preview = rich_message
-        if rich_message["html"] == "<tg-thinking>Thinking...</tg-thinking>":
-            self._thinking_sent = True
+        if rich_message["html"].startswith("<tg-thinking>"):
+            if rich_message["html"] == "<tg-thinking>Thinking...</tg-thinking>":
+                self._thinking_sent = True
+            elif self.first_research_preview_sent_ms is None:
+                self.first_research_preview_sent_ms = (
+                    time.perf_counter() - self.started_at
+                ) * 1000
+                logger.info(
+                    "Telegram first research preview sent "
+                    "(duration_ms=%.1f).",
+                    self.first_research_preview_sent_ms,
+                )
             return
         self._has_answer_preview = True
         if self.first_preview_sent_ms is None:
@@ -423,6 +434,11 @@ class RichMessageDraft:
         while not self._disabled:
             if not self._text and not self._finished:
                 if self._status:
+                    if self._status == self._status_sent:
+                        self._changed.clear()
+                        await self._changed.wait()
+                        continue
+                    self._changed.clear()
                     timeout = max(
                         0,
                         self._phase_started_at
@@ -436,18 +452,20 @@ class RichMessageDraft:
                         )
                     except asyncio.TimeoutError:
                         if self._status != self._status_sent:
-                            status = escape(self._status)
+                            status_text = self._status
+                            revision = self._revision
                             await self._send(
                                 {
                                     "html": (
                                         "<tg-thinking>"
-                                        f"{status}"
+                                        f"{escape(status_text)}"
                                         "</tg-thinking>"
                                     ),
                                 },
-                                self._revision,
+                                revision,
                             )
-                            self._status_sent = self._status
+                            if revision == self._revision:
+                                self._status_sent = status_text
                         continue
                     continue
                 if not self._thinking_sent:
@@ -475,6 +493,12 @@ class RichMessageDraft:
                 await asyncio.sleep(self.UPDATE_INTERVAL_SECONDS)
             self._changed.clear()
             source = self._boundary_text()
+            if (
+                not source
+                and self._text.strip()
+                and (self._status_sent or self._thinking_sent)
+            ):
+                source = self._text
             if not source:
                 if self._finished:
                     return
@@ -492,7 +516,7 @@ class RichMessageDraft:
 
 def format_search_progress(event):
     if event.state == "searching":
-        return "Searching the web"
+        return "Searching"
     if event.state == "reviewing":
         text = f"Reviewing {event.result_count} result"
         if event.result_count != 1:
@@ -511,19 +535,25 @@ def format_search_progress(event):
     if event.state == "retrying":
         return "Trying a broader query"
     if event.state == "opening":
-        domain = _safe_progress_domain(event.domain)
+        domain = _safe_progress_domain(
+            getattr(event, "domain", getattr(event, "hostname", ""))
+        )
         return (
             "Opening"
             + (f": {domain}" if domain else "")
         )
     if event.state == "read":
-        domain = _safe_progress_domain(event.domain)
+        domain = _safe_progress_domain(
+            getattr(event, "domain", getattr(event, "hostname", ""))
+        )
         return (
             "Read"
             + (f": {domain}" if domain else "")
         )
     if event.state == "unavailable":
-        domain = _safe_progress_domain(event.domain)
+        domain = _safe_progress_domain(
+            getattr(event, "domain", getattr(event, "hostname", ""))
+        )
         return (
             "Unavailable"
             + (f": {domain}" if domain else "")

@@ -4,7 +4,7 @@ import os
 import re
 import time
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +16,7 @@ from config.settings import SYSTEM_PROMPT
 from services.formatting import format_answer
 from handlers.chat import chat
 from handlers.guest import GuestEditStream, guest_chat
+from services.layouts import Match, MatchStatus, WeatherDay
 from services.search import (
     SearchClient,
     SearchOutcome,
@@ -164,8 +165,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         ambiguous_place = build_research_plan(
             "What is the weather in Springfield tomorrow?"
         )
-        self.assertEqual(ambiguous_place.kind, ResearchKind.CLARIFY)
-        self.assertIn("state or country", ambiguous_place.clarification)
+        self.assertEqual(ambiguous_place.kind, ResearchKind.WEATHER)
 
         delhi = build_research_plan(
             "What is the weather in Delhi tomorrow, in a table?"
@@ -196,7 +196,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             state="searching",
             query_label="private user prompt",
         ))
-        self.assertEqual(searching, "Searching the web")
+        self.assertEqual(searching, "Searching")
 
         reviewing = format_search_progress(SimpleNamespace(
             state="reviewing",
@@ -213,6 +213,13 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 domain="example.com\nprivate",
             )),
             "Opening",
+        )
+        self.assertEqual(
+            format_search_progress(SimpleNamespace(
+                state="read",
+                hostname="example.com",
+            )),
+            "Read: example.com",
         )
 
     async def test_url_is_not_sent_to_model_when_reader_is_disabled(self):
@@ -234,7 +241,103 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             send_answer.await_args.args[1],
         )
 
-    async def test_weather_plan_uses_discovery_without_fabricating_data(self):
+    async def test_exact_url_is_read_and_labeled_as_page_evidence(self):
+        requested_url = "https://docs.example.test/reference"
+
+        class FakeReader:
+            def __init__(self):
+                self.urls = []
+
+            async def read(self, url, on_event=None):
+                self.urls.append(url)
+                return SimpleNamespace(
+                    status="ok",
+                    result=SimpleNamespace(
+                        title="Reference",
+                        url=requested_url,
+                        content="Useful extracted documentation.",
+                        evidence_kind="page",
+                        publisher="Example Docs",
+                        retrieved_at=datetime.now(timezone.utc),
+                        published_at=None,
+                    ),
+                )
+
+        reader = FakeReader()
+        search_client = FakeSearchClient()
+        context = self.make_context(search_client)
+        context.application.bot_data["reader_client"] = reader
+        captured = []
+
+        async def generate(messages, *args, **kwargs):
+            captured.extend(messages)
+            return "The page says [1]."
+
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ) as generate_mock,
+        ):
+            await chat(
+                self.make_update(f"Summarize {requested_url}"),
+                context,
+            )
+
+        self.assertEqual(reader.urls, [requested_url])
+        self.assertEqual(search_client.requests, [])
+        self.assertIn("Evidence kind: page", captured[-1]["content"])
+        self.assertIn(
+            "Page text: Useful extracted documentation.",
+            captured[-1]["content"],
+        )
+        generate_mock.assert_awaited_once()
+        self.assertIn("docs.example.test/reference", send.await_args.args[1])
+
+    async def test_exact_url_read_failure_does_not_switch_to_search(self):
+        requested_url = "https://example.test/article"
+
+        class FailedReader:
+            async def read(self, url, on_event=None):
+                self.url = url
+                return SimpleNamespace(status="blocked", result=None)
+
+        search_client = FakeSearchClient()
+        reader = FailedReader()
+        context = self.make_context(search_client)
+        context.application.bot_data["reader_client"] = reader
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(return_value="Must not be generated."),
+            ) as generate,
+        ):
+            await chat(
+                self.make_update(f"Summarize {requested_url}"),
+                context,
+            )
+
+        self.assertEqual(reader.url, requested_url)
+        self.assertEqual(search_client.requests, [])
+        generate.assert_not_awaited()
+        self.assertIn(
+            "I did not summarize a different page.",
+            send.await_args.args[1],
+        )
+
+    async def test_weather_provider_disabled_does_not_fall_back_to_search(self):
         search_client = FakeSearchClient(
             SearchOutcome("empty", (), "weather forecast in Delhi today")
         )
@@ -248,12 +351,10 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             generate,
         )
 
-        self.assertEqual(len(search_client.requests), 1)
-        self.assertIn("Delhi", search_client.requests[0].query)
-        self.assertIn("tomorrow", search_client.requests[0].query)
+        self.assertEqual(search_client.requests, [])
         generate_mock.assert_not_awaited()
         self.assertIn(
-            "couldn’t verify",
+            "weather data is disabled",
             send_answer.await_args.args[1],
         )
 
@@ -273,15 +374,149 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.categories, "news")
         self.assertEqual(request.time_range, "day")
 
+    async def test_structured_weather_sports_and_dated_news_skip_generation(self):
+        async def dispatch(text, extra_data):
+            context = self.make_context(FakeSearchClient())
+            context.application.bot_data.update(extra_data)
+            with (
+                patch(
+                    "handlers.chat.is_addressed",
+                    AsyncMock(return_value=True),
+                ),
+                patch("handlers.chat._show_typing", AsyncMock()),
+                patch(
+                    "handlers.chat.send_answer",
+                    AsyncMock(),
+                ) as send,
+                patch(
+                    "handlers.chat.generate_answer",
+                    AsyncMock(return_value="Must not be generated."),
+                ) as generate,
+            ):
+                await chat(self.make_update(text), context)
+            generate.assert_not_awaited()
+            return send.await_args.args[1]
+
+        weather = SimpleNamespace(
+            status="ok",
+            forecast=SimpleNamespace(
+                location=SimpleNamespace(
+                    display_name="Delhi, India",
+                    timezone="Asia/Kolkata",
+                ),
+                retrieved_at=datetime.now(timezone.utc),
+                days=tuple(
+                    WeatherDay(
+                        date.today() + timedelta(days=index),
+                        8.0,
+                        20.0,
+                        None,
+                        "°C",
+                    )
+                    for index in range(4)
+                ),
+            ),
+        )
+        weather_client = SimpleNamespace(
+            forecast=AsyncMock(return_value=weather),
+        )
+        forecast = await dispatch(
+            "What is the weather in Delhi?",
+            {"weather_client": weather_client},
+        )
+        self.assertEqual(forecast.count("<tr>"), 5)
+        self.assertIn("Not available", forecast)
+        weather_client.forecast.assert_awaited_once_with("Delhi")
+
+        kickoff = datetime.now(timezone.utc) + timedelta(days=1)
+        match = Match(
+            "Primera Division",
+            "FC Barcelona",
+            "Real Madrid CF",
+            MatchStatus.SCHEDULED,
+            kickoff,
+            0,
+            0,
+            datetime.now(timezone.utc),
+            ("1",),
+        )
+        sports_client = SimpleNamespace(
+            scorecard=AsyncMock(return_value=SimpleNamespace(
+                status="ok",
+                match=match,
+                source_url=(
+                    "https://api.football-data.org/v4/"
+                    "teams/81/matches"
+                ),
+            )),
+        )
+        scorecard = await dispatch(
+            "When is Barcelona's next match?",
+            {"sports_client": sports_client},
+        )
+        self.assertIn("Not played", scorecard)
+        self.assertIn("Primera Division", scorecard)
+        sports_client.scorecard.assert_awaited_once()
+
+        news_client = FakeSearchClient(SearchOutcome(
+            "ok",
+            (
+                SearchResult(
+                    "Dated story",
+                    "https://news.example.test/story",
+                    "A concise verified story summary.",
+                    source_id="1",
+                    published_at=date.today(),
+                ),
+                SearchResult(
+                    "Undated story",
+                    "https://news.example.test/undated",
+                    "This snippet has no source publication date.",
+                    source_id="2",
+                ),
+            ),
+            "world news headlines",
+        ))
+        news_context = self.make_context(news_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(return_value="Must not be generated."),
+            ) as generate,
+        ):
+            await chat(
+                self.make_update("What are today's world news headlines?"),
+                news_context,
+            )
+        generate.assert_not_awaited()
+        rendered_news = send.await_args.args[1]
+        self.assertIn("Dated story", rendered_news)
+        self.assertNotIn("Undated story", rendered_news)
+        self.assertIn("Only 1 of 3 requested stories", rendered_news)
+        self.assertEqual(rendered_news.count('href="'), 1)
+
     async def test_contextual_follow_up_sends_only_standalone_query(self):
         search_client = FakeSearchClient(SearchOutcome("empty", (), "Barcelona"))
         captured = []
+        sports_calls = []
+
+        class FakeSports:
+            async def scorecard(self, team_name, query):
+                sports_calls.append((team_name, query))
+                return SimpleNamespace(status="no_fixture")
 
         async def generate(messages, *args, **kwargs):
             captured.append(messages)
             return "Barcelona answer."
 
         context = self.make_context(search_client)
+        context.application.bot_data["sports_client"] = FakeSports()
         with (
             patch(
                 "handlers.chat.is_addressed",
@@ -300,12 +535,11 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 context,
             )
 
-        self.assertEqual(len(search_client.requests), 1)
-        query = search_client.requests[0].query
-        self.assertIn("Barcelona", query)
-        self.assertIn("next match", query)
-        self.assertNotIn("Latest message", query)
-        self.assertNotIn("@alex", query)
+        self.assertEqual(search_client.requests, [])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(sports_calls), 1)
+        self.assertEqual(sports_calls[0][0], "Barcelona")
+        self.assertIn("next match", sports_calls[0][1])
 
     def test_contextual_follow_up_extracts_only_the_subject(self):
         request = build_search_request(

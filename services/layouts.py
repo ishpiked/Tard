@@ -223,6 +223,7 @@ def render_weather(
     days,
     source_id,
     sources,
+    location_source_id=None,
 ):
     if not timezone_label or not isinstance(retrieved_at, datetime):
         raise ValueError("Weather output needs a timezone and retrieval time.")
@@ -253,12 +254,21 @@ def render_weather(
         )
         rows.append((day.day.isoformat(), temperature, rain_text))
 
+    attribution = (
+        "<br>Weather source:"
+        + _citations((source_id,), sources)
+    )
+    if location_source_id is not None:
+        attribution += (
+            "<br>Location source:"
+            f"{_citations((location_source_id,), sources)}"
+        )
     return (
         f"<b>{html.escape(str(location))}</b><br>"
         f"Local time: {html.escape(timezone_label)}<br>"
         f"Forecast retrieved: "
         f"{html.escape(retrieved_at.isoformat(timespec='minutes'))}"
-        f"{_citations((source_id,), sources)}"
+        f"{attribution}"
         + _table(
             ("Date", "Low to high", "Rain chance"),
             rows,
@@ -304,7 +314,7 @@ def render_match(match, timezone_label, sources):
         f"Kickoff: {html.escape(kickoff)} {html.escape(timezone_label)}"
         f"<br>As of: "
         f"{html.escape(match.as_of.isoformat(timespec='minutes'))}"
-        f"{citations}{scorecard}"
+        f"<br>Source:{citations}{scorecard}"
     )
 
 
@@ -390,9 +400,11 @@ def render_standings(rows, sources):
     return _table(("Rank", "Team", "Points"), table_rows, raw_cells)
 
 
-def render_news(items, sources):
+def render_news(items, sources, expected_count=3):
     if not items:
         raise ValueError("News output needs verified items.")
+    if expected_count < len(items):
+        raise ValueError("News items exceed the requested story count.")
     blocks = []
     for item in items:
         title = html.escape(item.title)
@@ -415,7 +427,14 @@ def render_news(items, sources):
             f"{_citations((item.source_id,), sources)}"
             "</li>"
         )
-    return "<ul>" + "".join(blocks) + "</ul>"
+    note = ""
+    if len(items) < expected_count:
+        note = (
+            "<p>Only "
+            f"{len(items)} of {expected_count} requested stories had a "
+            "source supplied publication date.</p>"
+        )
+    return note + "<ul>" + "".join(blocks) + "</ul>"
 
 
 def render_comparison(options, rows, sources):

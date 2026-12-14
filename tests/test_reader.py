@@ -204,6 +204,10 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(RuntimeError),
         ):
             create_reader_client()
+        with patch("services.reader.READER_ENABLED", True):
+            configured = create_reader_client(fetcher)
+        self.assertIsInstance(configured, ReaderClient)
+        self.assertIs(configured.fetcher, fetcher)
 
     async def test_retrieval_timestamp_is_timezone_aware(self):
         page = Page(

@@ -46,6 +46,7 @@ from services.model import (
     create_client,
     generate_answer,
 )
+from services.search import SearchOutcome, SearchResult
 from services.user import user_message
 
 
@@ -801,6 +802,91 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             "Final follow-up.",
         )
         self.assertNotIn("Discarded first pass", final_draft_html)
+
+    async def test_late_search_progress_is_ignored_after_answer_text_starts(self):
+        previews = []
+
+        class RecordingPreview:
+            def __init__(self, *args):
+                self.statuses = []
+                self.text_started = False
+                self.late_statuses = []
+                self.first_preview_sent_ms = None
+                self.stopped = asyncio.Event()
+                previews.append(self)
+
+            async def run(self):
+                await self.stopped.wait()
+
+            async def set_status(self, status):
+                if self.text_started:
+                    self.late_statuses.append(status)
+                self.statuses.append(status)
+
+            async def add_text(self, text):
+                self.text_started = self.text_started or bool(text.strip())
+
+            async def reset(self):
+                self.text_started = False
+
+        class LateProgressSearch:
+            async def search(self, request, on_event=None, request_id=None):
+                self.on_event = on_event
+                await on_event(SimpleNamespace(
+                    state="searching",
+                    query_label="",
+                    result_count=0,
+                    domains=(),
+                ))
+                return SearchOutcome(
+                    "ok",
+                    (
+                        SearchResult(
+                            "Source",
+                            "https://example.test/source",
+                            "A factual source snippet.",
+                            source_id="1",
+                        ),
+                    ),
+                    request.query,
+                )
+
+        search_client = LateProgressSearch()
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        context.application.bot_data["search_client"] = search_client
+        update = self.make_update("Search the web for a precise fact")
+
+        async def generate(
+            messages,
+            client,
+            tool_handler=None,
+            timings=None,
+            on_text_delta=None,
+            on_text_reset=None,
+        ):
+            await on_text_delta("Visible answer. ")
+            await search_client.on_event(SimpleNamespace(
+                state="searching",
+                query_label="late event",
+                result_count=0,
+                domains=(),
+            ))
+            return "Visible answer."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.RichMessageDraft", RecordingPreview),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch("handlers.chat.generate_answer", side_effect=generate),
+        ):
+            await chat(update, context)
+
+        self.assertEqual(previews[0].statuses, ["Searching"])
+        self.assertEqual(previews[0].late_statuses, [])
+        self.assertTrue(previews[0].text_started)
+        send.assert_awaited_once()
 
     async def test_partial_delivery_failure_does_not_commit_history(self):
         class FailSecondSendBot(self.SendingBot):
@@ -1746,7 +1832,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
         draft.STATUS_DELAY_SECONDS = 0.01
         task = asyncio.create_task(draft.run())
-        await draft.set_status("Searching the web\nquery")
+        await draft.set_status("Searching\nquery")
         async def wait_for_status():
             while not draft._status_sent:
                 await asyncio.sleep(0.001)
@@ -1765,7 +1851,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         parameters = [call["parameters"] for call in calls]
         status_parameters = next(
             parameter for parameter in parameters
-            if "Searching the web" in json.loads(
+            if "Searching" in json.loads(
                 parameter["rich_message"]
             )["html"]
         )
@@ -1779,7 +1865,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             json.loads(status_parameters["rich_message"]),
             {
                 "html": (
-                    "<tg-thinking>Searching the web\nquery"
+                    "<tg-thinking>Searching\nquery"
                     "</tg-thinking>"
                 ),
             },
@@ -1792,6 +1878,8 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             status_parameters["draft_id"],
             answer_parameters["draft_id"],
         )
+        self.assertIsNotNone(draft.first_research_preview_sent_ms)
+        self.assertIsNotNone(draft.first_preview_sent_ms)
 
     async def test_fast_request_skips_search_status_card(self):
         draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
@@ -1811,6 +1899,43 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             json.loads(calls[0]["parameters"]["rich_message"]),
             {"html": "<p>Fast answer.</p>"},
         )
+
+    async def test_first_partial_answer_replaces_a_research_status(self):
+        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
+        draft.STATUS_DELAY_SECONDS = 0.001
+        task = asyncio.create_task(draft.run())
+        await draft.set_status("Searching")
+
+        async def wait_for_status():
+            while not draft._status_sent:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_status(), 1)
+        await draft.add_text("Hel")
+
+        async def wait_for_answer_preview():
+            while not draft._has_answer_preview:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_answer_preview(), 1)
+        await draft.finish()
+        await task
+
+        calls = [
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessageDraft")
+        ]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            json.loads(calls[0]["parameters"]["rich_message"]),
+            {"html": "<tg-thinking>Searching</tg-thinking>"},
+        )
+        self.assertEqual(
+            json.loads(calls[1]["parameters"]["rich_message"]),
+            {"html": "<p>Hel</p>"},
+        )
+        self.assertIsNotNone(draft.first_research_preview_sent_ms)
+        self.assertIsNotNone(draft.first_preview_sent_ms)
 
     async def test_plain_fallback_keeps_reply_and_forum_thread_targeting(self):
         message = Message.de_json({

@@ -15,15 +15,23 @@ from telegram.ext import (
 )
 from telegram import BotCommandScopeDefault
 
-from config.settings import required_env
+from config.settings import (
+    READER_DEADLINE_SECONDS,
+    READER_ENABLED,
+    WEATHER_ENABLED,
+    required_env,
+)
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.reset import reset
 from handlers.start import start
 from runtime.reload import run_with_reload
 from services.model import create_client
+from services.fetcher import create_reviewed_fetcher
 from services.reader import create_reader_client
 from services.search import create_search_client
+from services.sports import create_sports_client
+from services.weather import create_weather_client
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +52,21 @@ def command_menu():
 async def _initialize(application):
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
-    application.bot_data["reader_client"] = create_reader_client()
+    fetcher = (
+        create_reviewed_fetcher(READER_DEADLINE_SECONDS)
+        if READER_ENABLED
+        else None
+    )
+    application.bot_data["reader_client"] = create_reader_client(fetcher)
+    application.bot_data["weather_client"] = create_weather_client()
+    application.bot_data["sports_client"] = create_sports_client()
+    if WEATHER_ENABLED:
+        logger.info("Structured weather provider enabled.")
+    if application.bot_data["sports_client"] is None:
+        logger.info(
+            "Structured sports provider disabled "
+            "(FOOTBALL_DATA_API_KEY is not configured)."
+        )
     default_scope = BotCommandScopeDefault()
     menu = command_menu()
     try:
@@ -91,9 +113,17 @@ async def _shutdown(application):
     client = application.bot_data.pop("model_client", None)
     search_client = application.bot_data.pop("search_client", None)
     reader_client = application.bot_data.pop("reader_client", None)
+    weather_client = application.bot_data.pop("weather_client", None)
+    sports_client = application.bot_data.pop("sports_client", None)
     await asyncio.gather(*[
         provider.close()
-        for provider in (client, search_client, reader_client)
+        for provider in (
+            client,
+            search_client,
+            reader_client,
+            weather_client,
+            sports_client,
+        )
         if provider is not None
     ])
 

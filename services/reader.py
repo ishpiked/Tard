@@ -60,6 +60,7 @@ class FetchFailure(Exception):
             "blocked",
             "http",
             "timeout",
+            "too_large",
             "unavailable",
         }:
             raise ValueError("Unsupported reviewed-fetcher failure status.")

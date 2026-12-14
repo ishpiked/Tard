@@ -58,11 +58,10 @@ _WEATHER_INTENT = re.compile(
     re.IGNORECASE,
 )
 _SPORTS_INTENT = re.compile(
-    r"\b(?:(?:last|next)\s+(?:match|game)|fixtures?|kickoff|standings|"
+    r"\b(?:(?:last|next)\s+(?:match|game)|fixtures?|scorecards?|kickoff|standings|"
     r"league\s+table|(?:live\s+)?scores?)\b",
     re.IGNORECASE,
 )
-_AMBIGUOUS_WEATHER_PLACES = {"springfield"}
 _CONTEXTUAL_PRONOUN = re.compile(
     r"\b(?:their|its|his|her|they|it)\b",
     re.IGNORECASE,
@@ -455,14 +454,6 @@ def build_research_plan(text, prior_messages=None):
                     "Which one city or region should I check?"
                 ),
             )
-        if place.casefold() in _AMBIGUOUS_WEATHER_PLACES:
-            return ResearchPlan(
-                ResearchKind.CLARIFY,
-                clarification=(
-                    "Which Springfield should I check? Please include its "
-                    "state or country."
-                ),
-            )
         time_window = _weather_time_window(text)
         provider_query = f"weather forecast in {place}"
         provider_query += f" {time_window or 'today next 3 days'}"
@@ -576,12 +567,15 @@ def _make_request(query):
         categories=categories,
         time_range=time_range,
         fallback_query=fallback_query,
-        requires_multiple=bool(re.search(
-            r"\b(?:compare|compared|disputed|sources?|headlines|scores|"
-            r"prices|standings|versus|vs)\b",
-            query,
-            re.IGNORECASE,
-        )),
+        requires_multiple=(
+            intent == "news"
+            or bool(re.search(
+                r"\b(?:compare|compared|disputed|sources?|headlines|"
+                r"scores|prices|standings|versus|vs)\b",
+                query,
+                re.IGNORECASE,
+            ))
+        ),
         entity=entity,
         intent=intent,
     )
@@ -651,7 +645,8 @@ _INTENT_WORDS = {
     "query", "forecast", "temperature", "rain", "chance", "live", "last",
     "tomorrow", "tonight", "days", "week",
     "fixture", "fixtures", "kickoff", "league", "table", "football",
-    "soccer", "basketball", "cricket", "tennis", "game", "play", "plays",
+    "scorecard", "scorecards", "soccer", "basketball", "cricket",
+    "tennis", "game", "play", "plays",
     "why", "work",
 }
 
@@ -884,6 +879,21 @@ def _make_chunks(content, request):
         chunks.append(SearchChunk(window, sum(score)))
     chunks.sort(key=lambda chunk: chunk.score, reverse=True)
     return tuple(chunks[:2])
+
+
+def make_page_chunks(content, request):
+    if not isinstance(content, str) or not content.strip():
+        return ()
+    return _make_chunks(content, request) or (
+        SearchChunk(content.strip()),
+    )
+
+
+def snippets_need_pages(results):
+    return bool(results) and sum(
+        len(result.content.strip())
+        for result in results
+    ) < 1200
 
 
 def _merge_results(primary, fallback):
@@ -1638,6 +1648,29 @@ def citation_count(answer, outcome):
 def search_failure_message(outcome):
     if outcome.status == "clarify":
         return outcome.query or "I need one detail before I can check that."
+    reader_reasons = {
+        "reader_disabled": (
+            "page reading is disabled until a reviewed fetch service is "
+            "configured"
+        ),
+        "reader_invalid_url": "the URL is not a valid public web address",
+        "reader_blocked": (
+            "the page was blocked by the reader's public address or site "
+            "access checks"
+        ),
+        "reader_http": "the page returned an unsuccessful HTTP response",
+        "reader_timeout": "the page did not respond before the read deadline",
+        "reader_unreadable": "the page did not contain readable HTML text",
+        "reader_empty": "the page contained no useful readable text",
+        "reader_too_large": "the decoded page exceeded the reader size limit",
+        "reader_unavailable": "the page reader could not reach the site",
+    }
+    if outcome.status in reader_reasons:
+        return (
+            f"I couldn’t read that page because "
+            f"{reader_reasons[outcome.status]}. I did not summarize a "
+            "different page."
+        )
     reason = {
         "auth": "the search service rejected authentication",
         "timeout": "the live search timed out",
@@ -1657,17 +1690,6 @@ def search_failure_message(outcome):
         "forbidden": "the search service rejected the request",
         "redirect": "the search service redirected unexpectedly",
         "http": "the search service was unavailable",
-        "reader": "the page could not be read",
-        "reader_disabled": (
-            "page reading is disabled until a reviewed fetch service is "
-            "configured"
-        ),
-        "invalid_url": "the URL did not pass reader validation",
-        "blocked": "the reader blocked the page under its access policy",
-        "unreadable": "the page did not contain readable article text",
-        "empty": "the page returned no usable text",
-        "too_large": "the page exceeded the reader size limit",
-        "unavailable": "the page reader is unavailable",
     }.get(outcome.status, "the live search failed")
     return (
         f"I couldn’t verify that with live search because {reason}. "

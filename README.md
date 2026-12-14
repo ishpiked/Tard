@@ -127,12 +127,16 @@ redirects with the bearer token. Search results are untrusted evidence and
 are cited only when they are supplied for the current request.
 
 Direct URL reading is controlled by `READER_ENABLED` and defaults to `false`.
-This checkout has no reviewed fetch adapter wired to the bot. Setting the flag
-to `true` without one fails closed at startup; the bot never falls back to a
-generic HTTP client for user supplied URLs. A production adapter must enforce
-public egress against the actual destination on every connection and redirect,
-and must handle robots policy, response limits, and cancellation before the
-feature can be enabled.
+When enabled, the reviewed HTTP adapter enforces public egress on every
+connection and redirect, checks robots policy, and bounds response size and
+elapsed time. The bot fails closed if no reviewed fetcher is supplied. Exact
+URL requests never fall back to another search result.
+
+Structured weather is controlled by `WEATHER_ENABLED` and defaults to `false`.
+It uses Open-Meteo and GeoNames location data, with attribution in the forecast.
+Enable it only for noncommercial use permitted by the provider terms.
+Football scorecards use football-data.org when `FOOTBALL_DATA_API_KEY` is set.
+That feed can be delayed, so Tard does not label it live.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final
