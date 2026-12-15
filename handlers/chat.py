@@ -29,7 +29,9 @@ from services.group_memory import (
 from services.messaging import (
     RichMessageDraft,
     format_search_progress,
+    register_rich_draft,
     send_answer,
+    unregister_rich_draft,
 )
 from services.model import generate_answer, log_generation_error
 from services.profile import (
@@ -38,6 +40,7 @@ from services.profile import (
     photo_followup,
     profile_photo_requested,
 )
+from services.rich import presentation_guidance
 from services.search import (
     SearchOutcome,
     build_search_request,
@@ -152,7 +155,13 @@ async def chat(
             history_version = conversation_version(context, update)
             prior_messages = history_messages(history)
             messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
+                        current_text,
+                        update.effective_chat.type,
+                    ),
+                },
                 *prior_messages,
                 message_context,
             ]
@@ -165,6 +174,8 @@ async def chat(
             generation_started_at = time.perf_counter()
             message = update.effective_message
             preview = None
+            draft_session = {"stopped": False, "generation_task": None}
+            draft_key = None
             if (
                 update.guest_message is None
                 and update.effective_chat.type == ChatType.PRIVATE
@@ -180,6 +191,14 @@ async def chat(
                 if preview is not None
                 else None
             )
+            if preview is not None:
+                draft_key = register_rich_draft(
+                    context.application,
+                    update.effective_chat.id,
+                    getattr(message, "message_thread_id", None),
+                    preview,
+                    draft_session,
+                )
             typing_task = asyncio.create_task(
                 _keep_typing(
                     context,
@@ -274,6 +293,8 @@ async def chat(
                 await on_text_delta(answer)
 
             try:
+                if draft_session["stopped"]:
+                    return
                 tool_handler = None
                 tool_schemas = []
                 group_memory_store = context.application.bot_data.get(
@@ -311,15 +332,26 @@ async def chat(
                     generation_options = (
                         {"tool_schemas": tool_schemas} if tool_schemas else {}
                     )
-                    answer = await generate_answer(
-                        messages,
-                        context.application.bot_data["model_client"],
-                        tool_handler=tool_handler,
-                        timings=model_timings,
-                        on_text_delta=on_text_delta,
-                        on_text_reset=on_text_reset,
-                        **generation_options,
+                    generation_task = asyncio.create_task(
+                        generate_answer(
+                            messages,
+                            context.application.bot_data["model_client"],
+                            tool_handler=tool_handler,
+                            timings=model_timings,
+                            on_text_delta=on_text_delta,
+                            on_text_reset=on_text_reset,
+                            **generation_options,
+                        )
                     )
+                    if preview is not None:
+                        draft_session["generation_task"] = generation_task
+                    try:
+                        answer = await generation_task
+                    except asyncio.CancelledError:
+                        if draft_session["stopped"]:
+                            logger.info("Telegram rich draft generation stopped.")
+                            return
+                        raise
                 if (
                     search_outcome is not None
                     and search_outcome.status == "ok"
@@ -329,19 +361,13 @@ async def chat(
                         search_outcome,
                     )
             finally:
+                unregister_rich_draft(context.application, draft_key)
                 answer_started.set()
                 typing_task.cancel()
                 typing_task.add_done_callback(_observe_background_task)
                 if preview_task is not None:
                     preview_task.cancel()
-                    try:
-                        await asyncio.wait_for(preview_task, timeout=0.05)
-                    except asyncio.CancelledError:
-                        pass
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "Telegram rich draft handoff timed out."
-                        )
+                    preview_task.add_done_callback(_observe_background_task)
         except ImageUnavailable as error:
             await update.effective_message.reply_text(str(error))
             return

@@ -1,32 +1,39 @@
 import asyncio
+import ipaddress
 import logging
+import math
 import re
 import secrets
 import time
+from collections import OrderedDict
 from html import escape
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from telegram import MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import clean_user_text, format_answer
+from services.rich import (
+    RICH_HTML_ATTRIBUTES,
+    RICH_HTML_TAGS,
+    RICH_LIMITS,
+    is_rtl_text,
+)
 
 logger = logging.getLogger(__name__)
 
-MAX_RICH_MESSAGE_LENGTH = 32768
-_RICH_TAGS = {
-    "a", "aside", "b", "blockquote", "br", "caption", "cite", "code",
-    "del", "details", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
-    "hr", "ins", "li", "mark", "ol", "p", "pre", "s", "strong",
-    "sub", "summary", "sup", "table", "td", "th", "tr", "tg-math",
-    "tg-math-block", "tg-spoiler", "tg-thinking", "tg-time", "u", "ul",
-}
-_VOID_TAGS = {"br", "hr"}
+MAX_RICH_MESSAGE_LENGTH = RICH_LIMITS["text_characters"]
+MAX_RICH_MARKUP_LENGTH = 131072
+_RICH_TAGS = RICH_HTML_TAGS
+_VOID_TAGS = {"br", "hr", "img", "input", "tg-map"}
 _BLOCK_TAGS = {
-    "aside", "blockquote", "caption", "details", "footer", "h1", "h2",
-    "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "table",
-    "tr", "ul",
+    "aside", "blockquote", "details", "footer", "h1", "h2", "h3", "h4",
+    "h5", "h6", "hr", "li", "ol", "p", "pre", "table", "tr", "ul",
+    "figure", "figcaption", "tg-map", "tg-collage", "tg-slideshow",
+    "tg-button-row", "tg-document", "img", "video", "audio", "tg-math-block",
 }
+_BLOCK_COUNT_TAGS = _BLOCK_TAGS
 _BLOCK_TAG_PATTERN = re.compile(
     r"<(?P<end>/)?(?P<tag>[A-Za-z][A-Za-z0-9:-]*)"
     r"(?:\s+[^<>]*?)?(?P<self_close>/)?>"
@@ -34,60 +41,318 @@ _BLOCK_TAG_PATTERN = re.compile(
 
 
 class _RichHTMLValidator(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
+    def __init__(self, *, allow_draft_tags=False):
+        super().__init__(convert_charrefs=False)
+        self.allow_draft_tags = allow_draft_tags
         self.stack = []
+        self.character_count = 0
+        self.block_count = 0
+        self.media_count = 0
+        self.anchors = set()
+        self.references = set()
+        self.anchor_links = []
+        self.tables = []
+        self.inline_button_counts = {}
+        self._button_row_counts = []
+        self._details_summary_counts = []
+
+    @staticmethod
+    def _bool_attribute(value, name):
+        if value is not None:
+            raise ValueError(f"Invalid {name} attribute.")
+
+    @staticmethod
+    def _integer(value, name, low=-2147483648, high=2147483647):
+        if value is None or not re.fullmatch(r"-?\d{1,10}", value):
+            raise ValueError(f"Invalid {name} attribute.")
+        parsed = int(value)
+        if not low <= parsed <= high:
+            raise ValueError(f"Invalid {name} attribute.")
+        return parsed
+
+    @staticmethod
+    def _safe_http_url(value):
+        try:
+            parsed = urlsplit(value or "")
+            host = parsed.hostname
+            if parsed.scheme not in {"http", "https"} or not host:
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            if host.lower() == "localhost" or host.lower().endswith((".localhost", ".local")):
+                return False
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                return True
+            return address.is_global
+        except (ValueError, UnicodeError):
+            return False
+
+    @classmethod
+    def _safe_link(cls, value):
+        if cls._safe_http_url(value):
+            return True
+        if re.fullmatch(r"tg://user\?id=[1-9]\d{0,19}", value or ""):
+            return True
+        if (value or "").startswith("mailto:"):
+            return bool(re.fullmatch(r"mailto:[^\s@]+@[^\s@]+", value))
+        if (value or "").startswith("tel:"):
+            return bool(re.fullmatch(r"tel:\+?[0-9(). -]{3,32}", value))
+        return bool(re.fullmatch(r"#[A-Za-z0-9_-]{1,64}", value or ""))
 
     def _validate_attributes(self, tag, attributes):
         attrs = dict(attributes)
         if len(attrs) != len(attributes):
             raise ValueError("Duplicate rich HTML attributes.")
+        if set(attrs) - RICH_HTML_ATTRIBUTES.get(tag, set()):
+            raise ValueError("Unsupported rich HTML attributes.")
 
         if tag == "a":
             if set(attrs) == {"href"}:
                 href = attrs["href"] or ""
-                if not (
-                    href.startswith(("https://", "http://", "mailto:", "tel:"))
-                    or re.fullmatch(r"tg://user\?id=\d+", href)
-                    or re.fullmatch(r"#[A-Za-z0-9_-]+", href)
-                ):
+                if not self._safe_link(href):
                     raise ValueError("Unsupported rich HTML link.")
+                if href.startswith("#"):
+                    self.anchor_links.append(href[1:])
             elif set(attrs) == {"name"}:
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", attrs["name"] or ""):
+                name = attrs["name"] or ""
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
                     raise ValueError("Invalid rich HTML anchor.")
+                if name in self.anchors or name in self.references:
+                    raise ValueError("Duplicate rich HTML anchor.")
+                self.anchors.add(name)
             else:
                 raise ValueError("Unsupported rich HTML link attributes.")
-        elif tag == "code" and set(attrs) == {"class"}:
+        elif tag == "code" and attrs:
+            if self.stack[-1:] != ["pre"]:
+                raise ValueError("A language can only be set inside preformatted code.")
             if not re.fullmatch(
                 r"language-[A-Za-z0-9_+-]{1,32}",
                 attrs["class"] or "",
             ):
                 raise ValueError("Invalid rich HTML code language.")
-        elif tag == "tg-time" and set(attrs) == {"unix"}:
-            if not re.fullmatch(r"\d{1,15}", attrs["unix"] or ""):
+        elif tag == "tg-emoji":
+            if set(attrs) != {"emoji-id"} or not re.fullmatch(r"\d{1,24}", attrs["emoji-id"] or ""):
+                raise ValueError("Invalid Telegram custom emoji.")
+        elif tag == "tg-time":
+            if "unix" not in attrs or not re.fullmatch(r"-?\d{1,15}", attrs["unix"] or ""):
                 raise ValueError("Invalid rich HTML timestamp.")
-        elif tag == "blockquote" and set(attrs) == {"expandable"}:
-            if attrs["expandable"] is not None:
-                raise ValueError("Invalid expandable quotation.")
-        elif tag == "details" and set(attrs) == {"open"}:
-            if attrs["open"] is not None:
-                raise ValueError("Invalid rich HTML details block.")
-        elif not attrs:
-            return
-        else:
-            raise ValueError("Unsupported rich HTML attributes.")
+            fmt = attrs.get("format", "") or ""
+            if not re.fullmatch(r"(?:r|w?[dD]?[tT]?)", fmt):
+                raise ValueError("Invalid Telegram date-time format.")
+        elif tag == "blockquote" and "expandable" in attrs:
+            self._bool_attribute(attrs["expandable"], "expandable")
+        elif tag == "details" and "open" in attrs:
+            self._bool_attribute(attrs["open"], "open")
+        elif tag == "ol":
+            if "start" in attrs:
+                self._integer(attrs["start"], "ordered list start")
+            if attrs.get("type") not in (None, "1", "a", "A", "i", "I"):
+                raise ValueError("Invalid ordered list type.")
+            if "reversed" in attrs:
+                self._bool_attribute(attrs["reversed"], "reversed")
+        elif tag == "li":
+            if "value" in attrs:
+                self._integer(attrs["value"], "list item value")
+            if attrs.get("type") not in (None, "1", "a", "A", "i", "I"):
+                raise ValueError("Invalid list item type.")
+        elif tag == "input":
+            if attrs.get("type") != "checkbox" or set(attrs) - {"type", "checked"}:
+                raise ValueError("Only checklist input is supported.")
+            if "checked" in attrs:
+                self._bool_attribute(attrs["checked"], "checked")
+        elif tag == "img" and (attrs.get("src") or "").startswith("tg://emoji?id="):
+            match = re.fullmatch(r"tg://emoji\?id=(\d{1,24})", attrs.get("src") or "")
+            if match is None or set(attrs) - {"src", "alt"}:
+                raise ValueError("Invalid custom emoji image attributes.")
+        elif tag in {"img", "video", "audio", "tg-document"}:
+            if not self._safe_http_url(attrs.get("src")):
+                raise ValueError("Media must use a public HTTP or HTTPS URL.")
+            if "tg-spoiler" in attrs:
+                self._bool_attribute(attrs["tg-spoiler"], "tg-spoiler")
+            if tag == "img" and "alt" in attrs and attrs["alt"] is None:
+                raise ValueError("Image alternative text must be a string.")
+            self.media_count += 1
+            if self.media_count > RICH_LIMITS["media_attachments"]:
+                raise ValueError("Rich media attachment limit exceeded.")
+        elif tag == "tg-map":
+            if not {"lat", "long"}.issubset(attrs):
+                raise ValueError("A map requires latitude and longitude.")
+            try:
+                lat, lon = float(attrs["lat"]), float(attrs["long"])
+                if not math.isfinite(lat) or not math.isfinite(lon):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("Invalid map coordinates.") from None
+            if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+                raise ValueError("Map coordinates are outside valid ranges.")
+            if "zoom" in attrs:
+                self._integer(attrs["zoom"], "map zoom", *RICH_LIMITS["map_zoom"])
+        elif tag == "table":
+            for flag in ("bordered", "striped", "compact"):
+                if flag in attrs:
+                    self._bool_attribute(attrs[flag], flag)
+        elif tag in {"td", "th"}:
+            for span in ("colspan", "rowspan"):
+                if span in attrs:
+                    self._integer(attrs[span], span, 1, 1000)
+            if attrs.get("align") not in (None, "left", "center", "right"):
+                raise ValueError("Invalid table cell alignment.")
+            if attrs.get("valign") not in (None, "top", "middle", "bottom"):
+                raise ValueError("Invalid table cell vertical alignment.")
+        elif tag == "tg-reference":
+            name = attrs.get("name") or ""
+            if set(attrs) != {"name"} or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+                raise ValueError("Invalid rich reference.")
+            if name in self.anchors or name in self.references:
+                raise ValueError("Duplicate rich reference.")
+            self.references.add(name)
+        elif tag == "tg-button-row":
+            if attrs.get("align") not in (None, "left", "center", "right"):
+                raise ValueError("Invalid button row alignment.")
+        elif tag == "tg-button":
+            self._validate_button(attrs)
+
+    def _validate_button(self, attrs):
+        action = attrs.get("type")
+        style = attrs.get("style")
+        if action is None or style not in (None, "danger", "success", "primary", "link"):
+            raise ValueError("Invalid rich button type or style.")
+        if style == "link" and action != "callback_data":
+            raise ValueError("Link style is only supported for callback buttons.")
+        action_fields = {
+            "url": {"url"},
+            "copy_text": {"text"},
+            "disabled": set(),
+            "callback_data": {"data"},
+        }
+        allowed_actions = {"url", "copy_text", "disabled", "callback_data"}
+        if action not in allowed_actions:
+            raise ValueError("This rich button action is unavailable in Tard.")
+        required = action_fields[action]
+        common = {"type", "style"}
+        if set(attrs) - common != required:
+            raise ValueError("Rich button action fields do not match its type.")
+        if action == "url" and not self._safe_link(attrs.get("url")):
+            raise ValueError("Rich button URL is not safe.")
+        if action == "copy_text" and (
+            not attrs.get("text") or len(attrs["text"]) > 256
+        ):
+            raise ValueError("Copy button text is missing or too long.")
+        if action == "callback_data":
+            data = attrs.get("data") or ""
+            if not 1 <= len(data.encode("utf-8")) <= RICH_LIMITS["callback_data_bytes"][1]:
+                raise ValueError("Callback data must be 1-64 bytes.")
+            raise ValueError("No callback action is registered for this button.")
 
     def _start(self, tag, attrs, self_closing=False):
         if tag not in _RICH_TAGS:
             raise ValueError(f"Unsupported rich HTML tag: {tag}")
+        if tag == "tg-thinking" and not self.allow_draft_tags:
+            raise ValueError("Thinking placeholders are draft-only.")
         self._validate_attributes(tag, attrs)
+        if tag in _BLOCK_COUNT_TAGS or (tag == "a" and "name" in dict(attrs)):
+            self.block_count += 1
+            if self.block_count > RICH_LIMITS["blocks"]:
+                raise ValueError("Rich block limit exceeded.")
+        if tag in {"table", "tr", "td", "th"}:
+            self._validate_table_structure(tag, attrs)
+        if tag == "summary":
+            if self.stack[-1:] != ["details"]:
+                raise ValueError("A details summary must be inside details.")
+            self._details_summary_counts[-1] += 1
+            if self._details_summary_counts[-1] > 1:
+                raise ValueError("A details block can have one summary.")
+        if tag == "cite" and not any(parent in self.stack for parent in ("blockquote", "aside", "figure", "figcaption")):
+            raise ValueError("A citation must belong to a quotation or figure.")
+        if tag == "input" and not self.stack[-1:] == ["li"]:
+            raise ValueError("A checklist input must be inside a list item.")
+        if tag == "li" and not any(parent in self.stack for parent in ("ul", "ol")):
+            raise ValueError("List items must be inside a list.")
+        if tag in {"ul", "ol"} and self.stack[-1:] == ["table"]:
+            raise ValueError("Lists cannot be table children.")
+        if tag == "caption" and self.stack[-1:] != ["table"]:
+            raise ValueError("A table caption must be inside a table.")
+        if tag == "figcaption" and not any(parent in self.stack for parent in ("figure", "tg-collage", "tg-slideshow")):
+            raise ValueError("A figure caption must belong to a media figure.")
+        if self.stack[-1:] == ["tg-button-row"] and tag != "tg-button":
+            raise ValueError("A rich button row can contain only buttons.")
+        if self.stack[-1:] in (["ul"], ["ol"]) and tag != "li":
+            raise ValueError("A list can contain only list items.")
+        if self.stack[-1:] == ["details"] and tag == "details":
+            raise ValueError("Details blocks cannot be directly nested.")
+        if tag in {"img", "video", "audio", "tg-document", "tg-map"} and any(
+            parent in self.stack for parent in {"p", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "summary"}
+        ):
+            raise ValueError("Media and maps must be separate rich blocks.")
+        if tag in _BLOCK_TAGS and any(parent in self.stack for parent in {"td", "th"}):
+            raise ValueError("Table cells can contain only inline content.")
+        if "table" in self.stack:
+            parent = self.stack[-1] if self.stack else ""
+            if parent == "table" and tag not in {"caption", "tr"}:
+                raise ValueError("A table can contain only a caption and rows.")
+            if parent == "tr" and tag not in {"td", "th"}:
+                raise ValueError("A table row can contain only cells.")
+        if "tg-button" in self.stack and tag not in {"tg-emoji", "tg-time"}:
+            raise ValueError("Rich button text supports only plain text, custom emoji and time.")
+        if tag == "tg-button":
+            row_index = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i] == "tg-button-row"), None)
+            key = ("row", row_index) if row_index is not None else ("inline", tuple(self.stack))
+            self.inline_button_counts[key] = self.inline_button_counts.get(key, 0) + 1
+            if self.inline_button_counts[key] > RICH_LIMITS["buttons_per_row"]:
+                raise ValueError("Rich button row limit exceeded.")
+            if row_index is not None:
+                self._button_row_counts[-1] += 1
         if self_closing:
             if tag not in _VOID_TAGS:
                 raise ValueError("Unexpected self-closing rich HTML tag.")
         elif tag not in _VOID_TAGS:
             self.stack.append(tag)
-            if len(self.stack) > 16:
+            if tag == "table":
+                self.tables.append({"row_index": -1, "occupied": set()})
+            if tag == "details":
+                self._details_summary_counts.append(0)
+            if tag == "tg-button-row":
+                self._button_row_counts.append(0)
+            if len(self.stack) > RICH_LIMITS["nesting_depth"]:
                 raise ValueError("Rich HTML nesting limit exceeded.")
+
+    def _validate_table_structure(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "table":
+            if "table" in self.stack:
+                raise ValueError("Nested tables are not supported.")
+            return
+        if not self.tables:
+            raise ValueError("Table elements must be inside a table.")
+        if tag == "tr":
+            if not self.stack or self.stack[-1] != "table":
+                raise ValueError("Table rows must be direct children of a table.")
+            self.tables[-1]["row_index"] += 1
+            return
+        if tag in {"td", "th"}:
+            if not self.stack or self.stack[-1] != "tr":
+                raise ValueError("Table cells must be inside a row.")
+            colspan = int(attrs.get("colspan") or 1)
+            rowspan = int(attrs.get("rowspan") or 1)
+            table = self.tables[-1]
+            row = table["row_index"]
+            column = 0
+            while column + colspan <= RICH_LIMITS["table_columns"] and any(
+                (future_row, future_column) in table["occupied"]
+                for future_row in range(row, row + rowspan)
+                for future_column in range(column, column + colspan)
+            ):
+                column += 1
+            if column + colspan > RICH_LIMITS["table_columns"]:
+                raise ValueError("Table column limit exceeded.")
+            for future_row in range(row, row + rowspan):
+                for future_column in range(column, column + colspan):
+                    coordinate = (future_row, future_column)
+                    if coordinate in table["occupied"]:
+                        raise ValueError("Overlapping merged table cells.")
+                    table["occupied"].add(coordinate)
 
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs)
@@ -96,8 +361,41 @@ class _RichHTMLValidator(HTMLParser):
         self._start(tag, attrs, self_closing=True)
 
     def handle_endtag(self, tag):
-        if tag in _VOID_TAGS or not self.stack or self.stack.pop() != tag:
+        if tag in _VOID_TAGS or not self.stack or self.stack[-1] != tag:
             raise ValueError("Mismatched rich HTML tags.")
+        self.stack.pop()
+        if tag == "table":
+            table = self.tables.pop()
+            if table["occupied"] and max(row for row, _ in table["occupied"]) > table["row_index"]:
+                raise ValueError("A merged cell extends beyond the table rows.")
+        if tag == "details":
+            if self._details_summary_counts.pop() != 1:
+                raise ValueError("A details block requires one summary.")
+        if tag == "tg-button-row" and self._button_row_counts.pop() == 0:
+            raise ValueError("A rich button row must contain a button.")
+
+    def handle_data(self, data):
+        self.character_count += len(data)
+        if self.character_count > MAX_RICH_MESSAGE_LENGTH:
+            raise ValueError("Rich message text limit exceeded.")
+
+    def handle_entityref(self, name):
+        allowed = set((
+            "lt", "gt", "amp", "quot", "apos", "nbsp", "hellip", "mdash",
+            "ndash", "lsquo", "rsquo", "ldquo", "rdquo",
+        ))
+        if name not in allowed:
+            raise ValueError("Unsupported named HTML entity.")
+        self.character_count += 1
+
+    def handle_charref(self, name):
+        try:
+            value = int(name[1:], 16) if name.lower().startswith("x") else int(name, 10)
+            if value < 0 or value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Invalid numeric HTML entity.") from None
+        self.character_count += 1
 
     def handle_comment(self, data):
         raise ValueError("Rich HTML comments are not supported.")
@@ -105,27 +403,142 @@ class _RichHTMLValidator(HTMLParser):
     def handle_decl(self, decl):
         raise ValueError("Rich HTML declarations are not supported.")
 
+    def handle_pi(self, data):
+        raise ValueError("Rich HTML processing instructions are not supported.")
+
     def validate(self, text):
+        if len(text) > MAX_RICH_MARKUP_LENGTH:
+            raise ValueError("Rich message markup exceeds the local safety bound.")
         self.feed(text)
         self.close()
         if self.stack:
             raise ValueError("Unclosed rich HTML tag.")
+        if self.tables or self._details_summary_counts:
+            raise ValueError("Unclosed rich component.")
+        targets = self.anchors | self.references
+        if any(target not in targets for target in self.anchor_links):
+            raise ValueError("Rich message contains an unresolved anchor link.")
 
+
+class _GeneratedRichGate(HTMLParser):
+    """Keep model supplied media and maps only when a resolver approved them."""
+
+    _MEDIA = {"img", "video", "audio", "tg-document"}
+
+    def __init__(self, media_urls, map_coordinates):
+        super().__init__(convert_charrefs=False)
+        self.media_urls = set(media_urls)
+        self.map_coordinates = set(map_coordinates)
+        self.output = []
+        self.media_stack = []
+
+    def _keep_media(self, tag, attrs):
+        values = dict(attrs)
+        src = values.get("src") or ""
+        if tag == "img" and src.startswith("tg://emoji?id="):
+            return True
+        return src in self.media_urls
+
+    def handle_starttag(self, tag, attrs):
+        raw = self.get_starttag_text()
+        if tag in self._MEDIA:
+            keep = self._keep_media(tag, attrs)
+            if tag != "img":
+                self.media_stack.append((tag, keep))
+            if keep:
+                self.output.append(raw)
+            elif tag == "img":
+                alternative = dict(attrs).get("alt")
+                if alternative:
+                    self.output.append(escape(alternative))
+            return
+        if tag == "tg-map":
+            values = dict(attrs)
+            try:
+                key = (round(float(values["lat"]), 7), round(float(values["long"]), 7))
+            except (KeyError, TypeError, ValueError):
+                return
+            if key in self.map_coordinates:
+                self.output.append(raw if raw.rstrip().endswith("/>") else raw[:-1] + "/>")
+            return
+        if tag in {"tg-collage", "tg-slideshow"} and not self.media_urls:
+            return
+        self.output.append(raw)
+
+    def handle_startendtag(self, tag, attrs):
+        raw = self.get_starttag_text()
+        if tag in self._MEDIA:
+            if self._keep_media(tag, attrs):
+                self.output.append(raw)
+            elif tag == "img":
+                alternative = dict(attrs).get("alt")
+                if alternative:
+                    self.output.append(escape(alternative))
+            return
+        if tag == "tg-map":
+            values = dict(attrs)
+            try:
+                key = (round(float(values["lat"]), 7), round(float(values["long"]), 7))
+            except (KeyError, TypeError, ValueError):
+                return
+            if key in self.map_coordinates:
+                self.output.append(raw)
+            return
+        self.output.append(raw)
+
+    def handle_endtag(self, tag):
+        if tag in self._MEDIA:
+            for index in range(len(self.media_stack) - 1, -1, -1):
+                media_tag, keep = self.media_stack[index]
+                if media_tag == tag:
+                    del self.media_stack[index:]
+                    if keep:
+                        self.output.append(f"</{tag}>")
+                    break
+            return
+        if tag == "tg-map":
+            return
+        if tag in {"tg-collage", "tg-slideshow"} and not self.media_urls:
+            return
+        self.output.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.output.append(data)
+
+    def handle_entityref(self, name):
+        self.output.append(f"&{name};")
+
+    def handle_charref(self, name):
+        self.output.append(f"&#{name};")
+
+    def handle_comment(self, data):
+        self.output.append(f"<!--{data}-->")
+
+    def sanitize(self, text):
+        self.feed(text)
+        self.close()
+        return "".join(self.output)
+
+
+def sanitize_generated_rich_html(
+    text,
+    *,
+    allowed_media_urls=(),
+    allowed_map_coordinates=(),
+):
+    parser = _GeneratedRichGate(allowed_media_urls, allowed_map_coordinates)
+    return parser.sanitize(text)
 
 class _PlainTextExtractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
-        self.spoiler_depth = 0
         self._link_hrefs = []
         self.code_depth = 0
 
     def handle_starttag(self, tag, attrs):
         if tag in {"code", "pre"}:
             self.code_depth += 1
-        if tag == "tg-spoiler":
-            self.spoiler_depth += 1
-            return
         if tag == "a":
             href = next(
                 (
@@ -136,8 +549,17 @@ class _PlainTextExtractor(HTMLParser):
                 None,
             )
             self._link_hrefs.append(href)
-        if self.spoiler_depth:
-            return
+        if tag == "tg-button":
+            action = dict(attrs)
+            self._link_hrefs.append(
+                action.get("url") if action.get("type") == "url" else None
+            )
+        if tag == "img":
+            alternative = next(
+                (value for name, value in attrs if name.lower() == "alt"), None
+            )
+            if alternative:
+                self.parts.append(alternative)
         if tag in {"td", "th"}:
             if self.parts and not self.parts[-1].endswith("\n"):
                 self.parts.append(" | ")
@@ -145,33 +567,35 @@ class _PlainTextExtractor(HTMLParser):
             self.parts.append("\n")
 
     def handle_startendtag(self, tag, attrs):
-        if self.spoiler_depth:
-            return
+        if tag == "img":
+            alternative = next(
+                (value for name, value in attrs if name.lower() == "alt"), None
+            )
+            if alternative:
+                self.parts.append(alternative)
         if tag in _BLOCK_TAGS or tag in {"br", "summary"}:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag == "tg-spoiler":
-            self.spoiler_depth = max(0, self.spoiler_depth - 1)
-            return
         if tag == "a":
             href = self._link_hrefs.pop() if self._link_hrefs else None
-            if href and not self.spoiler_depth:
+            if href and not href.startswith("#"):
+                self.parts.append(f" ({href})")
+        if tag == "tg-button":
+            href = self._link_hrefs.pop() if self._link_hrefs else None
+            if href and not href.startswith("#"):
                 self.parts.append(f" ({href})")
         if tag in {"code", "pre"}:
             self.code_depth = max(0, self.code_depth - 1)
-        if self.spoiler_depth:
-            return
         if tag in _BLOCK_TAGS or tag in {"br", "summary"}:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        if not self.spoiler_depth:
-            self.parts.append(
-                data
-                if self.code_depth
-                else clean_user_text(data)
-            )
+        self.parts.append(
+            data
+            if self.code_depth
+            else clean_user_text(data)
+        )
 
 
 def plain_text(text):
@@ -181,13 +605,111 @@ def plain_text(text):
     return re.sub(r"\n{3,}", "\n\n", "".join(extractor.parts)).strip()
 
 
-def is_valid_rich_html(text):
-    if not text or len(text) > MAX_RICH_MESSAGE_LENGTH:
-        return False
-    validator = _RichHTMLValidator()
+def _rich_validator(text, *, allow_draft_tags=False):
+    validator = _RichHTMLValidator(allow_draft_tags=allow_draft_tags)
+    validator.validate(text)
+    return validator
+
+
+def rich_text_character_count(text):
     try:
-        validator.validate(text)
-    except ValueError:
+        return _rich_validator(text, allow_draft_tags=True).character_count
+    except (ValueError, AssertionError):
+        return len(plain_text(text))
+
+
+def rich_block_count(text):
+    try:
+        return _rich_validator(text, allow_draft_tags=True).block_count
+    except (ValueError, AssertionError):
+        return 1
+
+
+def rich_message_payload(html, *, skip_entity_detection=False):
+    """Build the transport object without counting its JSON or HTML syntax."""
+    payload = {"html": html}
+    if skip_entity_detection:
+        payload["skip_entity_detection"] = True
+    if is_rtl_text(plain_text(html)):
+        payload["is_rtl"] = True
+    return payload
+
+
+_CUSTOM_EMOJI_CACHE = OrderedDict()
+_CUSTOM_EMOJI_TAG = re.compile(
+    r'<tg-emoji\b(?P<attrs>[^>]*)>(?P<text>[\s\S]*?)</tg-emoji\s*>', re.I
+)
+_CUSTOM_EMOJI_ID = re.compile(r'\bemoji-id\s*=\s*(["\'])(\d{1,24})\1', re.I)
+_CUSTOM_EMOJI_IMAGE = re.compile(
+    r'<img\b(?=[^>]*\bsrc\s*=\s*(["\'])tg://emoji\?id=(\d{1,24})\1)[^>]*?/?>',
+    re.I,
+)
+
+
+async def verify_custom_emoji(html, bot):
+    """Verify custom emoji IDs once on demand; degrade unknown IDs to text."""
+    matches = list(_CUSTOM_EMOJI_TAG.finditer(html))
+    image_matches = list(_CUSTOM_EMOJI_IMAGE.finditer(html))
+    ids = set()
+    for match in matches:
+        identifier = _CUSTOM_EMOJI_ID.search(match.group("attrs"))
+        if identifier:
+            ids.add(identifier.group(2))
+    ids.update(match.group(2) for match in image_matches)
+    if not ids:
+        return html
+
+    missing = [identifier for identifier in sorted(ids) if identifier not in _CUSTOM_EMOJI_CACHE]
+    verified = {identifier for identifier in ids if _CUSTOM_EMOJI_CACHE.get(identifier)}
+    if missing:
+        try:
+            response = await bot.do_api_request(
+                "getCustomEmojiStickers",
+                {"custom_emoji_ids": missing[:200]},
+            )
+            returned = set()
+            for sticker in response or ():
+                if hasattr(sticker, "to_dict"):
+                    sticker = sticker.to_dict()
+                if isinstance(sticker, dict):
+                    value = sticker.get("custom_emoji_id")
+                    if value is not None:
+                        returned.add(str(value))
+            for identifier in missing[:200]:
+                _CUSTOM_EMOJI_CACHE[identifier] = identifier in returned
+            verified.update(returned)
+        except Exception as error:
+            logger.warning(
+                "Custom emoji verification unavailable (reason=%s).",
+                type(error).__name__,
+            )
+        while len(_CUSTOM_EMOJI_CACHE) > 512:
+            _CUSTOM_EMOJI_CACHE.popitem(last=False)
+
+    def replace_tag(match):
+        identifier = _CUSTOM_EMOJI_ID.search(match.group("attrs"))
+        if identifier and identifier.group(2) in verified:
+            return match.group(0)
+        return escape(plain_text(match.group("text")))
+
+    html = _CUSTOM_EMOJI_TAG.sub(replace_tag, html)
+
+    def replace_image(match):
+        identifier = match.group(2)
+        if identifier in verified:
+            return match.group(0)
+        alternative = re.search(r'\balt\s*=\s*(["\'])(.*?)\1', match.group(0), re.I | re.S)
+        return escape(alternative.group(2)) if alternative else ""
+
+    return _CUSTOM_EMOJI_IMAGE.sub(replace_image, html)
+
+
+def is_valid_rich_html(text, *, allow_draft_tags=False):
+    if not text:
+        return False
+    try:
+        _rich_validator(text, allow_draft_tags=allow_draft_tags)
+    except Exception:
         return False
     return True
 
@@ -355,18 +877,35 @@ def _top_level_blocks(text):
 
 
 def _split_rich_answer(text):
-    if len(text) <= MAX_RICH_MESSAGE_LENGTH:
+    if (
+        is_valid_rich_html(text)
+        and rich_text_character_count(text) <= MAX_RICH_MESSAGE_LENGTH
+        and rich_block_count(text) <= RICH_LIMITS["blocks"]
+    ):
         return [text]
 
     chunks = []
     current = ""
+    current_chars = 0
+    current_blocks = 0
     for block in _top_level_blocks(text):
-        if len(block) > MAX_RICH_MESSAGE_LENGTH:
+        if not is_valid_rich_html(block):
             return None
-        if current and len(current) + len(block) > MAX_RICH_MESSAGE_LENGTH:
+        block_chars = rich_text_character_count(block)
+        block_count = rich_block_count(block)
+        if block_chars > MAX_RICH_MESSAGE_LENGTH or block_count > RICH_LIMITS["blocks"]:
+            return None
+        if current and (
+            current_chars + block_chars > MAX_RICH_MESSAGE_LENGTH
+            or current_blocks + block_count > RICH_LIMITS["blocks"]
+        ):
             chunks.append(current)
             current = ""
+            current_chars = 0
+            current_blocks = 0
         current += block
+        current_chars += block_chars
+        current_blocks += block_count
     if current:
         chunks.append(current)
     return chunks or None
@@ -392,14 +931,12 @@ def recover_rich_blocks(text):
 
 
 def _preview_rich_message(text):
-    html = format_answer(text, streaming=True)
+    html = sanitize_generated_rich_html(format_answer(text, streaming=True))
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
     if not is_valid_rich_html(html):
         return None
-    if len(html) > MAX_RICH_MESSAGE_LENGTH:
-        return None
-    return {"html": html} if html else None
+    return rich_message_payload(html) if html else None
 
 
 def preview_boundary(text):
@@ -411,6 +948,43 @@ def preview_boundary(text):
 def retry_seconds(error):
     delay = error.retry_after
     return delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+
+
+def register_rich_draft(application, chat_id, thread_id, draft, session):
+    key = (chat_id, thread_id, draft.draft_id)
+    application.bot_data.setdefault("rich_drafts", {})[key] = session
+    return key
+
+
+def unregister_rich_draft(application, key):
+    if key is None:
+        return
+    sessions = application.bot_data.get("rich_drafts", {})
+    sessions.pop(key, None)
+
+
+async def stop_message_generation(update, context):
+    """Handle Bot API 10.0+ stop updates retained by PTB 22.8 as api_kwargs."""
+    payload = (getattr(update, "api_kwargs", None) or {}).get(
+        "stopped_message_generation"
+    )
+    if not isinstance(payload, dict):
+        return
+    chat = payload.get("chat")
+    if hasattr(chat, "to_dict"):
+        chat = chat.to_dict()
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    draft_id = payload.get("draft_id")
+    if chat_id is None or draft_id is None:
+        return
+    key = (chat_id, payload.get("message_thread_id"), draft_id)
+    session = context.application.bot_data.get("rich_drafts", {}).get(key)
+    if session is None:
+        return
+    session["stopped"] = True
+    task = session.get("generation_task")
+    if task is not None and not task.done():
+        task.cancel()
 
 
 class RichMessageDraft:
@@ -494,6 +1068,8 @@ class RichMessageDraft:
             "chat_id": self.message.chat_id,
             "draft_id": self.draft_id,
             "rich_message": rich_message,
+            "can_stop": True,
+            "keep_on_stop": True,
         }
         if self.message.message_thread_id is not None:
             parameters["message_thread_id"] = self.message.message_thread_id
@@ -575,6 +1151,12 @@ class RichMessageDraft:
                 continue
 
             rich_message = _preview_rich_message(source)
+            if rich_message is not None:
+                verified_html = await verify_custom_emoji(
+                    rich_message["html"],
+                    self.bot,
+                )
+                rich_message = rich_message_payload(verified_html)
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
                     rich_message,
@@ -623,7 +1205,7 @@ async def reply_answer(
 
     parameters = {
         "chat_id": message.chat_id,
-        "rich_message": {"html": text},
+        "rich_message": rich_message_payload(text),
     }
     if reply_to_original:
         parameters["reply_parameters"] = {
@@ -665,6 +1247,8 @@ async def send_answer(
         anchor = _native_mention_anchor(user_id, name)
         answer = answer.replace(token, anchor, 1)
         answer = answer.replace(token, "")
+    answer = sanitize_generated_rich_html(answer)
+    answer = await verify_custom_emoji(answer, bot)
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
     chunks = _split_rich_answer(answer)

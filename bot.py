@@ -34,6 +34,7 @@ from services.model import create_client
 from services.queue import UserRequestQueue
 from services.events import GroupEventQueue
 from services.group_memory import GroupMemoryStore
+from services.messaging import stop_message_generation
 from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ ALLOWED_UPDATES = [
     "guest_message",
     "my_chat_member",
     "chat_member",
+    "stopped_message_generation",
 ]
 
 
@@ -248,6 +250,7 @@ def build_application(bot_token):
         .build()
     )
 
+    app.add_handler(TypeHandler(Update, stop_message_generation), group=-2)
     app.add_handler(TypeHandler(Update, ingest_group_message), group=-1)
     app.add_handler(
         MessageHandler(

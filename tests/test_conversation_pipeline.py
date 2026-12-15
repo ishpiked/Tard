@@ -16,6 +16,7 @@ from telegram.request import BaseRequest
 from telegram.ext import CommandHandler
 
 from bot import (
+    ALLOWED_UPDATES,
     COMMANDS,
     _initialize,
     build_application,
@@ -36,10 +37,17 @@ from services.messaging import (
     _preview_rich_message,
     is_valid_rich_html,
     plain_text,
+    rich_block_count,
+    rich_message_payload,
+    rich_text_character_count,
     recover_rich_blocks,
     reply_plain_answer,
+    sanitize_generated_rich_html,
     send_answer,
+    stop_message_generation,
+    verify_custom_emoji,
 )
+from services.rich import CAPABILITY_REGISTRY, presentation_guidance
 from services.model import (
     ENABLE_THINKING,
     MAX_TOKENS,
@@ -126,6 +134,149 @@ class FakeMessage:
 
 
 class FormattingTests(unittest.TestCase):
+    def test_versioned_capability_registry_and_intent_guidance(self):
+        self.assertEqual(CAPABILITY_REGISTRY["schema"]["bot_api_version"], "10.5")
+        self.assertEqual(CAPABILITY_REGISTRY["limits"]["text_characters"], 32768)
+        self.assertIn("sendRichMessageDraft", CAPABILITY_REGISTRY["methods"])
+        self.assertFalse(CAPABILITY_REGISTRY["widgets"]["implemented"])
+        self.assertIn("table", CAPABILITY_REGISTRY["rich_block_types"])
+        simple = presentation_guidance("yo", "group")
+        self.assertIn("group chat", simple)
+        self.assertNotIn("For code,", simple)
+        comparison = presentation_guidance("Compare these options")
+        self.assertIn("compact native Markdown table", comparison)
+        code = presentation_guidance("Show me the code")
+        self.assertIn("preserve exact literals and indentation", code)
+
+    def test_inline_rich_entities_preserve_italics_emoji_and_math(self):
+        rendered = format_answer(
+            "**bold** *italic* ~~old~~ ==key== ||spoiler|| `x < y` "
+            "H<sub>2</sub> x<sup>2</sup> <u>underlined</u> 😀 $$x^2$$"
+        )
+        self.assertTrue(is_valid_rich_html(rendered))
+        for tag in (
+            "<b>bold</b>", "<i>italic</i>", "<s>old</s>",
+            "<mark>key</mark>", "<tg-spoiler>spoiler</tg-spoiler>",
+            "<code>x &lt; y</code>", "<sub>2</sub>", "<sup>2</sup>",
+            "<u>underlined</u>", "<tg-math-block>x^2</tg-math-block>",
+        ):
+            self.assertIn(tag, rendered)
+        self.assertIn("😀", plain_text(rendered))
+
+    def test_timestamp_entities_and_supported_html_entities(self):
+        valid = (
+            '<p>Next <tg-time unix="1797372000" format="wDt">'
+            "date</tg-time> &hellip; &#128512; &#x1F600;</p>"
+        )
+        self.assertTrue(is_valid_rich_html(valid))
+        self.assertIn("date", plain_text(valid))
+        self.assertFalse(
+            is_valid_rich_html(
+                '<tg-time unix="1797372000" format="tr">date</tg-time>'
+            )
+        )
+        self.assertFalse(is_valid_rich_html("<p>&copy;</p>"))
+
+    def test_nested_lists_details_quotes_and_footnotes(self):
+        rendered = format_answer(
+            "## Plan\n\n- First\n  - Nested\n- [x] Done\n- [ ] Later\n\n"
+            "> A concise quote\n\nSee source[^src].\n\n[^src]: Verified source"
+        )
+        self.assertTrue(is_valid_rich_html(rendered))
+        self.assertIn("<ul>", rendered)
+        self.assertIn("<input type=\"checkbox\" checked/>", rendered)
+        self.assertIn("<input type=\"checkbox\"/>", rendered)
+        self.assertIn("<blockquote>", rendered)
+        self.assertIn('href="#footnote-src"', rendered)
+        self.assertIn('name="footnote-src"', rendered)
+        details = format_answer(":::details Extra\nUseful context.\n:::")
+        self.assertTrue(is_valid_rich_html(details))
+        self.assertIn("<details><summary>Extra</summary>", details)
+
+    def test_table_alignment_spans_and_invalid_dimensions(self):
+        markdown = format_answer(
+            "| Name | Cost |\n| :--- | ---: |\n| A | 12 |"
+        )
+        self.assertIn('<th align="left">Name</th>', markdown)
+        self.assertIn('<td align="right">12</td>', markdown)
+        self.assertTrue(is_valid_rich_html(markdown))
+
+        merged = (
+            '<table bordered><tr><th rowspan="2">Name</th>'
+            '<th colspan="2">Scores</th></tr><tr><th>A</th><th>B</th>'
+            '</tr><tr><td>Fox</td><td>1</td><td>2</td></tr></table>'
+        )
+        overflow = (
+            '<table><tr><td rowspan="3">A</td><td>B</td></tr>'
+            '<tr><td>C</td></tr></table>'
+        )
+        self.assertTrue(is_valid_rich_html(merged))
+        self.assertFalse(is_valid_rich_html(overflow))
+        too_wide = "<table><tr>" + "<td>x</td>" * 21 + "</tr></table>"
+        self.assertFalse(is_valid_rich_html(too_wide))
+
+    def test_rich_buttons_media_maps_and_draft_restrictions(self):
+        buttons = (
+            '<tg-button-row><tg-button type="url" url="https://example.org">'
+            'Open</tg-button><tg-button type="copy_text" text="copy me">'
+            'Copy</tg-button><tg-button type="disabled">Unavailable'
+            '</tg-button></tg-button-row>'
+        )
+        self.assertTrue(is_valid_rich_html(buttons))
+        self.assertFalse(
+            is_valid_rich_html(
+                '<tg-button type="callback_data" data="x">Run</tg-button>'
+            )
+        )
+        self.assertFalse(
+            is_valid_rich_html(
+                '<tg-button-row>'
+                + '<tg-button type="disabled">x</tg-button>' * 9
+                + '</tg-button-row>'
+            )
+        )
+        self.assertFalse(
+            is_valid_rich_html(
+                '<img src="http://127.0.0.1/private" alt="internal"/>'
+            )
+        )
+        media = '<img src="https://example.org/a.png" alt="A cat"/>'
+        self.assertEqual(sanitize_generated_rich_html(media), "A cat")
+        self.assertEqual(
+            sanitize_generated_rich_html(
+                media,
+                allowed_media_urls={"https://example.org/a.png"},
+            ),
+            media,
+        )
+        coordinate = (51.5, -0.12)
+        map_html = '<tg-map lat="51.5" long="-0.12" zoom="12"/>'
+        self.assertFalse(is_valid_rich_html('<tg-map lat="91" long="0"/>'))
+        self.assertIn(
+            "<tg-map",
+            sanitize_generated_rich_html(
+                map_html,
+                allowed_map_coordinates={coordinate},
+            ),
+        )
+        self.assertNotIn("<tg-map", sanitize_generated_rich_html(map_html))
+        self.assertFalse(is_valid_rich_html("<tg-thinking>Wait</tg-thinking>"))
+        self.assertTrue(
+            is_valid_rich_html(
+                "<tg-thinking>Wait</tg-thinking>", allow_draft_tags=True
+            )
+        )
+
+    def test_text_block_depth_limits_and_fallback_content(self):
+        self.assertEqual(rich_text_character_count("<p>A &amp; 😀</p>"), 5)
+        self.assertEqual(rich_block_count("<p>A</p><h2>B</h2>"), 2)
+        self.assertFalse(is_valid_rich_html("<p>" + "x" * 32769 + "</p>"))
+        self.assertFalse(is_valid_rich_html("<p>x</p>" * 501))
+        deep = "<b>" * 17 + "x" + "</b>" * 17
+        self.assertFalse(is_valid_rich_html(deep))
+        spoiler = "<p>Answer: <tg-spoiler>secret</tg-spoiler></p>"
+        self.assertIn("secret", plain_text(spoiler))
+
     def test_short_answer_stays_plain_and_mixed_markup_normalizes(self):
         self.assertEqual(format_answer("Hello."), "<p>Hello.</p>")
         mixed = format_answer("<b>Hello</b> **there**")
@@ -155,7 +306,9 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("foo-bar", readable)
         self.assertIn("https://example.test/a-b", readable)
         self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
+        self.assertIn("😀", readable)
+        self.assertIn("<i>italic</i>", final)
+        self.assertIn("<i>HTML italic</i>", final)
         self.assertNotIn("<i>", readable)
         self.assertNotIn("<em>", readable)
 
@@ -165,10 +318,14 @@ class FormattingTests(unittest.TestCase):
                 streaming=True,
             )
             if preview:
-                self.assertTrue(is_valid_rich_html(preview))
+                self.assertTrue(
+                    is_valid_rich_html(preview),
+                    f"Invalid streaming preview at {boundary}: {preview}",
+                )
                 preview_text = plain_text(preview)
                 self.assertNotIn("—", preview_text, f"boundary={boundary}")
-                self.assertNotIn("😀", preview_text, f"boundary={boundary}")
+                if "😀" in source[:boundary]:
+                    self.assertIn("😀", preview_text, f"boundary={boundary}")
                 self.assertNotIn("<i>", preview_text, f"boundary={boundary}")
                 self.assertNotIn("<em>", preview_text, f"boundary={boundary}")
                 self.assertNotIn("*italic*", preview_text)
@@ -186,7 +343,7 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("foo-bar", readable)
         self.assertIn("https://example.test/a-b", readable)
         self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
+        self.assertIn("😀", readable)
 
     def test_shared_prompt_teaches_structure_without_raw_html(self):
         from config.settings import SYSTEM_PROMPT
@@ -196,9 +353,9 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("compact table", SYSTEM_PROMPT)
         self.assertIn("news roundup", SYSTEM_PROMPT)
         self.assertIn("Do not add headings", SYSTEM_PROMPT)
-        self.assertIn("Do not emit raw HTML", SYSTEM_PROMPT)
+        self.assertIn("Do not emit arbitrary HTML", SYSTEM_PROMPT)
         self.assertIn("Never use dashes", SYSTEM_PROMPT)
-        self.assertIn("Never generate or echo emoji", SYSTEM_PROMPT)
+        self.assertIn("Never invent custom emoji IDs", SYSTEM_PROMPT)
         self.assertIn("Render Markdown italics", SYSTEM_PROMPT)
 
     def test_code_tags_are_escaped_and_malformed_markup_stays_readable(self):
@@ -262,10 +419,9 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("<b>Unfinished</b>", unfinished_markup["html"])
         self.assertTrue(is_valid_rich_html(table["html"]))
         self.assertIn("<table>", table["html"])
-        self.assertEqual(
-            plain_text(_preview_rich_message("Spoiler ||hidden")["html"]),
-            "Spoiler",
-        )
+        spoiler_preview = _preview_rich_message("Spoiler ||hidden")["html"]
+        self.assertIn("<tg-spoiler>hidden</tg-spoiler>", spoiler_preview)
+        self.assertEqual(plain_text(spoiler_preview), "Spoiler hidden")
 
     def test_streaming_formatter_handles_partial_syntax_safely(self):
         examples = (
@@ -364,6 +520,32 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         message.quote = None
         message.text = "> Second claim.\nWhy?"
         self.assertIsNone(reply_context(message)["selected_quote"])
+
+    async def test_incoming_rich_structures_are_reduced_to_readable_context(self):
+        from services.conversation import _rich_text
+
+        rich = {
+            "type": "details",
+            "summary": "Comparison",
+            "blocks": [
+                {
+                    "type": "table",
+                    "cells": [
+                        [
+                            {"type": "bold", "text": "Option"},
+                            {"type": "italic", "text": "Cost"},
+                        ],
+                        ["A", "12"],
+                    ],
+                },
+                {"type": "blockquote", "blocks": [{"type": "paragraph", "text": "A note."}]},
+            ],
+        }
+        readable = _rich_text(rich)
+        self.assertIn("Comparison", readable)
+        self.assertIn("Option | Cost", readable)
+        self.assertIn("A | 12", readable)
+        self.assertIn("A note.", readable)
 
     async def test_group_activity_watermark_is_topic_scoped(self):
         from services.conversation import remember_group_activity, reset_conversation
@@ -832,7 +1014,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             on_text_reset=None,
         ):
             await on_text_delta("Hello ")
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.4)
             await on_text_delta("world.")
             await asyncio.sleep(0.45)
             return "Hello world."
@@ -867,6 +1049,56 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             ]["content"],
             "Hello world.",
         )
+
+    async def test_stop_during_search_prevents_later_model_generation(self):
+        from services.search import SearchOutcome
+
+        bot = self.SendingBot()
+        update = self.make_update("latest news")
+        search_started = asyncio.Event()
+        search_release = asyncio.Event()
+
+        async def search(request, on_event=None):
+            search_started.set()
+            await search_release.wait()
+            return SearchOutcome("http", (), request.query)
+
+        app = SimpleNamespace(bot_data={
+            "model_client": object(),
+            "search_client": SimpleNamespace(search=search),
+        })
+        context = SimpleNamespace(bot=bot, chat_data={}, application=app)
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch(
+                "handlers.chat.build_search_request",
+                return_value=SimpleNamespace(query="latest news"),
+            ),
+            patch("handlers.chat.generate_answer", new_callable=AsyncMock) as generate,
+        ):
+            pending = asyncio.create_task(chat(update, context))
+            await asyncio.wait_for(search_started.wait(), timeout=1)
+            draft_key = next(iter(app.bot_data["rich_drafts"]))
+            chat_id, thread_id, draft_id = draft_key
+            stopped = Update.de_json({
+                "update_id": 73,
+                "stopped_message_generation": {
+                    "chat": {"id": chat_id, "type": "private"},
+                    "message_thread_id": thread_id,
+                    "draft_id": draft_id,
+                },
+            }, None)
+            await stop_message_generation(stopped, context)
+            search_release.set()
+            await pending
+
+        generate.assert_not_awaited()
+        self.assertFalse(app.bot_data["rich_drafts"])
+        self.assertFalse(any(
+            payload["endpoint"] == "sendRichMessage"
+            for payload in bot.rich_payloads
+        ))
 
     async def test_rejected_preview_does_not_prevent_final_reply(self):
         class DraftRejectingBot(self.SendingBot):
@@ -1465,6 +1697,83 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             request=self.request,
             get_updates_request=self.request,
         )
+
+    async def test_custom_emoji_is_verified_and_falls_back_to_alt_text(self):
+        html = (
+            '<p><tg-emoji emoji-id="123456">👍</tg-emoji> '
+            '<tg-emoji emoji-id="654321">🌟</tg-emoji></p>'
+        )
+
+        class EmojiBot:
+            def __init__(self):
+                self.calls = []
+
+            async def do_api_request(self, endpoint, parameters):
+                self.calls.append((endpoint, parameters))
+                return [{"custom_emoji_id": "123456"}]
+
+        emoji_bot = EmojiBot()
+        with patch("services.messaging._CUSTOM_EMOJI_CACHE", {}):
+            verified = await verify_custom_emoji(html, emoji_bot)
+        self.assertIn('<tg-emoji emoji-id="123456">👍</tg-emoji>', verified)
+        self.assertIn("🌟", verified)
+        self.assertNotIn("emoji-id=\"654321\"", verified)
+        self.assertEqual(emoji_bot.calls[0][0], "getCustomEmojiStickers")
+        self.assertEqual(
+            emoji_bot.calls[0][1]["custom_emoji_ids"],
+            ["123456", "654321"],
+        )
+
+    async def test_private_draft_verifies_custom_emoji_before_streaming(self):
+        draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
+        task = asyncio.create_task(draft.run())
+        with patch(
+            "services.messaging.verify_custom_emoji",
+            new=AsyncMock(return_value="<p>Fallback emoji</p>"),
+        ) as verify:
+            await draft.add_text(
+                '<tg-emoji emoji-id="123456">Fallback emoji</tg-emoji>'
+            )
+            await draft.finish()
+            await task
+        verify.assert_awaited_once()
+        parameters = self.request.calls[-1]["parameters"]
+        self.assertEqual(
+            json.loads(parameters["rich_message"]),
+            {"html": "<p>Fallback emoji</p>"},
+        )
+
+    async def test_rich_payload_sets_rtl_only_when_content_is_right_to_left(self):
+        self.assertEqual(
+            rich_message_payload("<p>Hello.</p>"),
+            {"html": "<p>Hello.</p>"},
+        )
+        self.assertEqual(
+            rich_message_payload("<p>/help</p>", skip_entity_detection=True),
+            {"html": "<p>/help</p>", "skip_entity_detection": True},
+        )
+        arabic = rich_message_payload("<p>مرحبا بالعالم</p>")
+        self.assertTrue(arabic["is_rtl"])
+
+    async def test_stop_update_cancels_matching_topic_generation(self):
+        self.assertIn("stopped_message_generation", ALLOWED_UPDATES)
+        task = asyncio.create_task(asyncio.Event().wait())
+        session = {"stopped": False, "generation_task": task}
+        app = SimpleNamespace(
+            bot_data={"rich_drafts": {(-20, 13, 77): session}}
+        )
+        update = Update.de_json({
+            "update_id": 72,
+            "stopped_message_generation": {
+                "chat": {"id": -20, "type": "supergroup"},
+                "message_thread_id": 13,
+                "draft_id": 77,
+            },
+        }, self.bot)
+        await stop_message_generation(update, SimpleNamespace(application=app))
+        self.assertTrue(session["stopped"])
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
     async def _quote_flow(self, request, quote, parent=None, *, guest=False, caption=False):
         chat_info = {"id": -20, "type": "supergroup"}
@@ -2103,9 +2412,9 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HTML italic", readable)
         self.assertIn("HTML emphasis", readable)
         self.assertNotIn("—", readable)
-        self.assertNotIn("😀", readable)
-        self.assertNotIn("<i>", rich_message["html"])
-        self.assertNotIn("<em>", rich_message["html"])
+        self.assertIn("😀", readable)
+        self.assertIn("<i>italic</i>", rich_message["html"])
+        self.assertIn("<em>HTML emphasis</em>", rich_message["html"])
 
     async def test_thinking_draft_is_replaced_by_answer_on_same_id(self):
         draft = RichMessageDraft(FakeMessage("hello"), self.bot, 0)
@@ -2302,7 +2611,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         await send_answer(message, "One ||spoiler secret|| answer.", bot)
         self.assertEqual(bot.rich_calls, 1)
         self.assertEqual(len(message.replies), 1)
-        self.assertNotIn("spoiler secret", message.replies[0])
+        self.assertIn("spoiler secret", message.replies[0])
         self.assertIn("One", message.replies[0])
         self.assertEqual(
             message.reply_options[0]["reply_parameters"].message_id,

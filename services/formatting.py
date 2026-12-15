@@ -1,16 +1,32 @@
 import re
 from html import escape
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from services.rich import RICH_HTML_TAGS
+
+
+_RICH_TAG_PATTERN = "|".join(
+    re.escape(tag) for tag in sorted(RICH_HTML_TAGS, key=len, reverse=True)
+    if tag != "tg-thinking"
+)
+_RAW_RICH_TAG = re.compile(
+    rf"</?(?P<tag>{_RICH_TAG_PATTERN})(?:\s+[^<>]*?)?/?>",
+    re.IGNORECASE,
+)
+_RAW_VOID_TAGS = {"br", "hr", "img", "input", "tg-map"}
+_HTML_BLOCK_TAGS = (
+    "aside", "blockquote", "caption", "details", "figure", "figcaption",
+    "footer", "h[1-6]", "hr", "li", "ol", "p", "pre", "table", "td",
+    "th", "tr", "ul", "video", "audio", "img", "tg-document", "tg-map",
+    "tg-collage", "tg-slideshow", "tg-button-row", "tg-math-block",
+)
 
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
     r"|(?P<html_italic></?(?:i|em)(?:\s+[^<>]*?)?/?>)"
-    r"|(?P<html_tag></?(?:a|aside|b|blockquote|br|caption|cite|code|"
-    r"del|details|footer|h[1-6]|hr|ins|li|mark|ol|p|pre|s|strong|sub|"
-    r"summary|sup|table|td|th|tr|tg-math(?:-block)?|tg-spoiler|tg-time|"
-    r"u|ul)(?:\s+[^<>]*?)?/?>)"
+    rf"|(?P<html_tag></?(?:{_RICH_TAG_PATTERN})(?:\s+[^<>]*?)?/?>)"
     r"|(?P<bold>\*\*(?P<bold_text>.+?)\*\*|__(?P<bold_under>.+?)__)"
     r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
     r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
@@ -18,35 +34,22 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
     r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
     r"|(?P<math>\$(?P<math_text>[^$\n]*[=^_{}\\][^$\n]*)\$)"
+    r"|(?P<display_math>\$\$(?P<display_math_text>[^$][\s\S]*?)\$\$)"
     r"|(?P<plain_emphasis>"
     r"(?<!\*)\*(?P<plain_star>[^*\n]+?)\*(?!\*)"
     r"|(?<!\w)_(?P<plain_under>[^_\n]+?)_(?!\w))"
 , re.IGNORECASE
 )
 _HTML_BLOCK_PATTERN = re.compile(
-    r"</?(?:aside|blockquote|caption|details|footer|h[1-6]|hr|li|ol|p|pre|"
-    r"table|td|th|tr|ul)(?:\s+[^<>]*?)?/?>",
+    r"</?(?:" + "|".join(_HTML_BLOCK_TAGS) + r")(?:\s+[^<>]*?)?/?>",
     re.IGNORECASE,
 )
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
-_LIST_PATTERN = re.compile(r"^\s*([-+*•▪◦]|\d+[.)])\s+(.+?)\s*$")
+_LIST_PATTERN = re.compile(r"^(\s*)([-+*•▪◦]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
-_CUSTOM_EMOJI_PATTERN = re.compile(
-    r"<tg-emoji(?:\s[^<>]*?)?>.*?</tg-emoji>"
-    r"|<tg-emoji(?:\s[^<>]*?)?/?>",
-    re.IGNORECASE | re.DOTALL,
-)
-_EMOJI_PATTERN = re.compile(
-    "["
-    "\U0001F000-\U0001FAFF"
-    "\u2600-\u27BF"
-    "\ufe0f"
-    "\u20e3"
-    "]"
-)
 _PROTECTED_PLACEHOLDER = "\ue000"
 
 
@@ -104,30 +107,12 @@ def _protect_style_text(text):
 def clean_user_text(text):
     if not isinstance(text, str):
         return text
-    text = _CUSTOM_EMOJI_PATTERN.sub("", text)
-    text = re.sub(
-        r"</?(?:i|em)(?:\s+[^<>]*?)?/?>",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
     text, restore = _protect_style_text(text)
-    text = _EMOJI_PATTERN.sub("", text)
     text = re.sub(r"\s+[–—](?=\s|$)", ",", text)
     text = re.sub(r"\s+[–—]\s+", ", ", text)
     text = re.sub(r"(?<=\w)[–—](?=\w)", ", ", text)
     text = re.sub(r"(?<=\w\w)[ \t]+-[ \t]+(?=[^\W\d_])", ", ", text)
     text = re.sub(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)", ",", text)
-    text = re.sub(
-        r"(?<!\*)\*([^*\n]+?)\*(?!\*)",
-        r"\1",
-        text,
-    )
-    text = re.sub(
-        r"(?<![\w_])_([^_\n]+?)_(?![\w_])",
-        r"\1",
-        text,
-    )
     return restore(text)
 
 
@@ -143,7 +128,7 @@ def _inline(text):
         if groups["code"] is not None:
             output.append(f"<code>{escape(groups['code_text'])}</code>")
         elif groups["html_italic"] is not None:
-            output.append("")
+            output.append(groups["html_italic"])
         elif groups["html_tag"] is not None:
             output.append(groups["html_tag"])
         elif groups["bold"] is not None:
@@ -158,7 +143,37 @@ def _inline(text):
         elif groups["mark"] is not None:
             output.append(f"<mark>{_inline(groups['mark_text'])}</mark>")
         elif groups["image"] is not None:
-            output.append(escape(groups["image_text"]))
+            label = groups["image_text"]
+            url = groups["image_url"]
+            parsed = urlsplit(url)
+            if parsed.scheme == "tg" and parsed.netloc == "emoji":
+                emoji_id = parse_qs(parsed.query).get("id", [""])[0]
+                if re.fullmatch(r"\d{1,24}", emoji_id):
+                    output.append(
+                        f'<tg-emoji emoji-id="{emoji_id}">{escape(label)}</tg-emoji>'
+                    )
+                else:
+                    output.append(escape(label))
+            elif parsed.scheme == "tg" and parsed.netloc == "time":
+                query = parse_qs(parsed.query)
+                timestamp = query.get("unix", [""])[0]
+                date_format = query.get("format", [""])[0]
+                if (re.fullmatch(r"-?\d{1,15}", timestamp)
+                        and re.fullmatch(r"(?:r|w?[dD]?[tT]?)", date_format)):
+                    attr = f' format="{escape(date_format, quote=True)}"' if date_format else ""
+                    output.append(
+                        f'<tg-time unix="{timestamp}"{attr}>{_inline(label)}</tg-time>'
+                    )
+                else:
+                    output.append(escape(label))
+            elif _safe_link(url):
+                # A remote media resource needs a trusted media resolver. Until
+                # one supplies it, keep the readable caption and link only.
+                output.append(
+                    f'<a href="{escape(url, quote=True)}">{escape(label or url)}</a>'
+                )
+            else:
+                output.append(escape(label))
         elif groups["link"] is not None:
             label = _inline(groups["link_text"])
             url = groups["link_url"]
@@ -170,6 +185,13 @@ def _inline(text):
                 output.append(f"{label} ({escape(url)})")
         elif groups["math"] is not None:
             output.append(f"<tg-math>{escape(groups['math_text'])}</tg-math>")
+        elif groups["display_math"] is not None:
+            output.append(
+                f"<tg-math-block>{escape(groups['display_math_text'])}</tg-math-block>"
+            )
+        elif groups["plain_emphasis"] is not None:
+            content = groups["plain_star"] or groups["plain_under"]
+            output.append(f"<i>{_inline(content)}</i>")
         else:
             content = groups["plain_star"] or groups["plain_under"]
             output.append(escape(clean_user_text(content)))
@@ -212,6 +234,11 @@ def _is_block_start(lines, index):
 
 def _render_table(lines, index, streaming=False):
     headers = _table_cells(lines[index])
+    separators = _table_cells(lines[index + 1])
+    aligns = []
+    for cell in separators:
+        left, right = cell.startswith(":"), cell.endswith(":")
+        aligns.append("center" if left and right else "left" if left else "right" if right else None)
     rows = []
     raw_rows = [lines[index], lines[index + 1]]
     valid_rows = True
@@ -247,33 +274,85 @@ def _render_table(lines, index, streaming=False):
             index,
         )
 
-    return _table_html(headers, rows), index
+    return _table_html(headers, rows, aligns=aligns), index
 
 
-def _table_html(headers, rows):
+def _table_html(headers, rows, *, aligns=None):
     output = ["<table><tr>"]
-    output.extend(f"<th>{_inline(cell)}</th>" for cell in headers)
+    aligns = aligns or [None] * len(headers)
+    output.extend(
+        f'<th align="{align}">{_inline(cell)}</th>' if align
+        else f"<th>{_inline(cell)}</th>"
+        for cell, align in zip(headers, aligns)
+    )
     output.append("</tr>")
     for row in rows:
         output.append("<tr>")
-        output.extend(f"<td>{_inline(cell)}</td>" for cell in row)
+        output.extend(
+            f'<td align="{align}">{_inline(cell)}</td>' if align
+            else f"<td>{_inline(cell)}</td>"
+            for cell, align in zip(row, aligns)
+        )
         output.append("</tr>")
     output.append("</table>")
     return "".join(output)
 
 
 def _render_list(lines, index):
-    first = _LIST_PATTERN.match(lines[index])
-    ordered = first.group(1)[0].isdigit()
-    tag = "ol" if ordered else "ul"
-    items = []
-    while index < len(lines):
-        match = _LIST_PATTERN.match(lines[index])
-        if not match or match.group(1)[0].isdigit() != ordered:
-            break
-        items.append(f"<li>{_inline(match.group(2))}</li>")
-        index += 1
-    return f"<{tag}>{''.join(items)}</{tag}>", index
+    def parse_level(position, indent):
+        first = _LIST_PATTERN.match(lines[position])
+        first_marker = first.group(2)
+        ordered = first_marker[0].isdigit()
+        tag = "ol" if ordered else "ul"
+        start = int(re.match(r"\d+", first_marker)[0]) if ordered else None
+        items = []
+
+        while position < len(lines):
+            match = _LIST_PATTERN.match(lines[position])
+            if not match:
+                break
+            current_indent = len(match.group(1).expandtabs(4))
+            marker = match.group(2)
+            current_ordered = marker[0].isdigit()
+            if current_indent < indent:
+                break
+            if current_indent > indent:
+                if not items:
+                    indent = current_indent
+                    continue
+                nested, position = parse_level(position, current_indent)
+                items[-1]["children"].append(nested)
+                continue
+            if current_ordered != ordered:
+                break
+            raw = match.group(3)
+            checkbox = re.match(r"\[([ xX])\]\s*(.*)$", raw)
+            if checkbox:
+                checked = checkbox.group(1).lower() == "x"
+                body = checkbox.group(2)
+            else:
+                checked = None
+                body = raw
+            items.append({"text": body, "checked": checked, "children": []})
+            position += 1
+
+        rendered_items = []
+        for item in items:
+            prefix = ""
+            if item["checked"] is not None:
+                checked_attr = " checked" if item["checked"] else ""
+                prefix = f'<input type="checkbox"{checked_attr}/>'
+            children = "".join(item["children"])
+            rendered_items.append(
+                f"<li>{prefix}{_inline(item['text'])}{children}</li>"
+            )
+        attr = f' start="{start}"' if ordered and start != 1 else ""
+        return f"<{tag}{attr}>{''.join(rendered_items)}</{tag}>", position
+
+    match = _LIST_PATTERN.match(lines[index])
+    indent = len(match.group(1).expandtabs(4))
+    result, end = parse_level(index, indent)
+    return result, end
 
 
 _STEP = re.compile(r"^Step\s+([1-9]\d?)\s*[:.)]\s+(.+)$", re.I)
@@ -355,7 +434,9 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
             if index < len(lines):
                 index += 1
             code = escape("\n".join(code_lines))
-            if re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", language):
+            if language.lower() == "math":
+                blocks.append(f"<tg-math-block>{code}</tg-math-block>")
+            elif re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", language):
                 blocks.append(
                     f'<pre><code class="language-{language}">{code}</code></pre>'
                 )
@@ -375,6 +456,14 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
                 f"<tg-math-block>{escape(chr(10).join(formula_lines))}"
                 "</tg-math-block>"
             )
+            continue
+
+        inline_display_math = re.fullmatch(r"\s*\$\$([\s\S]+)\$\$\s*", line)
+        if inline_display_math:
+            blocks.append(
+                f"<tg-math-block>{escape(inline_display_math.group(1))}</tg-math-block>"
+            )
+            index += 1
             continue
 
         if allow_details and line.startswith(":::details "):
@@ -646,13 +735,105 @@ def _streaming_source(text):
         output.append(newline)
 
     close_markers()
+    return _balance_streaming_html("".join(output))
+
+
+def _balance_streaming_html(text):
+    """Close open raw Rich HTML tags for a valid in-progress draft."""
+    masked = _mask_code_for_links(text)
+    output = []
+    stack = []
+    position = 0
+    for match in _RAW_RICH_TAG.finditer(masked):
+        output.append(text[position:match.start()])
+        tag_text = text[match.start():match.end()]
+        tag = match.group("tag").lower()
+        closing = tag_text.startswith("</")
+        self_closing = tag_text.rstrip().endswith("/>")
+        if closing:
+            if tag in stack:
+                while stack and stack[-1] != tag:
+                    output.append(f"</{stack.pop()}>")
+                stack.pop()
+            output.append(tag_text)
+        else:
+            output.append(tag_text)
+            if not self_closing and tag not in _RAW_VOID_TAGS:
+                stack.append(tag)
+        position = match.end()
+    output.append(text[position:])
+    output.extend(f"</{tag}>" for tag in reversed(stack))
     return "".join(output)
+
+
+_FOOTNOTE_DEFINITION = re.compile(
+    r"^ {0,3}\[\^([A-Za-z0-9_-]{1,64})\]:[ \t]*(.*)$"
+)
+_FOOTNOTE_REFERENCE = re.compile(r"\[\^([A-Za-z0-9_-]{1,64})\]")
+
+
+def _extract_footnotes(text):
+    definitions = {}
+    kept = []
+    fence = None
+    for line in text.splitlines():
+        fence_match = _FENCE_PATTERN.match(line)
+        if fence is None and fence_match:
+            fence = (fence_match.group(1)[0], len(fence_match.group(1)))
+            kept.append(line)
+            continue
+        if fence is not None:
+            kept.append(line)
+            if fence_match and re.fullmatch(
+                rf"^ {{0,3}}{re.escape(fence[0])}{{{fence[1]},}}\s*$",
+                line,
+            ):
+                fence = None
+            continue
+        definition = _FOOTNOTE_DEFINITION.match(line)
+        if definition and definition.group(1) not in definitions:
+            definitions[definition.group(1)] = definition.group(2)
+        else:
+            kept.append(line)
+
+    body = "\n".join(kept)
+    masked = _mask_code_for_links(body)
+    references = []
+    for match in _FOOTNOTE_REFERENCE.finditer(masked):
+        identifier = match.group(1)
+        if identifier in definitions and identifier not in references:
+            references.append(identifier)
+    if not references:
+        return body, ""
+
+    replacements = {}
+    for number, identifier in enumerate(references, 1):
+        replacements[identifier] = (
+            f'<a href="#footnote-{identifier}">[{number}]</a>'
+        )
+    pieces = []
+    position = 0
+    for match in _FOOTNOTE_REFERENCE.finditer(masked):
+        identifier = match.group(1)
+        pieces.append(body[position:match.start()])
+        pieces.append(replacements.get(identifier, match.group(0)))
+        position = match.end()
+    pieces.append(body[position:])
+
+    notes = []
+    for number, identifier in enumerate(references, 1):
+        notes.append(
+            f'<a name="footnote-{identifier}"></a>'
+            f"<p><b>[{number}]</b> {_inline(definitions[identifier])}</p>"
+        )
+    return "".join(pieces), "".join(notes)
 
 
 def format_answer(text, streaming=False):
     if streaming:
         text = _streaming_source(text)
-    return _render_markdown(text, streaming=streaming)
+    text, footnotes = _extract_footnotes(text)
+    return _render_markdown(text, streaming=streaming) + footnotes
 
 
 class _CitationHTMLParser(HTMLParser):

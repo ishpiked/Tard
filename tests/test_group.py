@@ -409,7 +409,7 @@ class GroupEventRoutingTests(unittest.TestCase):
         self.assertTrue(handler.check_update(update))
         self.assertEqual(ALLOWED_UPDATES, [
             "message", "edited_message", "guest_message",
-            "my_chat_member", "chat_member",
+            "my_chat_member", "chat_member", "stopped_message_generation",
         ])
 
     def test_real_membership_updates_route_to_the_expected_handlers(self):

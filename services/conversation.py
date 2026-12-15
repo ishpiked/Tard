@@ -11,7 +11,13 @@ MAX_REPLY_CONTEXT_CHARS = 6000
 MAX_LATEST_REQUEST_CHARS = 6000
 _IGNORED_RICH_FIELDS = {
     "type", "url", "id", "file_id", "media", "media_url", "emoji_id",
-    "thumbnail", "thumbnail_url", "latitude", "longitude", "zoom",
+    "custom_emoji_id", "thumbnail", "thumbnail_url", "latitude",
+    "longitude", "zoom", "unix_time", "date_time_format", "align",
+    "valign", "is_header", "is_bordered", "is_striped", "is_compact",
+    "is_open", "has_checkbox", "is_checked", "language", "style",
+    "width", "height", "location", "source", "animation",
+    "photo", "video", "audio", "document", "voice_note", "map",
+    "media_group_id",
 }
 
 
@@ -23,9 +29,53 @@ def _rich_text(value, *, separator="\n"):
             part for part in (_rich_text(item, separator=separator) for item in value) if part
         )
     if isinstance(value, dict):
+        kind = value.get("type")
+        if kind in {"custom_emoji"}:
+            return _rich_text(value.get("alternative_text"), separator="")
+        if kind == "mathematical_expression":
+            return _rich_text(value.get("expression"), separator="")
+        if kind == "button":
+            button = value.get("button") or {}
+            if hasattr(button, "to_dict"):
+                button = button.to_dict()
+            return _rich_text(button.get("text"), separator="") if isinstance(button, dict) else ""
+        if kind in {"anchor", "thinking"}:
+            return ""
+        if kind in {"anchor_link", "reference_link"}:
+            return _rich_text(value.get("text"), separator="")
+        if kind in {
+            "plain", "bold", "italic", "underline", "strikethrough", "spoiler",
+            "date_time", "text_mention", "subscript", "superscript", "marked",
+            "code", "url", "email_address", "phone_number", "bank_card_number",
+            "ton_address", "mention", "hashtag", "cashtag", "bot_command",
+            "reference",
+        }:
+            return _rich_text(value.get("text") or value.get("name"), separator="")
+        if kind == "table":
+            cells = value.get("cells") or []
+            return "\n".join(
+                " | ".join(_rich_text(cell, separator="") for cell in row)
+                for row in cells if isinstance(row, (list, tuple))
+            )
+        if kind in {"list", "details", "blockquote", "expandable_blockquote", "collage", "slideshow"}:
+            parts = []
+            if value.get("summary"):
+                parts.append(_rich_text(value["summary"], separator=""))
+            blocks = value.get("blocks") or value.get("items") or []
+            parts.extend(
+                _rich_text(item, separator=separator)
+                for item in blocks
+            )
+            credit = value.get("credit")
+            if credit:
+                parts.append(_rich_text(credit, separator=""))
+            return separator.join(part for part in parts if part)
         parts = []
         for key, item in value.items():
             if key in _IGNORED_RICH_FIELDS:
+                continue
+            if key == "cells" and isinstance(item, (list, tuple)):
+                parts.append(_rich_text({"type": "table", "cells": item}, separator=separator))
                 continue
             text = _rich_text(item, separator=separator)
             if text:

@@ -424,6 +424,22 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_rich_preview_verifies_custom_emoji_before_edit(self):
+        bot = SimpleNamespace(edit_message_text=AsyncMock())
+        stream = GuestEditStream(bot, "guest-inline-id")
+        with patch(
+            "handlers.guest.verify_custom_emoji",
+            new=AsyncMock(return_value="<p>Fallback X.</p>"),
+        ) as verify:
+            await stream.add_text(
+                '<tg-emoji emoji-id="123456">X</tg-emoji>.'
+            )
+            await stream._preview()
+
+        verify.assert_awaited_once()
+        rich = bot.edit_message_text.await_args.kwargs["api_kwargs"]["rich_message"]
+        self.assertEqual(rich["html"], "<p>Fallback X.</p>")
+
     async def test_guest_thinking_cycles_until_first_rich_answer(self):
         edits = asyncio.Queue()
 
@@ -500,7 +516,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         await task
 
         call = bot.edit_message_text.await_args_list[0]
-        self.assertEqual(call.kwargs["text"], "Searching, the web")
+        self.assertEqual(call.kwargs["text"], "Searching, the web 😀")
         self.assertEqual(
             call.kwargs["inline_message_id"],
             "guest-inline-id",
@@ -554,8 +570,10 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("italic", call.kwargs["text"])
         self.assertIn("under", call.kwargs["text"])
         self.assertNotIn("—", call.kwargs["text"])
-        self.assertNotIn("😀", call.kwargs["text"])
+        self.assertIn("😀", call.kwargs["text"])
         self.assertNotIn("<i>", call.kwargs["text"])
+        rich = call.kwargs["api_kwargs"]["rich_message"]
+        self.assertIn("<i>italic</i>", rich["html"])
 
     async def test_preview_failure_does_not_disable_guest_final(self):
         bot = SimpleNamespace(
@@ -570,7 +588,12 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         stream.UPDATE_INTERVAL_SECONDS = 0.01
         task = asyncio.create_task(stream.run())
         await stream.set_status("Thinking")
-        await asyncio.sleep(0.02)
+
+        async def wait_for_preview():
+            while not bot.edit_message_text.await_args_list:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_preview(), 1)
         await stream.finish("Final answer.")
         await task
 

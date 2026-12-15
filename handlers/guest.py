@@ -27,12 +27,16 @@ from services.messaging import (
     retry_seconds,
     is_valid_rich_html,
     plain_text,
+    rich_message_payload,
     recover_rich_blocks,
     format_search_progress,
+    sanitize_generated_rich_html,
+    verify_custom_emoji,
 )
 from services.formatting import clean_user_text, format_answer
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
+from services.rich import presentation_guidance
 from services.search import (
     SearchOutcome,
     build_search_request,
@@ -51,9 +55,10 @@ def _bounded_plain(text):
     return text[:3920].rstrip() + "\n\n[Reply shortened. Ask for a smaller section.]"
 
 
-def _prepare_guest_answer(text):
-    html = format_answer(text)
-    if len(html) <= MAX_RICH_MESSAGE_LENGTH and not is_valid_rich_html(html):
+async def _prepare_guest_answer(text, bot):
+    html = sanitize_generated_rich_html(format_answer(text))
+    html = await verify_custom_emoji(html, bot)
+    if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
     fallback = _bounded_plain(plain_text(html))
     if not fallback:
@@ -92,7 +97,10 @@ async def answer_guest_query(
         safe_html = False
         plain_fallback = text
     else:
-        text, plain_fallback, safe_html = _prepare_guest_answer(text)
+        text, plain_fallback, safe_html = await _prepare_guest_answer(
+            text,
+            context.bot,
+        )
     result = InlineQueryResultArticle(
         id=str(update.update_id),
         title="Reply",
@@ -106,7 +114,7 @@ async def answer_guest_query(
         if safe_html:
             rich_result = result.to_dict()
             rich_result["input_message_content"] = {
-                "rich_message": {"html": text},
+                "rich_message": rich_message_payload(text),
             }
             sent = await context.bot.answer_guest_query(
                 guest_query_id,
@@ -257,6 +265,11 @@ class GuestEditStream:
             rich = _preview_rich_message(source)
             if not rich:
                 return
+            verified_html = await verify_custom_emoji(
+                rich["html"],
+                self.bot,
+            )
+            rich = rich_message_payload(verified_html)
             text = plain_text(rich["html"])
             if self._plain_previews:
                 rich = None
@@ -280,8 +293,15 @@ class GuestEditStream:
         self._next_edit = max(self._next_edit, started + interval)
 
     async def _edit_final(self):
-        html, plain, safe = _prepare_guest_answer(self._final_answer)
-        await self._edit(plain, {"html": html} if safe else None, final=True)
+        html, plain, safe = await _prepare_guest_answer(
+            self._final_answer,
+            self.bot,
+        )
+        await self._edit(
+            plain,
+            rich_message_payload(html) if safe else None,
+            final=True,
+        )
 
     async def _edit(self, text, rich, *, final):
         retried = False
@@ -453,7 +473,16 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         request = await user_message(update, context, request_text)
         if media:
             request = await attach_image(request, context.bot, media)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, request]
+        messages = [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
+                    request_text,
+                    "private",
+                ),
+            },
+            request,
+        ]
         if search_outcome is not None:
             if search_outcome.status == "ok":
                 messages.append({
