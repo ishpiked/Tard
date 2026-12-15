@@ -17,10 +17,15 @@ from services.conversation import (
     latest_request_text,
     lookup_history,
     record_turn,
-    remember_group_message,
+    remember_group_activity,
     scope_key,
 )
 from services.images import ImageUnavailable, attach_image, explicit_lookup, pending_image, request_image
+from services.group_memory import (
+    GROUP_MEMORY_TOOL,
+    retrieve_group_memory_tool,
+    store_assistant_reply,
+)
 from services.messaging import (
     RichMessageDraft,
     format_search_progress,
@@ -28,6 +33,7 @@ from services.messaging import (
 )
 from services.model import generate_answer, log_generation_error
 from services.profile import (
+    PROFILE_PHOTO_TOOL,
     execute_profile_photo_tool,
     photo_followup,
     profile_photo_requested,
@@ -107,7 +113,7 @@ async def chat(
 
     if not _queued:
         if not await is_addressed(update, context):
-            remember_group_message(update, context)
+            remember_group_activity(update, context)
             return
         request_queue = context.application.bot_data.get("user_request_queue")
         user_id = getattr(getattr(update, "effective_user", None), "id", None)
@@ -269,15 +275,42 @@ async def chat(
 
             try:
                 tool_handler = None
+                tool_schemas = []
+                group_memory_store = context.application.bot_data.get(
+                    "group_memory_store"
+                )
+                if (
+                    update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+                    and group_memory_store is not None
+                    and await group_memory_store.is_enabled(update.effective_chat.id)
+                ):
+                    tool_schemas.append(GROUP_MEMORY_TOOL)
                 if photo_needed:
-                    tool_handler = lambda call: execute_profile_photo_tool(
-                        call,
-                        update,
-                        context,
-                    )
+                    tool_schemas.append(PROFILE_PHOTO_TOOL)
+                if tool_schemas:
+                    async def handle_context_tool(call):
+                        if call.get("name") == "retrieve_group_memory":
+                            return await retrieve_group_memory_tool(
+                                call,
+                                group_memory_store,
+                                update.effective_chat.id,
+                                getattr(update.effective_message, "message_thread_id", None),
+                            )
+                        if call.get("name") == "get_profile_photo":
+                            return await execute_profile_photo_tool(
+                                call,
+                                update,
+                                context,
+                            )
+                        return {"content": "This context tool is unavailable."}
+
+                    tool_handler = handle_context_tool
                 if search_outcome is None or search_outcome.status == "ok":
                     if preview is not None and search_request is not None:
                         await preview.set_status("Writing the answer")
+                    generation_options = (
+                        {"tool_schemas": tool_schemas} if tool_schemas else {}
+                    )
                     answer = await generate_answer(
                         messages,
                         context.application.bot_data["model_client"],
@@ -285,6 +318,7 @@ async def chat(
                         timings=model_timings,
                         on_text_delta=on_text_delta,
                         on_text_reset=on_text_reset,
+                        **generation_options,
                     )
                 if (
                     search_outcome is not None
@@ -348,6 +382,22 @@ async def chat(
                     else "unavailable"
                 ),
             )
+            if update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+                try:
+                    await store_assistant_reply(
+                        context.application.bot_data.get("group_memory_store"),
+                        chat_id=update.effective_chat.id,
+                        thread_id=getattr(update.effective_message, "message_thread_id", None),
+                        bot=context.bot,
+                        text=answer,
+                        reply_to_message_id=getattr(message, "message_id", None),
+                        addressed_to_user_id=getattr(update.effective_user, "id", None),
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Group assistant reply storage failed (%s).",
+                        type(error).__name__,
+                    )
         except Exception as error:
             logger.error(
                 "Telegram answer delivery failed (%s, duration_ms=%.1f).",

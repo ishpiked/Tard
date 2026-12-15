@@ -504,6 +504,7 @@ async def generate_answer(
     messages,
     client,
     tool_handler=None,
+    tool_schemas=None,
     timings=None,
     on_text_delta=None,
     on_text_reset=None,
@@ -514,9 +515,15 @@ async def generate_answer(
         and any(part.get("type") == "image_url" for part in message["content"])
         for message in messages if message.get("role") == "user"
     )
-    if has_image:
+    if has_image and tool_schemas is None:
         tool_handler = None
-    tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
+    tools = (
+        list(tool_schemas)
+        if tool_schemas is not None
+        else ([PROFILE_PHOTO_TOOL] if tool_handler is not None else None)
+    )
+    if not tools:
+        tool_handler = None
     result = await _run_attempts(
         messages,
         client,

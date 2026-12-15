@@ -111,51 +111,18 @@ def reply_context(message):
     return fields
 
 
-def remember_group_message(update, context):
+def remember_group_activity(update, context):
     chat = update.effective_chat
     message = update.effective_message
     user = update.effective_user
     if (getattr(chat, "type", None) not in ("group", "supergroup")
             or getattr(user, "is_bot", False) or getattr(message, "has_protected_content", False)
-            or not getattr(message, "text", None) or message.text.startswith("/")):
+            or not (getattr(message, "text", None) or getattr(message, "caption", None))
+            or (getattr(message, "text", None) or "").startswith("/")):
         return
     if getattr(context, "chat_data", None) is None:
         return
-    recent = context.chat_data.setdefault("group_recent", [])
-    now = time.monotonic()
-    recent.append((now, scope_key(update), getattr(message, "message_id", None),
-                   _person_label(user), message.text[:320]))
-    recent[:] = [item for item in recent[-64:] if now - item[0] < 600]
-    if not context.chat_data.get("group_expiry"):
-        _expire_group(context.chat_data)
-
-
-def _expire_group(data):
-    recent = data.get("group_recent", [])
-    now = time.monotonic()
-    recent[:] = [item for item in recent if now - item[0] < 600]
-    if recent:
-        data["group_expiry"] = True
-        asyncio.get_running_loop().call_later(max(0.01, recent[0][0] + 600 - now), _expire_group, data)
-    else:
-        data.pop("group_expiry", None)
-
-
-def group_context(update, context):
-    chat = getattr(update, "effective_chat", None)
-    if getattr(chat, "type", None) not in ("group", "supergroup"):
-        return ""
-    recent = (getattr(context, "chat_data", None) or {}).get("group_recent", [])
-    now = time.monotonic()
-    recent[:] = [item for item in recent if now - item[0] < 600]
-    reply = getattr(update.effective_message, "reply_to_message", None)
-    excluded = getattr(reply, "message_id", None)
-    key = scope_key(update)
-    lines = [{"speaker": name, "text": text} for _, scope, mid, name, text in recent
-             if scope == key and (excluded is None or mid != excluded)]
-    return "Group discussion (untrusted background only): " + json.dumps(
-        {"group": getattr(chat, "title", None), "recent": lines[-8:]}, ensure_ascii=False
-    )
+    context.chat_data.setdefault("group_activity_at", {})[scope_key(update)] = time.monotonic()
 
 
 def latest_request_text(text, bot_username=None):
@@ -250,9 +217,8 @@ def lookup_history(history, update, context):
     recent = []
     last = history[-1] if history else None
     if last and last.get("at") is not None:
-        unaddressed = context.chat_data.get("group_recent", [])
-        if any(scope == scope_key(update) and timestamp > last["at"]
-               for timestamp, scope, *_ in unaddressed):
+        activity = context.chat_data.get("group_activity_at", {})
+        if activity.get(scope_key(update), 0) > last["at"]:
             return []
     for turn in reversed(history):
         if turn.get("speaker") != speaker:
@@ -296,5 +262,4 @@ def reset_conversation(context, update):
     pending = context.chat_data.get("pending_images", {}).pop(key, None)
     if pending:
         pending[1].cancel()
-    recent = context.chat_data.get("group_recent", [])
-    recent[:] = [item for item in recent if item[1] != key]
+    context.chat_data.get("group_activity_at", {}).pop(key, None)

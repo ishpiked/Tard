@@ -1,0 +1,714 @@
+"""Opt-in, group-scoped message memory with bounded local full-text search."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from config.settings import (
+    GROUP_MEMORY_DB_PATH,
+    GROUP_MEMORY_MAX_MESSAGE_CHARS,
+    GROUP_MEMORY_MAX_MESSAGES,
+    GROUP_MEMORY_RETENTION_DAYS,
+)
+
+
+logger = logging.getLogger(__name__)
+RETENTION_SECONDS = GROUP_MEMORY_RETENTION_DAYS * 86400
+_WORDS = re.compile(r"[\w']{2,}", re.UNICODE)
+_STOP_WORDS = {
+    "about", "after", "again", "also", "and", "are", "before", "but",
+    "did", "does", "earlier", "from", "have", "hey", "how", "into",
+    "just", "me", "more", "most", "that", "the", "their", "them",
+    "there", "they", "this", "what", "when", "where", "which", "who",
+    "why", "with", "would", "you", "your", "or", "not",
+}
+
+
+def participant_ref(chat_id, sender_id=None, sender_chat_id=None):
+    sender_key = f"u:{sender_id}" if sender_id is not None else f"c:{sender_chat_id}"
+    ref_digest = hashlib.blake2s(
+        f"{chat_id}:{sender_key}".encode("utf-8"),
+        digest_size=8,
+    ).hexdigest()
+    return f"p_{ref_digest}"
+
+
+GROUP_MEMORY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "retrieve_group_memory",
+        "description": (
+            "Use only when the answer depends on earlier conversation in the "
+            "current Telegram group. Choose recent for broad discussion, or "
+            "search for a remembered claim, person, joke, event, or reply. "
+            "Do not call for greetings or unrelated standalone tasks. "
+            "Default to the current forum topic; choose group scope only when "
+            "the user clearly refers across topics. Speaker is an exact known "
+            "display name or username, not a guess."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["recent", "search"]},
+                "query": {
+                    "type": "string",
+                    "description": "Short subject or phrase to find in prior messages.",
+                },
+                "speaker": {
+                    "type": "string",
+                    "description": "Optional exact participant name or username.",
+                },
+                "scope": {"type": "string", "enum": ["topic", "group"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 8},
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+class GroupMemoryStore:
+    def __init__(
+        self,
+        path=None,
+        *,
+        retention_seconds=RETENTION_SECONDS,
+        max_messages=GROUP_MEMORY_MAX_MESSAGES,
+        max_message_chars=GROUP_MEMORY_MAX_MESSAGE_CHARS,
+    ):
+        if path is None:
+            from config.settings import GROUP_MEMORY_DB_PATH as path
+        self.path = Path(path).expanduser()
+        if not self.path.is_absolute():
+            self.path = Path.cwd() / self.path
+        self.retention_seconds = retention_seconds
+        self.max_messages = max_messages
+        self.max_message_chars = max_message_chars
+        self.available = False
+        self.fts_available = False
+        self._enabled_cache = {}
+
+    def _connect(self):
+        connection = sqlite3.connect(self.path, timeout=5)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        return connection
+
+    async def initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fts_available = await asyncio.to_thread(self._initialize)
+        self.available = True
+        return self.fts_available
+
+    def _initialize(self):
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS group_settings ("
+                "chat_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, "
+                "updated_at REAL NOT NULL, updated_by INTEGER, "
+                "cleared_at REAL NOT NULL DEFAULT 0, "
+                "enabled_after_message_id INTEGER NOT NULL DEFAULT 0)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS group_messages ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL DEFAULT 0, "
+                "telegram_message_id INTEGER, reply_to_message_id INTEGER, "
+                "sender_key TEXT NOT NULL, sender_id INTEGER, "
+                "sender_chat_id INTEGER, display_name TEXT NOT NULL, username TEXT, "
+                "message_text TEXT NOT NULL, timestamp REAL NOT NULL, "
+                "edited_at REAL, quote_text TEXT, is_forwarded INTEGER NOT NULL DEFAULT 0, "
+                "forwarded_from TEXT, has_media INTEGER NOT NULL DEFAULT 0, "
+                "addressed_to_user_id INTEGER, "
+                "UNIQUE(chat_id, telegram_message_id))"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS group_messages_scope_time "
+                "ON group_messages(chat_id, thread_id, timestamp)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS group_messages_retention "
+                "ON group_messages(chat_id, timestamp, id)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS group_messages_sender "
+                "ON group_messages(chat_id, sender_key, timestamp)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS group_messages_reply "
+                "ON group_messages(chat_id, thread_id, reply_to_message_id)"
+            )
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(group_settings)")
+            }
+            if "cleared_at" not in columns:
+                db.execute(
+                    "ALTER TABLE group_settings ADD COLUMN cleared_at REAL NOT NULL DEFAULT 0"
+                )
+            if "enabled_after_message_id" not in columns:
+                db.execute(
+                    "ALTER TABLE group_settings ADD COLUMN "
+                    "enabled_after_message_id INTEGER NOT NULL DEFAULT 0"
+                )
+            try:
+                db.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS group_memory_fts "
+                    "USING fts5(message_text, display_name, username)"
+                )
+            except sqlite3.OperationalError:
+                logger.warning("SQLite FTS5 is unavailable; group recall uses bounded text matching.")
+                return False
+        return True
+
+    def _purge(self, db, chat_id, now):
+        cutoff = now - self.retention_seconds
+        db.execute(
+            "DELETE FROM group_memory_fts WHERE rowid IN ("
+            "SELECT id FROM group_messages WHERE chat_id=? AND timestamp<?)",
+            (chat_id, cutoff),
+        ) if self.fts_available else None
+        db.execute(
+            "DELETE FROM group_messages WHERE chat_id=? AND timestamp<?",
+            (chat_id, cutoff),
+        )
+        stale = db.execute(
+            "SELECT id FROM group_messages WHERE chat_id=? "
+            "ORDER BY timestamp DESC, id DESC LIMIT -1 OFFSET ?",
+            (chat_id, self.max_messages),
+        ).fetchall()
+        if stale:
+            row_ids = [row["id"] for row in stale]
+            placeholders = ",".join("?" for _ in row_ids)
+            if self.fts_available:
+                db.execute(
+                    f"DELETE FROM group_memory_fts WHERE rowid IN ({placeholders})",
+                    row_ids,
+                )
+            db.execute(
+                f"DELETE FROM group_messages WHERE id IN ({placeholders})",
+                row_ids,
+            )
+
+    async def purge_expired(self):
+        if not self.available:
+            return 0
+        return await asyncio.to_thread(self._purge_expired)
+
+    def _purge_expired(self):
+        cutoff = time.time() - self.retention_seconds
+        with self._connect() as db:
+            if self.fts_available:
+                db.execute(
+                    "DELETE FROM group_memory_fts WHERE rowid IN ("
+                    "SELECT id FROM group_messages WHERE timestamp<?)",
+                    (cutoff,),
+                )
+            deleted = db.execute(
+                "DELETE FROM group_messages WHERE timestamp<?",
+                (cutoff,),
+            )
+        return max(deleted.rowcount, 0)
+
+    async def is_enabled(self, chat_id):
+        if not self.available:
+            return False
+        cached = self._enabled_cache.get(chat_id)
+        if cached and cached[1] > time.monotonic():
+            return cached[0]
+        return await asyncio.to_thread(self._is_enabled, chat_id)
+
+    def _is_enabled(self, chat_id):
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT enabled FROM group_settings WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+        enabled = bool(row and row["enabled"])
+        self._enabled_cache[chat_id] = (enabled, time.monotonic() + 5)
+        return enabled
+
+    async def set_enabled(
+        self,
+        chat_id,
+        enabled,
+        updated_by=None,
+        start_after_message_id=None,
+    ):
+        if not self.available:
+            raise RuntimeError("Group memory storage is unavailable.")
+        await asyncio.to_thread(
+            self._set_enabled,
+            chat_id,
+            enabled,
+            updated_by,
+            start_after_message_id,
+        )
+        self._enabled_cache[chat_id] = (bool(enabled), time.monotonic() + 5)
+
+    def _set_enabled(self, chat_id, enabled, updated_by, start_after_message_id):
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO group_settings(chat_id, enabled, updated_at, updated_by, "
+                "enabled_after_message_id) VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "enabled=excluded.enabled, updated_at=excluded.updated_at, "
+                "updated_by=excluded.updated_by, enabled_after_message_id="
+                "CASE WHEN excluded.enabled=1 AND excluded.enabled_after_message_id>0 "
+                "THEN excluded.enabled_after_message_id "
+                "ELSE group_settings.enabled_after_message_id END",
+                (
+                    chat_id,
+                    int(enabled),
+                    time.time(),
+                    updated_by,
+                    int(start_after_message_id or 0),
+                ),
+            )
+
+    async def status(self, chat_id):
+        if not self.available:
+            return {"available": False, "enabled": False, "count": 0}
+        return await asyncio.to_thread(self._status, chat_id)
+
+    def _status(self, chat_id):
+        now = time.time()
+        with self._connect() as db:
+            self._purge(db, chat_id, now)
+            setting = db.execute(
+                "SELECT enabled FROM group_settings WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            row = db.execute(
+                "SELECT COUNT(*) AS count, MIN(timestamp) AS oldest "
+                "FROM group_messages WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+        return {
+            "available": True,
+            "enabled": bool(setting and setting["enabled"]),
+            "count": row["count"],
+            "oldest": row["oldest"],
+            "retention_days": self.retention_seconds // 86400,
+            "max_messages": self.max_messages,
+        }
+
+    async def clear(self, chat_id):
+        if not self.available:
+            raise RuntimeError("Group memory storage is unavailable.")
+        await asyncio.to_thread(self._clear, chat_id)
+
+    def _clear(self, chat_id):
+        with self._connect() as db:
+            if self.fts_available:
+                db.execute(
+                    "DELETE FROM group_memory_fts WHERE rowid IN ("
+                    "SELECT id FROM group_messages WHERE chat_id=?)",
+                    (chat_id,),
+                )
+            db.execute("DELETE FROM group_messages WHERE chat_id=?", (chat_id,))
+            db.execute(
+                "INSERT INTO group_settings(chat_id, enabled, updated_at, updated_by, cleared_at) "
+                "VALUES(?, 0, ?, NULL, ?) ON CONFLICT(chat_id) DO UPDATE SET "
+                "cleared_at=excluded.cleared_at",
+                (chat_id, time.time(), time.time()),
+            )
+
+    async def store_message(self, record):
+        if not self.available:
+            return False
+        return await asyncio.to_thread(self._store_message, record)
+
+    def _store_message(self, record):
+        chat_id = record["chat_id"]
+        now = time.time()
+        text = str(record.get("text") or "").strip()
+        if not text or len(text) > self.max_message_chars:
+            text = text[:self.max_message_chars]
+        if not text:
+            return False
+        with self._connect() as db:
+            setting = db.execute(
+                "SELECT enabled, cleared_at, enabled_after_message_id "
+                "FROM group_settings WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            if not setting or not setting["enabled"]:
+                return False
+            ingested_at = float(record.get("ingested_at") or now)
+            timestamp = float(record.get("timestamp") or now)
+            message_id = record.get("message_id")
+            self._purge(db, chat_id, now)
+            existing = None
+            if message_id is not None:
+                existing = db.execute(
+                    "SELECT id FROM group_messages WHERE chat_id=? AND telegram_message_id=?",
+                    (chat_id, message_id),
+                ).fetchone()
+            if (
+                ingested_at < setting["cleared_at"]
+                or (
+                    existing is None
+                    and message_id is not None
+                    and int(message_id) <= setting["enabled_after_message_id"]
+                )
+            ):
+                return False
+            values = (
+                chat_id,
+                int(record.get("thread_id") or 0),
+                record.get("message_id"),
+                record.get("reply_to_message_id"),
+                record["sender_key"],
+                record.get("sender_id"),
+                record.get("sender_chat_id"),
+                str(record.get("display_name") or "Unknown participant")[:128],
+                (str(record["username"])[:64] if record.get("username") else None),
+                text,
+                float(record.get("timestamp") or now),
+                record.get("edited_at"),
+                (str(record["quote_text"])[:1000] if record.get("quote_text") else None),
+                int(bool(record.get("is_forwarded"))),
+                (str(record["forwarded_from"])[:128] if record.get("forwarded_from") else None),
+                int(bool(record.get("has_media"))),
+                record.get("addressed_to_user_id"),
+            )
+            if existing:
+                row_id = existing["id"]
+                if self.fts_available:
+                    db.execute("DELETE FROM group_memory_fts WHERE rowid=?", (row_id,))
+                db.execute(
+                    "UPDATE group_messages SET thread_id=?, reply_to_message_id=?, "
+                    "sender_key=?, sender_id=?, sender_chat_id=?, display_name=?, "
+                    "username=?, message_text=?, timestamp=?, edited_at=?, quote_text=?, "
+                    "is_forwarded=?, forwarded_from=?, has_media=?, addressed_to_user_id=? "
+                    "WHERE id=?",
+                    (values[1], values[3], *values[4:], row_id),
+                )
+            else:
+                cursor = db.execute(
+                    "INSERT INTO group_messages(chat_id, thread_id, telegram_message_id, "
+                    "reply_to_message_id, sender_key, sender_id, sender_chat_id, "
+                    "display_name, username, message_text, timestamp, edited_at, quote_text, "
+                    "is_forwarded, forwarded_from, has_media, addressed_to_user_id) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values,
+                )
+                row_id = cursor.lastrowid
+            if self.fts_available:
+                db.execute(
+                    "INSERT INTO group_memory_fts(rowid, message_text, display_name, username) "
+                    "VALUES(?, ?, ?, ?)",
+                    (row_id, text, values[7], values[8] or ""),
+                )
+            self._purge(db, chat_id, now)
+        return True
+
+    async def recent(self, chat_id, thread_id=0, *, scope="topic", limit=8):
+        if not self.available:
+            return []
+        return await asyncio.to_thread(
+            self._recent,
+            chat_id,
+            int(thread_id or 0),
+            scope,
+            max(1, min(int(limit), 8)),
+        )
+
+    def _recent(self, chat_id, thread_id, scope, limit):
+        now = time.time()
+        with self._connect() as db:
+            self._purge(db, chat_id, now)
+            if scope == "group":
+                rows = db.execute(
+                    "SELECT * FROM group_messages WHERE chat_id=? "
+                    "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                    (chat_id, limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
+                    "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                    (chat_id, thread_id, limit),
+                ).fetchall()
+        return [self._public_record(row) for row in reversed(rows)]
+
+    async def retrieve(self, chat_id, thread_id, arguments):
+        if not self.available or not await self.is_enabled(chat_id):
+            return {"available": False, "messages": []}
+        mode = arguments.get("mode")
+        scope = arguments.get("scope", "topic")
+        if scope not in {"topic", "group"}:
+            scope = "topic"
+        limit = max(1, min(int(arguments.get("limit", 8)), 8))
+        if mode == "recent":
+            messages = await self.recent(
+                chat_id,
+                thread_id,
+                scope=scope,
+                limit=limit,
+            )
+            retrieval_source = "recent"
+        elif mode == "search":
+            query = str(arguments.get("query") or "")[:320]
+            speaker = str(arguments.get("speaker") or "")[:128]
+            messages, retrieval_source = await asyncio.to_thread(
+                self._search,
+                chat_id,
+                int(thread_id or 0),
+                query,
+                speaker,
+                scope,
+                limit,
+            )
+        else:
+            messages = []
+            retrieval_source = "none"
+        return {
+            "available": True,
+            "scope": scope,
+            "retrieval_source": retrieval_source,
+            "messages": messages,
+        }
+
+    def _search(self, chat_id, thread_id, query, speaker, scope, limit):
+        words = [word for word in _WORDS.findall(query) if word.casefold() not in _STOP_WORDS]
+        where = ["m.chat_id=?"]
+        params = [chat_id]
+        if scope != "group":
+            where.append("m.thread_id=?")
+            params.append(thread_id)
+        if speaker:
+            exact = speaker.lstrip("@").casefold()
+            where.append("(lower(m.display_name)=? OR lower(m.username)=?)")
+            params.extend((exact, exact))
+        where_sql = " AND ".join(where)
+        now = time.time()
+        with self._connect() as db:
+            self._purge(db, chat_id, now)
+            hits = []
+            use_fallback = not self.fts_available
+            if self.fts_available and words:
+                match = " AND ".join(f'"{word.replace(chr(34), chr(34)*2)}"' for word in words[:12])
+                try:
+                    hits = db.execute(
+                        "SELECT m.* FROM group_memory_fts f "
+                        "JOIN group_messages m ON m.id=f.rowid "
+                        f"WHERE group_memory_fts MATCH ? AND {where_sql} "
+                        "ORDER BY bm25(group_memory_fts), m.timestamp DESC LIMIT ?",
+                        (match, *params, limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    use_fallback = True
+            if use_fallback:
+                if words:
+                    like = " AND ".join("lower(m.message_text) LIKE ?" for _ in words[:8])
+                    fallback_params = [f"%{word.casefold()}%" for word in words[:8]]
+                    hits = db.execute(
+                        f"SELECT m.* FROM group_messages m WHERE {where_sql} "
+                        f"AND ({like}) ORDER BY m.timestamp DESC LIMIT ?",
+                        (*params, *fallback_params, limit),
+                    ).fetchall()
+            retrieval_source = "text_fallback" if use_fallback else "full_text"
+            if not hits:
+                retrieval_source = "recent_fallback"
+                recent_where = ["chat_id=?"]
+                recent_params = [chat_id]
+                if scope != "group":
+                    recent_where.append("thread_id=?")
+                    recent_params.append(thread_id)
+                if speaker:
+                    recent_where.append("(lower(display_name)=? OR lower(username)=?)")
+                    recent_params.extend((speaker.lstrip("@").casefold(),) * 2)
+                hits = db.execute(
+                    "SELECT * FROM group_messages WHERE "
+                    + " AND ".join(recent_where)
+                    + " ORDER BY timestamp DESC, id DESC LIMIT ?",
+                    (*recent_params, limit),
+                ).fetchall()
+            rows = {row["id"]: row for row in hits}
+            pending = [(row, 0) for row in hits]
+            expanded = set()
+            while pending and len(rows) < limit + 8:
+                row, depth = pending.pop(0)
+                if row["id"] in expanded or depth >= 3:
+                    continue
+                expanded.add(row["id"])
+                if row["reply_to_message_id"] is not None:
+                    parent_query = "SELECT * FROM group_messages WHERE chat_id=? AND telegram_message_id=?"
+                    parent_params = [chat_id, row["reply_to_message_id"]]
+                    if scope != "group":
+                        parent_query += " AND thread_id=?"
+                        parent_params.append(thread_id)
+                    parent = db.execute(parent_query, parent_params).fetchone()
+                    if parent:
+                        rows[parent["id"]] = parent
+                        pending.append((parent, depth + 1))
+                replies_query = (
+                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
+                    "AND reply_to_message_id=? ORDER BY timestamp LIMIT 4"
+                )
+                replies = db.execute(
+                    replies_query,
+                    (chat_id, row["thread_id"], row["telegram_message_id"]),
+                ).fetchall()
+                rows.update({item["id"]: item for item in replies})
+                pending.extend((item, depth + 1) for item in replies)
+            ordered = sorted(rows.values(), key=lambda item: (item["timestamp"], item["id"]))
+        return [self._public_record(row) for row in ordered[:limit + 8]], retrieval_source
+
+    @staticmethod
+    def _public_record(row):
+        result = {
+            "participant_ref": participant_ref(
+                row["chat_id"],
+                row["sender_id"],
+                row["sender_chat_id"],
+            ),
+            "display_name": row["display_name"],
+            "username": row["username"],
+            "text": row["message_text"][:700],
+            "timestamp_utc": datetime.fromtimestamp(
+                row["timestamp"], timezone.utc
+            ).isoformat(timespec="seconds"),
+            "message_id": row["telegram_message_id"],
+            "reply_to_message_id": row["reply_to_message_id"],
+            "thread_id": row["thread_id"],
+            "addressed_to_participant_ref": (
+                participant_ref(row["chat_id"], row["addressed_to_user_id"])
+                if row["addressed_to_user_id"] is not None
+                else None
+            ),
+            "quoted_excerpt": row["quote_text"],
+            "is_forwarded": bool(row["is_forwarded"]),
+            "forwarded_from": row["forwarded_from"],
+            "has_media": bool(row["has_media"]),
+        }
+        return result
+
+
+def message_record(message, chat, bot_id):
+    """Extract bounded message metadata without downloading media."""
+    user = getattr(message, "from_user", None)
+    sender_chat = getattr(message, "sender_chat", None)
+    if user is not None and getattr(user, "is_bot", False):
+        return None
+    sender_id = getattr(user, "id", None)
+    sender_chat_id = getattr(sender_chat, "id", None)
+    if sender_id is None and sender_chat_id is None:
+        return None
+    sender_key = f"u:{sender_id}" if sender_id is not None else f"c:{sender_chat_id}"
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    has_media = False
+    if not text:
+        for attribute, label in (
+            ("photo", "photo"), ("video", "video"), ("animation", "animation"),
+            ("document", "document"), ("voice", "voice message"),
+            ("video_note", "video note"), ("sticker", "sticker"),
+            ("audio", "audio"), ("location", "location"), ("poll", "poll"),
+            ("contact", "contact"),
+        ):
+            if getattr(message, attribute, None):
+                text = f"[sent {label}; media content not retained]"
+                has_media = True
+                break
+    elif any(getattr(message, field, None) for field in (
+        "photo", "video", "animation", "document", "voice", "video_note", "audio",
+    )):
+        has_media = True
+    if not text or text.lstrip().startswith("/"):
+        return None
+    if sender_id == bot_id:
+        return None
+    name = getattr(user, "full_name", None) if user is not None else None
+    if not name and sender_chat is not None:
+        name = getattr(sender_chat, "title", None)
+    name = " ".join((name or "Unknown participant").split())[:128]
+    username = getattr(user, "username", None) if user is not None else None
+    quote = getattr(message, "quote", None)
+    quote_text = getattr(quote, "text", None) if quote is not None else None
+    if not quote_text and quote is not None:
+        from services.conversation import selected_quote
+        quote_text = selected_quote(message)
+    origin = getattr(message, "forward_origin", None)
+    forwarded_from = None
+    if origin is not None:
+        forwarded_from = (
+            getattr(getattr(origin, "sender_user", None), "full_name", None)
+            or getattr(origin, "sender_user_name", None)
+            or getattr(getattr(origin, "chat", None), "title", None)
+            or ("a hidden source" if getattr(origin, "type", None) == "hidden_user" else None)
+        )
+    message_date = getattr(message, "date", None)
+    edit_date = getattr(message, "edit_date", None)
+    return {
+        "chat_id": getattr(chat, "id", None),
+        "thread_id": getattr(message, "message_thread_id", None),
+        "message_id": getattr(message, "message_id", None),
+        "reply_to_message_id": getattr(
+            getattr(message, "reply_to_message", None), "message_id", None
+        ),
+        "sender_key": sender_key,
+        "sender_id": sender_id,
+        "sender_chat_id": sender_chat_id,
+        "display_name": name,
+        "username": username,
+        "text": text,
+        "timestamp": message_date.timestamp() if message_date else time.time(),
+        "edited_at": edit_date.timestamp() if edit_date else None,
+        "quote_text": quote_text,
+        "is_forwarded": origin is not None,
+        "forwarded_from": forwarded_from,
+        "has_media": has_media,
+    }
+
+
+async def store_assistant_reply(
+    store,
+    *,
+    chat_id,
+    thread_id,
+    bot,
+    text,
+    reply_to_message_id=None,
+    addressed_to_user_id=None,
+):
+    if store is None or not store.available or not text:
+        return False
+    now = time.time()
+    return await store.store_message({
+        "chat_id": chat_id,
+        "thread_id": thread_id,
+        "message_id": None,
+        "reply_to_message_id": reply_to_message_id,
+        "sender_key": f"u:{bot.id}",
+        "sender_id": bot.id,
+        "display_name": "Tard",
+        "username": getattr(bot, "username", None),
+        "text": text,
+        "timestamp": now,
+        "ingested_at": now,
+        "addressed_to_user_id": addressed_to_user_id,
+    })
+
+
+async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id):
+    try:
+        arguments = json.loads(tool_call.get("arguments") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {"content": '{"available": false, "messages": []}'}
+    if not isinstance(arguments, dict):
+        return {"content": '{"available": false, "messages": []}'}
+    try:
+        result = await store.retrieve(chat_id, thread_id, arguments)
+    except Exception as error:
+        logger.warning("Group memory retrieval failed (%s).", type(error).__name__)
+        result = {"available": False, "messages": []}
+    return {"content": json.dumps(result, ensure_ascii=False)}

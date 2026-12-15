@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 from config.settings import SYSTEM_PROMPT
 from services.formatting import format_answer
 from services.intent import GROUP_ARRIVAL, MEMBER_ARRIVAL
+from services.group_memory import store_assistant_reply
 from services.messaging import plain_text, send_answer
 from services.model import generate_answer, log_generation_error
 
@@ -51,17 +52,11 @@ def _group_title(chat):
     return " ".join(title.split())[:256]
 
 
-def _recent_discussion(context, chat_id, thread_id):
-    data = getattr(context, "chat_data", None) or {}
-    recent = data.get("group_recent", [])
-    now = time.monotonic()
-    scope = (chat_id, thread_id or 0)
-    snippets = [
-        {"speaker": speaker, "text": text[:320]}
-        for timestamp, item_scope, _message_id, speaker, text in recent
-        if item_scope == scope and now - timestamp < 600
-    ]
-    return snippets[-8:]
+async def _recent_discussion(context, chat_id, thread_id):
+    store = context.application.bot_data.get("group_memory_store")
+    if store is None or not await store.is_enabled(chat_id):
+        return []
+    return await store.recent(chat_id, thread_id, limit=8)
 
 
 def _recent_event_replies(context, chat_id, thread_id):
@@ -103,6 +98,7 @@ def _remember_event_reply(context, chat_id, thread_id, answer, members):
     ]
     recent.append((now, scope, text[:320]))
     del recent[:-64]
+    return text
 
 
 async def _submit(context, payload, event_key, *, dedup_key=None):
@@ -147,7 +143,7 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "thread_id": None,
         "added_by": actor,
         "members": [],
-        "discussion": _recent_discussion(context, chat.id, None),
+        "discussion": await _recent_discussion(context, chat.id, None),
         "source_message": None,
     }
     await _submit(
@@ -178,7 +174,7 @@ async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TY
         "thread_id": None,
         "added_by": None,
         "members": [member],
-        "discussion": _recent_discussion(context, chat.id, None),
+        "discussion": await _recent_discussion(context, chat.id, None),
         "source_message": None,
     }
     event_key = ("member-status", update.update_id, member["user_id"])
@@ -211,6 +207,11 @@ async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if message is None or chat is None or not _is_group(chat):
         return
 
+    discussion = await _recent_discussion(
+        context,
+        chat.id,
+        getattr(message, "message_thread_id", None),
+    )
     for user in getattr(message, "new_chat_members", ()) or ():
         member = _identity(user)
         if (member is None or getattr(user, "is_bot", False)
@@ -225,7 +226,7 @@ async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "thread_id": thread_id,
             "added_by": None,
             "members": [member],
-            "discussion": _recent_discussion(context, chat.id, thread_id),
+            "discussion": discussion,
             "source_message": message,
         }
         await _submit(
@@ -392,13 +393,29 @@ async def generate_group_event_response(events, context):
             reply_to_original=event.get("source_message") is not None,
             native_mentions=(native_mentions if intent == MEMBER_ARRIVAL else None),
         )
-        _remember_event_reply(
+        remembered = _remember_event_reply(
             context,
             event["chat_id"],
             event.get("thread_id"),
             answer,
             members if intent == MEMBER_ARRIVAL else (),
         )
+        try:
+            await store_assistant_reply(
+                context.application.bot_data.get("group_memory_store"),
+                chat_id=event["chat_id"],
+                thread_id=event.get("thread_id"),
+                bot=context.bot,
+                text=remembered,
+                reply_to_message_id=getattr(
+                    event.get("source_message"), "message_id", None
+                ),
+            )
+        except Exception as error:
+            logger.warning(
+                "Group event reply storage failed (%s).",
+                type(error).__name__,
+            )
     except Exception as error:
         logger.warning(
             "Group event delivery failed (%s).",

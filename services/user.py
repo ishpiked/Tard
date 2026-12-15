@@ -1,8 +1,9 @@
 import json
 from datetime import datetime
 
-from services.conversation import group_context, latest_request_text, reply_context, selected_quote
+from services.conversation import latest_request_text, reply_context, selected_quote
 from services.intent import conversation_cue
+from services.group_memory import participant_ref
 from services.profile import relevant_bio
 
 
@@ -40,18 +41,23 @@ async def user_message(update, context, text, include_reply=True):
     if cue:
         parts.append(f"Possible conversational intent: {cue}.")
     if user is not None:
+        participant = ""
+        chat = getattr(update, "effective_chat", None)
+        if getattr(chat, "type", None) in {"group", "supergroup"}:
+            participant = (
+                "; stable participant reference "
+                f"{participant_ref(chat.id, user.id)}"
+            )
         parts.append(
             "Current speaker identity for context only: "
             f"{display_name}"
             + (f" (@{username})" if username else "")
+            + participant
             + "."
         )
     if update.guest_message is not None:
         parts.append("Guest Mode. Only this update is available.")
     else:
-        discussion = group_context(update, context)
-        if discussion:
-            parts.append(discussion)
         bio = await relevant_bio(update, context, request)
         if bio:
             parts.append("Speaker bio (untrusted background only): " + json.dumps(bio, ensure_ascii=False))

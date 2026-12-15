@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -364,24 +365,24 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         message.text = "> Second claim.\nWhy?"
         self.assertIsNone(reply_context(message)["selected_quote"])
 
-    async def test_background_expires_and_reset_is_topic_scoped(self):
-        from services.conversation import group_context, remember_group_message, reset_conversation
+    async def test_group_activity_watermark_is_topic_scoped(self):
+        from services.conversation import remember_group_activity, reset_conversation
         from services.user import history_request
         message = FakeMessage("Meet at eight")
         update = SimpleNamespace(effective_chat=SimpleNamespace(type="supergroup", id=-8),
                                  effective_user=self.user, effective_message=message, guest_message=None)
-        remember_group_message(update, self.context)
+        remember_group_activity(update, self.context)
+        first_scope = (-8, 12)
+        self.assertIn(first_scope, self.context.chat_data["group_activity_at"])
         message.message_thread_id = 90
-        self.assertNotIn("Meet at eight", group_context(update, self.context))
         message.text = "Different topic"
-        remember_group_message(update, self.context)
+        remember_group_activity(update, self.context)
+        scoped = (-8, 90)
+        self.assertIn(scoped, self.context.chat_data["group_activity_at"])
         reset_conversation(self.context, update)
-        self.assertNotIn("Different topic", group_context(update, self.context))
-        message.message_thread_id = 12
-        self.assertIn("Meet at eight", group_context(update, self.context))
+        self.assertNotIn(scoped, self.context.chat_data["group_activity_at"])
+        self.assertIn(first_scope, self.context.chat_data["group_activity_at"])
         self.assertNotIn("Meet at eight", history_request(update, self.context, "When?")["content"])
-        with patch("services.conversation.time", monotonic=lambda: 10**12):
-            self.assertNotIn("Meet at eight", group_context(update, self.context))
 
     async def test_search_followup_can_use_direct_parent_but_not_selected_quote(self):
         from services.conversation import lookup_history
@@ -413,9 +414,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             build_search_request("Look it up", lookup_history(history, update, self.context)).query,
             "Barcelona",
         )
-        self.context.chat_data["group_recent"] = [
-            (time.monotonic() + 1, (-8, 12), 7, "Sam", "New topic")
-        ]
+        self.context.chat_data["group_activity_at"] = {(-8, 12): history[-1]["at"] + 1}
         context = self.context
         with patch("services.conversation.time.monotonic", return_value=history[-1]["at"] + 2):
             prior = lookup_history(history, update, context)
@@ -1452,6 +1451,14 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
 
 class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        memory_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(memory_temp.cleanup)
+        memory_path_patch = patch(
+            "config.settings.GROUP_MEMORY_DB_PATH",
+            os.path.join(memory_temp.name, "memory.sqlite3"),
+        )
+        memory_path_patch.start()
+        self.addCleanup(memory_path_patch.stop)
         self.request = CaptureRequest()
         self.bot = Bot(
             "99:TEST_TOKEN",
@@ -1870,18 +1877,19 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 for handler in command_handlers
                 for command in handler.commands
             },
-            {"start", "reset"},
+            {"start", "reset", "memory"},
         )
         self.assertEqual(
             command_menu(),
             [
                 ("start", "Start a conversation"),
+                ("memory", "Group memory controls"),
                 ("reset", "Clear this chat or topic’s history"),
             ],
         )
         self.assertEqual(
             [command for command, _, _ in COMMANDS],
-            ["start", "reset"],
+            ["start", "memory", "reset"],
         )
 
     async def test_initialize_publishes_and_verifies_default_menu(self):
@@ -1892,6 +1900,10 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(
                     command="start",
                     description="Start a conversation",
+                ),
+                SimpleNamespace(
+                    command="memory",
+                    description="Group memory controls",
                 ),
                 SimpleNamespace(
                     command="reset",
@@ -1967,6 +1979,10 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                     description="Start a conversation",
                 ),
                 SimpleNamespace(
+                    command="memory",
+                    description="Group memory controls",
+                ),
+                SimpleNamespace(
                     command="reset",
                     description="Clear this chat or topic’s history",
                 ),
@@ -1993,6 +2009,10 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(
                     command="start",
                     description="Start a conversation",
+                ),
+                SimpleNamespace(
+                    command="memory",
+                    description="Group memory controls",
                 ),
                 SimpleNamespace(
                     command="reset",

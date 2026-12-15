@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -19,6 +20,7 @@ from handlers.group import (
     new_members,
 )
 from services.events import GroupEventQueue
+from services.group_memory import GroupMemoryStore
 from services.intent import GROUP_ARRIVAL, MEMBER_ARRIVAL
 from services.messaging import is_valid_rich_html, send_answer
 from services.queue import UserRequestQueue
@@ -39,7 +41,35 @@ def member(user_id, status, *, name="Member", username=None, is_bot=False,
 
 
 class GroupEventTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.memory = GroupMemoryStore(f"{self.temp_dir.name}/memory.sqlite3")
+        await self.memory.initialize()
+        await self.memory.set_enabled(-20, True, 7)
+        await self.memory.store_message({
+            "chat_id": -20,
+            "thread_id": 0,
+            "message_id": 10,
+            "sender_key": "u:17",
+            "sender_id": 17,
+            "display_name": "Kai",
+            "username": None,
+            "text": "The meeting starts at six.",
+            "timestamp": time.time(),
+            "ingested_at": time.time(),
+        })
+        await self.memory.store_message({
+            "chat_id": -20,
+            "thread_id": 4,
+            "message_id": 11,
+            "sender_key": "u:18",
+            "sender_id": 18,
+            "display_name": "Rin",
+            "username": "rin",
+            "text": "The meeting starts at six.",
+            "timestamp": time.time(),
+            "ingested_at": time.time(),
+        })
         self.requests = UserRequestQueue(interval_seconds=0, max_concurrent=4)
         self.events = GroupEventQueue(
             self.requests,
@@ -49,12 +79,10 @@ class GroupEventTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(id=99, do_api_request=AsyncMock())
         self.context = SimpleNamespace(
             bot=self.bot,
-            chat_data={"group_recent": [
-                (time.monotonic(), (-20, 0), 10, "Kai", "The meeting starts at six."),
-                (time.monotonic(), (-20, 4), 11, "Rin", "The meeting starts at six."),
-            ]},
+            chat_data={},
             application=SimpleNamespace(bot_data={
                 "group_event_queue": self.events,
+                "group_memory_store": self.memory,
                 "model_client": object(),
             }),
         )
@@ -62,6 +90,7 @@ class GroupEventTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.events.close()
         await self.requests.close()
+        self.temp_dir.cleanup()
 
     async def flush(self):
         await self.events.wait_idle()
@@ -379,7 +408,8 @@ class GroupEventRoutingTests(unittest.TestCase):
         }, app.bot)
         self.assertTrue(handler.check_update(update))
         self.assertEqual(ALLOWED_UPDATES, [
-            "message", "guest_message", "my_chat_member", "chat_member",
+            "message", "edited_message", "guest_message",
+            "my_chat_member", "chat_member",
         ])
 
     def test_real_membership_updates_route_to_the_expected_handlers(self):

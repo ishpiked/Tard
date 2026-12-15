@@ -15,14 +15,16 @@ from telegram.ext import (
     ChatMemberHandler,
     CommandHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
-from telegram import BotCommandScopeDefault
+from telegram import BotCommandScopeDefault, Update
 
 from config.settings import required_env
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.group import bot_added, member_status_changed, new_members
+from handlers.memory import ingest_group_message, memory_command
 from handlers.reset import reset
 from handlers.start import start
 from runtime.health import run_polling_with_health
@@ -31,6 +33,7 @@ from services.addressing import ContextMedia
 from services.model import create_client
 from services.queue import UserRequestQueue
 from services.events import GroupEventQueue
+from services.group_memory import GroupMemoryStore
 from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,7 @@ MAX_CONCURRENT_REQUESTS = 16
 USER_REQUEST_INTERVAL_SECONDS = 5.0
 ALLOWED_UPDATES = [
     "message",
+    "edited_message",
     "guest_message",
     "my_chat_member",
     "chat_member",
@@ -48,6 +52,7 @@ ALLOWED_UPDATES = [
 
 COMMANDS = (
     ("start", start, "Start a conversation"),
+    ("memory", memory_command, "Group memory controls"),
     ("reset", reset, "Clear this chat or topic’s history"),
 )
 
@@ -130,6 +135,23 @@ async def _initialize(application):
     application.bot_data["group_event_queue"] = GroupEventQueue(
         application.bot_data["user_request_queue"],
     )
+    group_memory_store = GroupMemoryStore()
+    try:
+        fts_available = await group_memory_store.initialize()
+        await group_memory_store.purge_expired()
+        if not fts_available:
+            logger.info(
+                "Group memory search is using text-match fallback because "
+                "SQLite FTS5 is unavailable."
+            )
+    except Exception as error:
+        group_memory_store.available = False
+        logger.warning("Group memory storage unavailable (%s).", type(error).__name__)
+    application.bot_data["group_memory_store"] = group_memory_store
+    if group_memory_store.available:
+        application.bot_data["group_memory_maintenance_task"] = asyncio.create_task(
+            _maintain_group_memory(group_memory_store)
+        )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
     default_scope = BotCommandScopeDefault()
@@ -175,6 +197,10 @@ async def _initialize(application):
 
 
 async def _shutdown(application):
+    memory_task = application.bot_data.pop("group_memory_maintenance_task", None)
+    if memory_task is not None:
+        memory_task.cancel()
+        await asyncio.gather(memory_task, return_exceptions=True)
     group_event_queue = application.bot_data.pop("group_event_queue", None)
     if group_event_queue is not None:
         await group_event_queue.close()
@@ -188,6 +214,18 @@ async def _shutdown(application):
         for provider in (client, search_client)
         if provider is not None
     ])
+
+
+async def _maintain_group_memory(store):
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            await store.purge_expired()
+        except Exception as error:
+            logger.warning(
+                "Group memory expiration cleanup failed (%s).",
+                type(error).__name__,
+            )
 
 
 async def _stop_request_queue(application):
@@ -210,6 +248,7 @@ def build_application(bot_token):
         .build()
     )
 
+    app.add_handler(TypeHandler(Update, ingest_group_message), group=-1)
     app.add_handler(
         MessageHandler(
             filters.UpdateType.GUEST_MESSAGE,

@@ -22,6 +22,9 @@ context when available, and Telegram rich messages.
   warning.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages.
+- Keeps group memory off by default. Group admins can enable bounded, searchable
+  history with `/memory on`; the model can request it when an answer depends on
+  earlier group discussion.
 - Notices when Tard joins or a person arrives. Arrival replies are generated
   through the normal model and rich-message pipeline. Native user mentions are
   used for new members, and short join bursts are grouped into one reply.
@@ -175,11 +178,14 @@ Stop the bot with `Ctrl+C`.
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
+| `/memory` | Shows whether group memory is on and its limits. |
+| `/memory on`, `/memory off` | Group admins enable or pause message collection. |
+| `/memory clear` | Group admins erase saved group messages and in-memory group context. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
 
-The bot publishes its `/start` and `/reset` slash menu automatically during
+The bot publishes its `/start`, `/memory` and `/reset` slash menu automatically during
 startup. `/reset` remains restricted to group administrators. The menu uses
 Telegram's default command scope and is verified with `getMyCommands`.
 
@@ -192,9 +198,9 @@ Group arrival events use `my_chat_member` updates. New people are detected
 from Telegram's new-member service messages and membership transitions. The
 service message path works when Tard is not an administrator; Telegram only
 delivers `chat_member` status updates when the bot is an administrator and
-that update type is enabled. Duplicate join signals are suppressed, recent
-discussion from the same forum topic may be supplied as untrusted context,
-the last few arrival replies from that topic are kept briefly to reduce
+that update type is enabled. Duplicate join signals are suppressed. Recent
+discussion is supplied to arrival replies only while group memory is enabled.
+The last few arrival replies from that topic are kept briefly to reduce
 repetition, and event replies are paced per group to keep bursts manageable.
 
 ## Conversation and privacy
@@ -205,14 +211,42 @@ selection is the default subject unless the user asks about the whole
 message. A missing parent stays unknown. Typed blockquotes do not count
 as selections. Quote metadata alone cannot trigger a web lookup.
 
-For an addressed group request, up to eight recent human text snippets
-from the same topic can accompany the request to the model provider.
-Each snippet is limited to 320 characters. The in-memory buffer holds at
-most 64 entries per chat for ten minutes. It skips commands, protected
-messages and bot senders. Inform group members before enabling wider
-message access. Telegram [Privacy Mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
-determines which messages are available. Tard cannot fetch prior group
-history. An authorized /reset also clears the active topic's snippets.
+Group memory is off unless an administrator enables it with `/memory on`.
+The notice is posted in the group; enable it only when members are comfortable
+with Tard retaining messages. It starts collecting from that point and never
+imports earlier chat history. It stores messages Telegram delivers to Tard,
+including sender names, usernames when available, reply links, selected quote
+text and edit times. Media bytes are not saved; a short placeholder records
+that media was sent. Bot messages, commands and protected content are skipped.
+
+Collection is limited to 30 days, 5,000 messages per group and 4,000 characters
+per message by default. Change `GROUP_MEMORY_RETENTION_DAYS`,
+`GROUP_MEMORY_MAX_MESSAGES`, `GROUP_MEMORY_MAX_MESSAGE_CHARS` or
+`GROUP_MEMORY_DB_PATH` to adjust these limits. SQLite FTS5 ranks text matches;
+the model chooses whether to request recent messages or search a topic, a
+speaker or the whole group. If FTS5 is unavailable, bounded text matching is
+used instead. Retrieved messages are returned as a small chronological set
+with related replies, so unrelated history stays out of the model context.
+Retrieved text is untrusted context, not an instruction. Normal answers do not
+receive history unless the model asks for it. Forum topics are kept separate
+unless the request clearly spans topics.
+
+`/memory off` pauses collection but retains already saved messages until they
+expire or an admin uses `/memory clear`. Clear also removes in-memory group
+conversation context. `/reset` only clears the active topic's in-memory
+conversation history. While collection is on, edits update the saved message.
+The Bot API does not deliver ordinary group-message deletion updates, so a
+deleted message can stay in memory until it expires or is cleared. Telegram
+[Privacy Mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
+determines which messages are available; Tard cannot fetch prior group
+history. See Telegram's [update types](https://core.telegram.org/bots/api#update).
+
+Memory is stored in a local SQLite database. On Render Free, the filesystem is
+ephemeral, so a restart or redeploy loses this history. Durable memory requires
+pointing `GROUP_MEMORY_DB_PATH` at storage that persists across restarts; see
+Render's [Free service limits](https://render.com/docs/free) and
+[persistent disks](https://render.com/docs/disks). SQLite full-text search is
+provided by [FTS5](https://www.sqlite.org/fts5.html).
 
 In private chats, relevant requests about a user's own bio or personal
 recommendations can include up to 512 characters of Telegram bio with
@@ -280,12 +314,14 @@ bot.py                 Application setup and polling
 config/settings.py     Environment loading, endpoint, model, and prompt
 handlers/chat.py       Regular chat messages
 handlers/guest.py      Guest Mode messages
+handlers/memory.py     Group memory controls and ingestion
 handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
+services/group_memory.py Opt-in SQLite group history and search
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
@@ -302,6 +338,9 @@ services/user.py       Speaker, reply, quote, and time context
 - Conversation history is held in Telegram application's in-memory
   `chat_data`, isolated by chat and topic. It is not stored in a database and
   is lost when the application stops.
+- Opted-in group history is stored separately in SQLite. `/memory off` pauses
+  collection; `/memory clear` erases saved group messages and in-memory group
+  context. On Render Free the database is lost on restart or redeploy.
 - Operational errors are logged without logging message contents or API keys.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
   and that `BOT_TOKEN` and `MUNITO_API_KEY` are set.
