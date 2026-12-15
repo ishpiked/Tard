@@ -2,13 +2,14 @@ import logging
 import re
 import time
 import asyncio
+from html import escape
 
 from telegram import (
     InlineQueryResultArticle,
     InputTextMessageContent,
     Update,
 )
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from config.settings import (
@@ -21,21 +22,20 @@ from services.conversation import (
     reply_context,
 )
 from services.messaging import (
+    MAX_RICH_BLOCKS,
     MAX_RICH_MESSAGE_LENGTH,
     is_valid_rich_html,
-    plain_text,
-    recover_rich_blocks,
     format_search_progress,
+    rich_block_count,
 )
-from services.formatting import clean_user_text
-from services.formatting import format_answer
+from services.formatting import clean_user_text, intent_for_request, render_answer
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool
 from services.search import (
     SearchOutcome,
     build_search_request,
     format_search_evidence,
-    resolve_search_citations,
+    search_sources,
     search_failure_message,
 )
 from services.user import user_message
@@ -43,21 +43,26 @@ from services.user import user_message
 logger = logging.getLogger(__name__)
 
 
-def _prepare_guest_answer(text):
-    text = format_answer(text)
-    safe_html = True
-    if len(text) > MAX_RICH_MESSAGE_LENGTH:
-        text = plain_text(text)[:4000]
-        safe_html = False
-    elif not is_valid_rich_html(text):
-        text = recover_rich_blocks(text)
-        safe_html = is_valid_rich_html(text)
-        if not safe_html:
-            text = plain_text(text)
-    plain_fallback = plain_text(text)[:4000]
+def _prepare_guest_answer(text, sources=None, intent=None):
+    rendered = render_answer(text, sources=sources, intent=intent)
+    rich_blocks = []
+    for block in rendered.blocks:
+        if is_valid_rich_html(block.rich):
+            rich_blocks.append(block.rich)
+        else:
+            rich_blocks.append(
+                f"<p>{escape(block.plain)}</p>" if block.plain else ""
+            )
+    text = "".join(rich_blocks)
+    safe_html = (
+        rich_block_count(rendered.blocks) <= MAX_RICH_BLOCKS
+        and len(text) <= MAX_RICH_MESSAGE_LENGTH
+        and is_valid_rich_html(text)
+    )
+    plain_fallback = rendered.plain
     if not plain_fallback:
         plain_fallback = "I could not format a readable response. Please try again."
-    return text, plain_fallback, safe_html
+    return text if safe_html else plain_fallback, plain_fallback, safe_html
 
 
 def guest_request_text(message, bot_username=None):
@@ -98,6 +103,8 @@ async def answer_guest_query(
     context: ContextTypes.DEFAULT_TYPE,
     text,
     plain=False,
+    sources=None,
+    intent=None,
 ):
     guest_message = update.guest_message
     guest_query_id = (
@@ -114,7 +121,11 @@ async def answer_guest_query(
         safe_html = False
         plain_fallback = text
     else:
-        text, plain_fallback, safe_html = _prepare_guest_answer(text)
+        text, plain_fallback, safe_html = _prepare_guest_answer(
+            text,
+            sources=sources,
+            intent=intent,
+        )
     result = InlineQueryResultArticle(
         id=str(update.update_id),
         title="Reply",
@@ -193,6 +204,8 @@ class GuestEditStream:
         self._changed = asyncio.Event()
         self._finished = False
         self._final_answer = ""
+        self._final_sources = None
+        self._final_intent = None
         self._disabled = False
         self._preview_failed = False
 
@@ -213,8 +226,10 @@ class GuestEditStream:
         self._status = ""
         self._changed.set()
 
-    async def finish(self, answer):
+    async def finish(self, answer, sources=None, intent=None):
         self._final_answer = answer
+        self._final_sources = sources
+        self._final_intent = intent
         self._finished = True
         self._changed.set()
 
@@ -248,7 +263,9 @@ class GuestEditStream:
 
     async def _edit_final(self):
         html, plain, safe_html = _prepare_guest_answer(
-            self._final_answer
+            self._final_answer,
+            sources=self._final_sources,
+            intent=self._final_intent,
         )
         try:
             if safe_html:
@@ -317,11 +334,15 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     search_client = context.application.bot_data.get("search_client")
     search_request = build_search_request(request_text)
+    format_intent = intent_for_request(
+        request_text,
+        search_request.intent if search_request is not None else None,
+    )
     search_outcome = None
     edit_stream = None
     edit_task = None
     sent_guest = None
-    guest_edit_attempted = GUEST_STREAM_EDIT_ENABLED
+    guest_initial_reply_ambiguous = False
 
     if GUEST_STREAM_EDIT_ENABLED:
         try:
@@ -331,7 +352,16 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Thinking…",
                 plain=True,
             )
+        except BadRequest as error:
+            logger.warning(
+                "Guest thinking reply rejected (reason=%s).",
+                type(error).__name__,
+            )
         except Exception as error:
+            guest_initial_reply_ambiguous = isinstance(
+                error,
+                (asyncio.TimeoutError, TimeoutError, TimedOut),
+            )
             logger.warning(
                 "Guest thinking reply failed (reason=%s).",
                 type(error).__name__,
@@ -408,8 +438,6 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 on_text_delta=on_text_delta,
                 on_text_reset=on_text_reset,
             )
-        if search_outcome is not None and search_outcome.status == "ok":
-            answer = resolve_search_citations(answer, search_outcome)
     except Exception as error:
         log_generation_error(error)
         answer = "I could not generate a response. Please try again."
@@ -419,10 +447,20 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         if edit_stream is not None:
-            await edit_stream.finish(answer)
+            await edit_stream.finish(
+                answer,
+                sources=search_sources(search_outcome),
+                intent=format_intent,
+            )
             await edit_task
-        elif not guest_edit_attempted:
-            await answer_guest_query(update, context, answer)
+        elif not guest_initial_reply_ambiguous:
+            await answer_guest_query(
+                update,
+                context,
+                answer,
+                sources=search_sources(search_outcome),
+                intent=format_intent,
+            )
     except Exception as error:
         logger.error(
             "Telegram guest answer delivery failed "

@@ -1,7 +1,32 @@
+from dataclasses import dataclass
 import re
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class AnswerBlock:
+    kind: str
+    rich: str
+    plain: str
+    rows: tuple = ()
+
+
+@dataclass(frozen=True)
+class RenderedAnswer:
+    blocks: tuple
+    layout: str
+
+    @property
+    def rich(self):
+        return "".join(block.rich for block in self.blocks)
+
+    @property
+    def plain(self):
+        return "\n\n".join(
+            block.plain for block in self.blocks if block.plain
+        )
 
 
 _INLINE_PATTERN = re.compile(
@@ -17,6 +42,8 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<mark>==(?P<mark_text>.+?)==)"
     r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
     r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
+    r"|(?P<raw_url>https?://[^\s<>()]+)"
+    r"|(?P<citation>\[(?P<citation_id>\d+)\])"
     r"|(?P<math>\$(?P<math_text>[^$\n]*[=^_{}\\][^$\n]*)\$)"
     r"|(?P<plain_emphasis>"
     r"(?<!\*)\*(?P<plain_star>[^*\n]+?)\*(?!\*)"
@@ -30,7 +57,16 @@ _HTML_BLOCK_PATTERN = re.compile(
 )
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
-_LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
+_LIST_PATTERN = re.compile(
+    r"^\s*([-+*]|\d+[.)]|step\s+\d+[:.)])\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+_INSTRUCTION_REQUEST = re.compile(
+    r"\b(?:how\s+(?:to|do i|can i|should i)|step[- ]by[- ]step|"
+    r"instructions?\s+(?:for|to)|steps?\s+to|walk me through|"
+    r"guide me through|install|configure|set up)\b",
+    re.IGNORECASE,
+)
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
@@ -52,20 +88,31 @@ _PROTECTED_PLACEHOLDER = "\ue000"
 
 def _safe_link(url):
     if url.startswith(("https://", "http://")):
-        parsed = urlsplit(url)
-        return bool(parsed.netloc)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return False
+        return (
+            bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
     if url.startswith(("mailto:", "tel:")):
         return bool(url.split(":", 1)[1])
     return bool(re.fullmatch(r"tg://user\?id=\d+", url))
 
 
 def _canonical_url(url):
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
     return (
         f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
         f"{parsed.path.rstrip('/')}"
+        f"{'?' + parsed.query if parsed.query else ''}"
     )
 
 
@@ -83,6 +130,8 @@ def _protect_style_text(text):
         r"\]\((?:https?://|mailto:|tel:|tg://)[^) \t]+\)",
         r"https?://[^\s<>)]+",
         r"<[^<>]+>",
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        r"“(?:\\.|[^”\\])*”|‘(?:\\.|[^’\\])*’",
     )
     for pattern in patterns:
         text = re.sub(pattern, replace, text)
@@ -129,13 +178,92 @@ def clean_user_text(text):
     return restore(text)
 
 
-def _inline(text):
+def _validated_sources(sources):
+    validated = {}
+    if not isinstance(sources, dict):
+        return validated
+    for source_id, source in sources.items():
+        if not isinstance(source_id, str) or not isinstance(source, dict):
+            continue
+        url = source.get("url")
+        title = source.get("title", "")
+        if (
+            isinstance(url, str)
+            and _safe_link(url)
+            and url.startswith(("https://", "http://"))
+            and isinstance(title, str)
+        ):
+            validated[source_id] = {"url": url, "title": title}
+    return validated
+
+
+def intent_for_request(text, known_intent=None):
+    if known_intent == "comparison":
+        return "comparison"
+    if isinstance(text, str) and _INSTRUCTION_REQUEST.search(text):
+        return "instructions"
+    return known_intent
+
+
+def _safe_html_tag(raw):
+    match = re.fullmatch(
+        r"<(?P<end>/)?(?P<tag>[A-Za-z][A-Za-z0-9:-]*)"
+        r"(?:\s+(?P<attrs>[^<>]*?))?(?P<close>/)?>",
+        raw,
+    )
+    if not match:
+        return ""
+    ending, tag, raw_attrs, self_closing = match.groups()
+    tag = tag.lower()
+    if not raw_attrs:
+        return f"</{tag}>" if ending else f"<{tag}{'/' if self_closing else ''}>"
+    if ending:
+        return f"</{tag}>"
+
+    attr_matches = list(re.finditer(
+        r"([A-Za-z][A-Za-z0-9_-]*)\s*=\s*"
+        r'(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))',
+        raw_attrs,
+    ))
+    attrs = {}
+    for item in attr_matches:
+        name = item.group(1).lower()
+        value = next(
+            (group for group in item.groups()[1:] if group is not None),
+            "",
+        )
+        attrs[name] = value
+    if len(attrs) != len(attr_matches):
+        return f"<{tag}>"
+    if tag == "a" and set(attrs) == {"href"} and _safe_link(attrs["href"]):
+        return f'<a href="{escape(attrs["href"], quote=True)}">'
+    if tag == "code" and set(attrs) == {"class"} and re.fullmatch(
+        r"language-[A-Za-z0-9_+-]{1,32}",
+        attrs["class"],
+    ):
+        return f'<code class="{escape(attrs["class"], quote=True)}">'
+    if tag == "tg-time" and set(attrs) == {"unix"} and re.fullmatch(
+        r"\d{1,15}",
+        attrs["unix"],
+    ):
+        return f'<tg-time unix="{attrs["unix"]}">'
+    return f"<{tag}>"
+
+
+def _escape_prose(text):
+    protected_text, restore = _protect_style_text(clean_user_text(text))
+    return escape(restore(unescape(protected_text)))
+
+
+def _inline(text, sources=None, cited_urls=None):
     output = []
     position = 0
+    sources = sources or {}
+    cited_urls = cited_urls if cited_urls is not None else set()
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(escape(clean_user_text(
+        output.append(_escape_prose(
             text[position:match.start()]
-        )))
+        ))
         groups = match.groupdict()
 
         if groups["code"] is not None:
@@ -143,29 +271,86 @@ def _inline(text):
         elif groups["html_italic"] is not None:
             output.append("")
         elif groups["html_tag"] is not None:
-            output.append(groups["html_tag"])
+            output.append(_safe_html_tag(groups["html_tag"]))
         elif groups["bold"] is not None:
             content = groups["bold_text"] or groups["bold_under"]
-            output.append(f"<b>{_inline(content)}</b>")
+            output.append(
+                f"<b>{_inline(content, sources, cited_urls)}</b>"
+            )
         elif groups["strike"] is not None:
-            output.append(f"<s>{_inline(groups['strike_text'])}</s>")
+            output.append(
+                f"<s>{_inline(groups['strike_text'], sources, cited_urls)}</s>"
+            )
         elif groups["spoiler"] is not None:
             output.append(
-                f"<tg-spoiler>{_inline(groups['spoiler_text'])}</tg-spoiler>"
+                "<tg-spoiler>"
+                f"{_inline(groups['spoiler_text'], sources, cited_urls)}"
+                "</tg-spoiler>"
             )
         elif groups["mark"] is not None:
-            output.append(f"<mark>{_inline(groups['mark_text'])}</mark>")
+            output.append(
+                f"<mark>{_inline(groups['mark_text'], sources, cited_urls)}</mark>"
+            )
         elif groups["image"] is not None:
             output.append(escape(groups["image_text"]))
         elif groups["link"] is not None:
-            label = _inline(groups["link_text"])
             url = groups["link_url"]
-            if _safe_link(url):
+            source = sources.get(url)
+            label = _inline(groups["link_text"], sources, cited_urls)
+            if source and source["url"] not in cited_urls:
+                cited_urls.add(source["url"])
+                output.append(
+                    f'<a href="{escape(source["url"], quote=True)}">'
+                    f"{label}</a>"
+                )
+            elif source:
+                output.append(label)
+            elif _safe_link(url):
                 output.append(
                     f'<a href="{escape(url, quote=True)}">{label}</a>'
                 )
             else:
-                output.append(f"{label} ({escape(url)})")
+                output.append(label)
+        elif groups["raw_url"] is not None:
+            raw_url = groups["raw_url"]
+            url = raw_url.rstrip(".,!?;:")
+            suffix = raw_url[len(url):]
+            source = next(
+                (
+                    candidate
+                    for candidate in sources.values()
+                    if _canonical_url(candidate["url"])
+                    == _canonical_url(url)
+                ),
+                None,
+            )
+            if not sources:
+                output.append(escape(raw_url))
+            elif source and source["url"] not in cited_urls:
+                cited_urls.add(source["url"])
+                output.append(
+                    f'<a href="{escape(source["url"], quote=True)}">'
+                    f"{escape(url)}</a>{escape(suffix)}"
+                )
+            elif source:
+                output.append(escape(suffix))
+            else:
+                output.append(escape(suffix))
+        elif groups["citation"] is not None:
+            source = sources.get(groups["citation_id"])
+            if source and source["url"] not in cited_urls:
+                cited_urls.add(source["url"])
+                output.append(
+                    f'<a href="{escape(source["url"], quote=True)}">'
+                    f"{escape(match.group(0))}</a>"
+                )
+            elif source:
+                output.append(escape(match.group(0)))
+            elif (
+                output
+                and text[match.end():match.end() + 1] in ".,!?;:"
+            ):
+                output[-1] = output[-1].rstrip()
         elif groups["math"] is not None:
             output.append(f"<tg-math>{escape(groups['math_text'])}</tg-math>")
         else:
@@ -174,7 +359,7 @@ def _inline(text):
 
         position = match.end()
 
-    output.append(escape(clean_user_text(text[position:])))
+    output.append(_escape_prose(text[position:]))
     return "".join(output)
 
 
@@ -208,7 +393,32 @@ def _is_block_start(lines, index):
     )
 
 
-def _render_table(lines, index, streaming=False):
+def _key_value(line):
+    match = re.match(r"^\s*([^:\n]{1,40}):\s+(.+?)\s*$", line)
+    if not match:
+        return None
+    return match.groups()
+
+
+def _is_key_value_rows(lines):
+    return len(lines) > 1 and all(_key_value(line) for line in lines)
+
+
+def _whole_bold(line):
+    match = re.fullmatch(
+        r"\s*(?:\*\*(.+?)\*\*|__(.+?)__)\s*",
+        line,
+    )
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def _render_table(
+    lines,
+    index,
+    streaming=False,
+    sources=None,
+    cited_urls=None,
+):
     headers = _table_cells(lines[index])
     rows = []
     raw_rows = [lines[index], lines[index + 1]]
@@ -234,7 +444,7 @@ def _render_table(lines, index, streaming=False):
             cells = _table_cells(row)
             readable.append(
                 " | ".join(
-                    _inline(cell)
+                    _inline(cell, sources, cited_urls)
                     for cell in cells
                 )
             )
@@ -243,37 +453,79 @@ def _render_table(lines, index, streaming=False):
             + "".join(f"<li>{item}</li>" for item in readable)
             + "</ul>",
             index,
+            (),
+        )
+
+    if not rows:
+        return (
+            f"<p>{' | '.join(_inline(cell, sources, cited_urls) for cell in headers)}</p>",
+            index,
+            (),
         )
 
     output = ["<table><tr>"]
-    output.extend(f"<th>{_inline(cell)}</th>" for cell in headers)
+    output.extend(
+        f"<th>{_inline(cell, sources, cited_urls)}</th>"
+        for cell in headers
+    )
     output.append("</tr>")
     for row in rows:
         output.append("<tr>")
-        output.extend(f"<td>{_inline(cell)}</td>" for cell in row)
+        output.extend(
+            f"<td>{_inline(cell, sources, cited_urls)}</td>"
+            for cell in row
+        )
         output.append("</tr>")
     output.append("</table>")
-    return "".join(output), index
+    return "".join(output), index, tuple([headers, *rows])
 
 
-def _render_list(lines, index):
+def _render_list(lines, index, sources=None, cited_urls=None):
     first = _LIST_PATTERN.match(lines[index])
-    ordered = first.group(1)[0].isdigit()
+    ordered = _ordered_marker(first.group(1))
     tag = "ol" if ordered else "ul"
     items = []
     while index < len(lines):
         match = _LIST_PATTERN.match(lines[index])
-        if not match or match.group(1)[0].isdigit() != ordered:
+        if not match or _ordered_marker(match.group(1)) != ordered:
             break
-        items.append(f"<li>{_inline(match.group(2))}</li>")
+        items.append(
+            f"<li>{_inline(match.group(2), sources, cited_urls)}</li>"
+        )
         index += 1
     return f"<{tag}>{''.join(items)}</{tag}>", index
 
 
-def _render_markdown(text, streaming=False):
+def _ordered_marker(marker):
+    return marker[0].isdigit() or marker.lower().startswith("step")
+
+
+def _sequential_steps(lines, streaming):
+    text = " ".join(line.strip() for line in lines)
+    parts = re.split(
+        r"(?<=[.!?])\s+(?=(?:then|next|after that|finally|lastly)\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if len(parts) < 2:
+        return ()
+    markers = re.compile(
+        r"^(?:first(?:ly)?|to begin|start by|then|next|after that|"
+        r"finally|lastly)\b",
+        re.IGNORECASE,
+    )
+    if not all(markers.match(part) for part in parts):
+        return ()
+    if streaming and not all(re.search(r"[.!?][\"”']?$", part) for part in parts):
+        return ()
+    return tuple(parts)
+
+
+def _render_markdown(text, streaming=False, sources=None, intent=None):
     lines = text.splitlines()
     blocks = []
     index = 0
+    cited_urls = set()
 
     while index < len(lines):
         line = lines[index]
@@ -292,15 +544,34 @@ def _render_markdown(text, streaming=False):
             ):
                 code_lines.append(lines[index])
                 index += 1
-            if index < len(lines):
+            closed = index < len(lines)
+            if closed:
                 index += 1
+            if streaming and not closed:
+                readable = "\n".join(code_lines)
+                if readable:
+                    blocks.append((
+                        "paragraph",
+                        f"<p>{escape(readable)}</p>",
+                        (),
+                    ))
+                continue
             code = escape("\n".join(code_lines))
             if re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", language):
-                blocks.append(
-                    f'<pre><code class="language-{language}">{code}</code></pre>'
-                )
+                blocks.append((
+                    "code",
+                    f'<pre><code class="language-{language}">'
+                    f"{code}</code></pre>",
+                    (),
+                    "\n".join(code_lines),
+                ))
             else:
-                blocks.append(f"<pre><code>{code}</code></pre>")
+                blocks.append((
+                    "code",
+                    f"<pre><code>{code}</code></pre>",
+                    (),
+                    "\n".join(code_lines),
+                ))
             continue
 
         if line.strip() == "$$":
@@ -311,21 +582,24 @@ def _render_markdown(text, streaming=False):
                 index += 1
             if index < len(lines):
                 index += 1
-            blocks.append(
-                f"<tg-math-block>{escape(chr(10).join(formula_lines))}"
-                "</tg-math-block>"
-            )
+            blocks.append((
+                "paragraph",
+                f"<p>{escape(chr(10).join(formula_lines))}</p>",
+                (),
+            ))
             continue
 
         heading = _HEADING_PATTERN.match(line)
         if heading:
-            level = len(heading.group(1))
-            blocks.append(f"<h{level}>{_inline(heading.group(2))}</h{level}>")
+            blocks.append((
+                "paragraph",
+                f"<p>{_inline(heading.group(2), sources, cited_urls)}</p>",
+                (),
+            ))
             index += 1
             continue
 
         if _RULE_PATTERN.match(line):
-            blocks.append("<hr/>")
             index += 1
             continue
 
@@ -336,21 +610,55 @@ def _render_markdown(text, streaming=False):
                     lines[index].lstrip()[1:].lstrip()
                 )
                 index += 1
-            blocks.append(
-                f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
-                "</blockquote>"
-            )
+            blocks.append((
+                "paragraph",
+                f"<p>{'<br/>'.join(_inline(item, sources, cited_urls) for item in quote_lines)}</p>",
+                (),
+            ))
             continue
 
         if _is_table(lines, index):
-            table, index = _render_table(lines, index, streaming)
+            table_start = index
+            table, index, rows = _render_table(
+                lines,
+                index,
+                streaming,
+                sources,
+                cited_urls,
+            )
+            table_closed = index < len(lines) or text.endswith("\n\n")
+            if streaming and not table_closed:
+                raw_table = "\n".join(lines[table_start:index])
+                blocks.append((
+                    "paragraph",
+                    f"<p>{escape(raw_table)}</p>",
+                    (),
+                ))
+                continue
             if table:
-                blocks.append(table)
+                kind = (
+                    "table"
+                    if rows
+                    else "bullets"
+                    if table.startswith("<ul>")
+                    else "paragraph"
+                )
+                blocks.append((kind, table, rows))
             continue
 
         if _LIST_PATTERN.match(line):
-            list_block, index = _render_list(lines, index)
-            blocks.append(list_block)
+            list_block, index = _render_list(
+                lines,
+                index,
+                sources,
+                cited_urls,
+            )
+            kind = (
+                "ordered_list"
+                if list_block.startswith("<ol>")
+                else "bullets"
+            )
+            blocks.append((kind, list_block, ()))
             continue
 
         paragraph = [line]
@@ -362,13 +670,50 @@ def _render_markdown(text, streaming=False):
         ):
             paragraph.append(lines[index])
             index += 1
-        rendered_paragraph = "<br/>".join(_inline(item) for item in paragraph)
-        if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
-            blocks.append(rendered_paragraph)
+        if intent == "instructions":
+            steps = _sequential_steps(paragraph, streaming)
+            if steps:
+                blocks.append((
+                    "ordered_list",
+                    "<ol>"
+                    + "".join(
+                        f"<li>{_inline(step, sources, cited_urls)}</li>"
+                        for step in steps
+                    )
+                    + "</ol>",
+                    (),
+                ))
+                continue
+        if len(paragraph) == 1 and _whole_bold(paragraph[0]) is not None:
+            paragraph = [_whole_bold(paragraph[0])]
+        kind = (
+            "key_value_rows"
+            if _is_key_value_rows(paragraph)
+            else (
+                "citation_references"
+                if re.fullmatch(
+                    r"(?:\s*\[\d+\]\s*)+",
+                    "\n".join(paragraph),
+                )
+                else "paragraph"
+            )
+        )
+        if kind == "key_value_rows":
+            rendered_paragraph = "<br/>".join(
+                f"<b>{_inline(_key_value(item)[0], sources, cited_urls)}:</b> "
+                f"{_inline(_key_value(item)[1], sources, cited_urls)}"
+                for item in paragraph
+            )
         else:
-            blocks.append(f"<p>{rendered_paragraph}</p>")
+            rendered_paragraph = "<br/>".join(
+                _inline(item, sources, cited_urls) for item in paragraph
+            )
+        if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
+            blocks.append((kind, rendered_paragraph, ()))
+        else:
+            blocks.append((kind, f"<p>{rendered_paragraph}</p>", ()))
 
-    return "".join(blocks)
+    return blocks
 
 
 def _mask_code_for_links(text):
@@ -423,9 +768,17 @@ def _mask_code_for_links(text):
 
 
 def _streaming_source(text):
-    link = _UNFINISHED_LINK_PATTERN.search(_mask_code_for_links(text))
+    masked_text = _mask_code_for_links(text)
+    link = _UNFINISHED_LINK_PATTERN.search(masked_text)
     if link:
         text = text[:link.start()]
+        masked_text = masked_text[:link.start()]
+    trailing_url = re.search(
+        r"https?://[^\s<>()]+$",
+        masked_text.rstrip(),
+    )
+    if trailing_url:
+        text = text[:trailing_url.start()]
 
     output = []
     open_markers = []
@@ -437,16 +790,23 @@ def _streaming_source(text):
         nonlocal inline_code
         rendered = "".join(output)
         if inline_code is not None:
-            if rendered.endswith(inline_code):
-                rendered = rendered[:-len(inline_code)]
-            else:
-                rendered += inline_code
+            marker_start = rendered.rfind(inline_code)
+            if marker_start >= 0:
+                rendered = (
+                    rendered[:marker_start]
+                    + rendered[marker_start + len(inline_code):]
+                )
             inline_code = None
         for marker in reversed(open_markers):
-            if rendered.endswith(marker):
-                rendered = rendered[:-len(marker)]
-            else:
+            if marker == "||":
                 rendered += marker
+                continue
+            marker_start = rendered.rfind(marker)
+            if marker_start >= 0:
+                rendered = (
+                    rendered[:marker_start]
+                    + rendered[marker_start + len(marker):]
+                )
         output.clear()
         if rendered:
             output.append(rendered)
@@ -558,91 +918,159 @@ def _streaming_source(text):
     return "".join(output)
 
 
-def format_answer(text, streaming=False):
-    if streaming:
-        text = _streaming_source(text)
-    return _render_markdown(text, streaming=streaming)
+class _PlainTextExtractor(HTMLParser):
+    BLOCK_TAGS = {
+        "aside", "blockquote", "caption", "details", "footer", "h1", "h2",
+        "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "table",
+        "tr", "ul",
+    }
 
-
-class _CitationHTMLParser(HTMLParser):
-    def __init__(self, sources):
+    def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.sources = sources
         self.parts = []
+        self.link_hrefs = []
         self.code_depth = 0
-        self.link_depth = 0
-        self.cited = []
-        self.allowed_urls = {
-            _canonical_url(source["url"])
-            for source in sources.values()
-        }
+        self.lists = []
 
     def handle_starttag(self, tag, attrs):
-        self.parts.append(self.get_starttag_text())
         if tag in {"code", "pre"}:
             self.code_depth += 1
+        if tag in {"ol", "ul"}:
+            self.lists.append([tag, 0])
         if tag == "a":
-            self.link_depth += 1
+            self.link_hrefs.append(dict(attrs).get("href"))
+        if tag in {"td", "th"}:
+            if self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append(" | ")
+        if tag in self.BLOCK_TAGS and tag != "li":
+            self.parts.append("\n")
+        if tag == "li" and self.lists:
+            current = self.lists[-1]
+            if current[0] == "ol":
+                current[1] += 1
+                self.parts.append(f"{current[1]}. ")
+            else:
+                self.parts.append("- ")
 
     def handle_startendtag(self, tag, attrs):
-        self.parts.append(self.get_starttag_text())
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
 
     def handle_endtag(self, tag):
+        if tag == "a":
+            href = self.link_hrefs.pop() if self.link_hrefs else None
+            if href:
+                self.parts.append(f" ({href})")
         if tag in {"code", "pre"}:
             self.code_depth = max(0, self.code_depth - 1)
-        if tag == "a":
-            self.link_depth = max(0, self.link_depth - 1)
-        self.parts.append(f"</{tag}>")
+        if tag in {"ol", "ul"} and self.lists:
+            self.lists.pop()
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
 
     def handle_data(self, data):
-        if self.code_depth or self.link_depth:
-            self.parts.append(escape(data))
-            return
-        position = 0
-        pattern = re.compile(
-            r"\[(\d+)\]|https?://[^\s<>)]+"
+        self.parts.append(
+            data if self.code_depth else clean_user_text(data)
         )
-        for match in pattern.finditer(data):
-            self.parts.append(escape(data[position:match.start()]))
-            value = match.group(0)
-            if value.startswith(("http://", "https://")):
-                if _canonical_url(value) in self.allowed_urls:
-                    self.parts.append(escape(value))
-                else:
-                    self.parts.append("[source unavailable]")
-                position = match.end()
-                continue
-            source_id = match.group(1)
-            source = self.sources.get(source_id)
-            if source is None:
-                self.parts.append("[source unavailable]")
-                position = match.end()
-                continue
-            if source_id not in self.cited:
-                self.cited.append(source_id)
-            self.parts.append(
-                f'<a href="{escape(source["url"], quote=True)}">'
-                f"{escape(value)}</a>"
+
+
+def plain_text(text):
+    extractor = _PlainTextExtractor()
+    extractor.feed(text)
+    extractor.close()
+    return re.sub(r"\n{3,}", "\n\n", "".join(extractor.parts)).strip()
+
+
+def fits_mobile(table):
+    rows = table.rows
+    if len(rows) < 2 or len(rows[0]) > 3:
+        return False
+    return all(
+        len(row) == len(rows[0])
+        and all(len(cell) <= 28 for cell in row)
+        for row in rows
+    )
+
+
+def layout_for(intent, blocks):
+    if len(blocks) == 1 and blocks[0].kind == "paragraph":
+        return "plain"
+    if intent == "comparison":
+        table = next((block for block in blocks if block.kind == "table"), None)
+        if table:
+            return "table" if fits_mobile(table) else "labeled_rows"
+    if any(block.kind == "code" for block in blocks):
+        return "code_first"
+    if any(block.kind == "ordered_list" for block in blocks):
+        return "steps"
+    return "flow"
+
+
+def _labeled_table(table):
+    rows = re.findall(r"<tr>(.*?)</tr>", table.rich)
+    if len(rows) < 2:
+        return table.rich
+    headers = re.findall(r"<th>(.*?)</th>", rows[0])
+    output = []
+    for row in rows[1:]:
+        values = re.findall(r"<td>(.*?)</td>", row)
+        if len(values) != len(headers):
+            return table.rich
+        fields = [
+            f"<b>{header}:</b> {value}"
+            for header, value in zip(headers, values)
+        ]
+        output.append(f"<p>{'<br/>'.join(fields)}</p>")
+    return "".join(output)
+
+
+def render_answer(text, intent=None, sources=None, streaming=False):
+    if not isinstance(text, str):
+        text = str(text or "")
+    if streaming:
+        text = _streaming_source(text)
+    safe_sources = _validated_sources(sources)
+    parsed = _render_markdown(
+        text,
+        streaming=streaming,
+        sources=safe_sources,
+        intent=intent,
+    )
+    blocks = []
+    for parsed_block in parsed:
+        kind, rich, rows = parsed_block[:3]
+        if rich:
+            block_plain = (
+                parsed_block[3]
+                if len(parsed_block) > 3
+                else plain_text(rich)
             )
-            position = match.end()
-        self.parts.append(escape(data[position:]))
+            if block_plain or kind == "code":
+                blocks.append(AnswerBlock(kind, rich, block_plain, rows))
+    layout = layout_for(intent, blocks)
+    if layout == "labeled_rows":
+        blocks = [
+            AnswerBlock(
+                (
+                    "key_value_rows"
+                    if block.kind == "table"
+                    else block.kind
+                ),
+                _labeled_table(block)
+                if block.kind == "table"
+                else block.rich,
+                block.plain,
+                block.rows,
+            )
+            for block in blocks
+        ]
+    return RenderedAnswer(tuple(blocks), layout)
 
 
-def resolve_citations_in_rich_html(html, sources):
-    parser = _CitationHTMLParser(sources)
-    parser.feed(html)
-    parser.close()
-    if not parser.cited:
-        return "".join(parser.parts)
-
-    footer = ["<footer><b>Sources</b><br/>"]
-    for source_id in parser.cited:
-        source = sources[source_id]
-        footer.append(
-            f'<a href="{escape(source["url"], quote=True)}">'
-            f'{escape(source_id)} {escape(source["title"])}</a>'
-        )
-        if source_id != parser.cited[-1]:
-            footer.append("<br/>")
-    footer.append("</footer>")
-    return "".join(parser.parts) + "".join(footer)
+def format_answer(text, streaming=False, intent=None, sources=None):
+    return render_answer(
+        text,
+        intent=intent,
+        sources=sources,
+        streaming=streaming,
+    ).rich

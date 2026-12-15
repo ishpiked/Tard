@@ -25,7 +25,11 @@ from services.search import (
     rank_search_results,
     resolve_search_citations,
 )
-from services.search import _select_results
+from services.search import (
+    _intent_kind,
+    _parse_published_at,
+    _select_results,
+)
 from services.messaging import plain_text
 
 
@@ -159,6 +163,65 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         request = search_client.requests[0]
         self.assertEqual(request.categories, "news")
         self.assertEqual(request.time_range, "day")
+
+    async def test_handler_sends_tardxng_news_params_and_evidence_to_model(self):
+        captured_params = []
+        captured_evidence = []
+
+        async def handler(request):
+            captured_params.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{
+                        "title": "World news today",
+                        "url": "https://news.example.test/world",
+                        "publishedDate": "2026-12-15T00:30:00Z",
+                        "content": "The world news bulletin was updated today.",
+                    }],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        search_client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+
+        async def generate(messages, *args, **kwargs):
+            captured_evidence.extend(
+                message["content"]
+                for message in messages
+                if message["role"] == "user"
+                and "Search evidence follows" in message["content"]
+            )
+            return "Current world news."
+
+        try:
+            await self.run_chat(
+                "world news today",
+                search_client,
+                generate,
+            )
+        finally:
+            await search_client.close()
+
+        self.assertEqual(captured_params[0]["q"], "world news today")
+        self.assertEqual(captured_params[0]["categories"], "news")
+        self.assertEqual(captured_params[0]["time_range"], "day")
+        self.assertEqual(len(captured_evidence), 1)
+        self.assertIn(
+            "https://news.example.test/world",
+            captured_evidence[0],
+        )
+        self.assertIn(
+            "The world news bulletin was updated today.",
+            captured_evidence[0],
+        )
 
     async def test_contextual_follow_up_sends_only_standalone_query(self):
         search_client = FakeSearchClient(SearchOutcome("empty", (), "Barcelona"))
@@ -344,11 +407,11 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         )
 
         answer = send_answer.await_args.args[1]
-        self.assertIn(
-            '<a href="https://example.test/current">[1]</a>',
-            answer,
+        self.assertEqual(answer, "See [1] and https://evil.test.")
+        self.assertEqual(
+            send_answer.await_args.kwargs["sources"]["1"]["url"],
+            "https://example.test/current",
         )
-        self.assertNotIn("https://evil.test", answer)
 
 
 class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -440,7 +503,11 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         stream.UPDATE_INTERVAL_SECONDS = 0.01
         task = asyncio.create_task(stream.run())
         await stream.set_status("Thinking")
-        await asyncio.sleep(0.02)
+        async def wait_for_preview_failure():
+            while not stream._preview_failed:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_preview_failure(), 1)
         await stream.finish("Final answer.")
         await task
 
@@ -594,8 +661,145 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
         answer_guest.assert_awaited_once()
 
+    async def test_rejected_thinking_reply_does_not_suppress_final_answer(self):
+        guest_message = SimpleNamespace(
+            text="Hello",
+            caption=None,
+            guest_query_id="guest-query",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            update_id=2,
+            guest_message=guest_message,
+            effective_message=None,
+            effective_user=SimpleNamespace(
+                id=18,
+                username="alex",
+                full_name="Alex Example",
+            ),
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(username="tardbot"),
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={"model_client": object()},
+            ),
+        )
+        answer_guest = AsyncMock(side_effect=[
+            BadRequest("rejected"),
+            SimpleNamespace(inline_message_id=None),
+        ])
+
+        with (
+            patch(
+                "handlers.guest.GUEST_STREAM_EDIT_ENABLED",
+                True,
+            ),
+            patch(
+                "handlers.guest.answer_guest_query",
+                answer_guest,
+            ),
+            patch(
+                "handlers.guest.generate_answer",
+                AsyncMock(return_value="Answer."),
+            ),
+        ):
+            await guest_chat(update, context)
+
+        self.assertEqual(answer_guest.await_count, 2)
+        self.assertEqual(answer_guest.await_args_list[1].args[2], "Answer.")
+
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_freshness_words_do_not_create_news_topic_or_ranking(self):
+        barcelona = build_search_request("latest Barcelona match")
+        python = build_search_request("latest Python version")
+
+        self.assertEqual(barcelona.categories, "general")
+        self.assertIsNone(barcelona.time_range)
+        self.assertEqual(barcelona.intent, "general")
+        self.assertIn("Barcelona", barcelona.fallback_query)
+        self.assertIn("match", barcelona.fallback_query)
+
+        self.assertEqual(python.categories, "general")
+        self.assertEqual(python.intent, "technical")
+        self.assertIn("Python", python.fallback_query)
+        self.assertIn("version", python.fallback_query)
+        self.assertIn("documentation", python.fallback_query)
+
+    def test_news_topic_and_comparison_ranking_are_separate(self):
+        news = build_search_request("world news today")
+        comparison = build_search_request("compare today’s headlines")
+
+        self.assertEqual(news.categories, "news")
+        self.assertEqual(news.time_range, "day")
+        self.assertEqual(news.intent, "news")
+
+        self.assertEqual(comparison.categories, "news")
+        self.assertEqual(comparison.time_range, "day")
+        self.assertEqual(comparison.intent, "comparison")
+
+    def test_published_metadata_normalizes_utc(self):
+        zulu = _parse_published_at({
+            "publishedDate": "2026-12-14T18:30:00Z",
+        })
+        offset = _parse_published_at({
+            "publishedDate": "2026-12-15T00:00:00+05:30",
+        })
+
+        self.assertIsNotNone(zulu)
+        self.assertIsNotNone(offset)
+        self.assertEqual(zulu, offset)
+        self.assertEqual(str(zulu.tzinfo), "UTC")
+
+    def test_prose_date_and_timezone_less_metadata_are_not_publication_dates(self):
+        missing = _parse_published_at({
+            "title": "December 14, 2026",
+            "content": "December 14, 2026 was mentioned in prose.",
+        })
+        malformed = _parse_published_at({
+            "publishedDate": "December 14, 2026",
+            "content": "December 14, 2026 was mentioned in prose.",
+        })
+        timezone_less = _parse_published_at({
+            "publishedDate": "2026-12-14T18:30:00",
+        })
+
+        self.assertIsNone(missing)
+        self.assertIsNone(malformed)
+        self.assertIsNone(timezone_less)
+
+    def test_future_metadata_is_rejected_by_day_filter(self):
+        request = build_search_request("news today")
+        ranked = rank_search_results(
+            {
+                "results": [{
+                    "title": "Future news",
+                    "url": "https://news.example.test/future",
+                    "publishedDate": "2099-12-15T00:00:00Z",
+                    "content": "Future news about the world.",
+                }],
+            },
+            request,
+        )
+        self.assertEqual(ranked, ())
+
+    def test_undated_result_remains_eligible_for_ordinary_lookup(self):
+        request = build_search_request("Look up Python runtime")
+        ranked = rank_search_results(
+            {
+                "results": [{
+                    "title": "Python runtime",
+                    "url": "https://docs.example.test/python-runtime",
+                    "content": "December 14, 2026 was mentioned in prose.",
+                }],
+            },
+            request,
+        )
+        self.assertEqual(len(ranked), 1)
+
     def test_approved_ranking_fixtures_measure_retrieval_quality(self):
         fixture_path = os.path.join(
             os.path.dirname(__file__),
@@ -1240,7 +1444,8 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             resolved,
         )
         self.assertNotIn("https://evil.test", resolved)
-        self.assertIn("[source unavailable]", resolved)
+        self.assertNotIn("[source unavailable]", resolved)
+        self.assertNotIn("[2]", resolved)
 
     def test_citations_do_not_change_code_or_numbered_examples(self):
         outcome = SearchOutcome(
@@ -1263,11 +1468,11 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             '<a href="https://example.test/current">[1]</a>',
             resolved,
         )
-        self.assertIn("<footer><b>Sources</b>", resolved)
-        self.assertIn("1 Current", resolved)
+        self.assertNotIn("<footer>", resolved)
+        self.assertIn("https://example.test/current", plain_text(resolved))
         self.assertNotIn("Unused", resolved)
 
-    def test_plain_source_footer_keeps_urls(self):
+    def test_inline_source_citation_keeps_destination(self):
         outcome = SearchOutcome(
             "ok",
             (
@@ -1282,6 +1487,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         resolved = resolve_search_citations("Answer [1].", outcome)
         plain = plain_text(resolved)
         self.assertIn("https://example.test/current", plain)
+        self.assertNotIn("Sources", plain)
 
 
 if __name__ == "__main__":

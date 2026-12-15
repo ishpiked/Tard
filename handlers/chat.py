@@ -9,6 +9,7 @@ from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
 from services.addressing import is_addressed
+from services.formatting import intent_for_request
 from services.conversation import (
     conversation_history,
     conversation_lock,
@@ -29,7 +30,7 @@ from services.search import (
     SearchOutcome,
     build_search_request,
     format_search_evidence,
-    resolve_search_citations,
+    search_sources,
     search_failure_message,
 )
 from services.user import user_message
@@ -91,6 +92,18 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             answer_started = asyncio.Event()
             generation_started_at = time.perf_counter()
             message = update.effective_message
+            search_request = build_search_request(
+                update.message.text,
+                prior_messages,
+            )
+            format_intent = intent_for_request(
+                update.message.text,
+                (
+                    search_request.intent
+                    if search_request is not None
+                    else None
+                ),
+            )
             preview = None
             if (
                 update.guest_message is None
@@ -101,6 +114,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     message,
                     context.bot,
                     generation_started_at,
+                    intent=format_intent,
                 )
             preview_task = (
                 asyncio.create_task(preview.run())
@@ -117,10 +131,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             search_client = context.application.bot_data.get(
                 "search_client"
-            )
-            search_request = build_search_request(
-                update.message.text,
-                prior_messages,
             )
             search_outcome = None
             if search_client is not None and search_request is not None:
@@ -203,8 +213,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         context,
                     )
                 if search_outcome is None or search_outcome.status == "ok":
-                    if preview is not None and search_request is not None:
-                        await preview.set_status("Writing the answer")
                     answer = await generate_answer(
                         messages,
                         context.application.bot_data["model_client"],
@@ -212,14 +220,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         timings=model_timings,
                         on_text_delta=on_text_delta,
                         on_text_reset=on_text_reset,
-                    )
-                if (
-                    search_outcome is not None
-                    and search_outcome.status == "ok"
-                ):
-                    answer = resolve_search_citations(
-                        answer,
-                        search_outcome,
                     )
             finally:
                 answer_started.set()
@@ -249,6 +249,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message,
                 answer,
                 context.bot,
+                sources=search_sources(search_outcome),
+                intent=format_intent,
             )
             logger.info(
                 "Telegram answer delivery (duration_ms=%.1f).",

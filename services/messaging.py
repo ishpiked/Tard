@@ -9,11 +9,16 @@ from html.parser import HTMLParser
 from telegram import ReplyParameters
 from telegram.error import BadRequest, TelegramError
 
-from services.formatting import clean_user_text, format_answer
+from services.formatting import (
+    clean_user_text,
+    plain_text,
+    render_answer,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_RICH_MESSAGE_LENGTH = 32768
+MAX_RICH_BLOCKS = 500
 _RICH_TAGS = {
     "a", "aside", "b", "blockquote", "br", "caption", "cite", "code",
     "del", "details", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -112,77 +117,8 @@ class _RichHTMLValidator(HTMLParser):
             raise ValueError("Unclosed rich HTML tag.")
 
 
-class _PlainTextExtractor(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.spoiler_depth = 0
-        self._link_hrefs = []
-        self.code_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in {"code", "pre"}:
-            self.code_depth += 1
-        if tag == "tg-spoiler":
-            self.spoiler_depth += 1
-            return
-        if tag == "a":
-            href = next(
-                (
-                    value
-                    for name, value in attrs
-                    if name.lower() == "href"
-                ),
-                None,
-            )
-            self._link_hrefs.append(href)
-        if self.spoiler_depth:
-            return
-        if tag in {"td", "th"}:
-            if self.parts and not self.parts[-1].endswith("\n"):
-                self.parts.append(" | ")
-        if tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_startendtag(self, tag, attrs):
-        if self.spoiler_depth:
-            return
-        if tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag == "tg-spoiler":
-            self.spoiler_depth = max(0, self.spoiler_depth - 1)
-            return
-        if tag == "a":
-            href = self._link_hrefs.pop() if self._link_hrefs else None
-            if href:
-                self.parts.append(f" ({href})")
-        if tag in {"code", "pre"}:
-            self.code_depth = max(0, self.code_depth - 1)
-        if self.spoiler_depth:
-            return
-        if tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_data(self, data):
-        if not self.spoiler_depth:
-            self.parts.append(
-                data
-                if self.code_depth
-                else clean_user_text(data)
-            )
-
-
-def plain_text(text):
-    extractor = _PlainTextExtractor()
-    extractor.feed(text)
-    extractor.close()
-    return re.sub(r"\n{3,}", "\n\n", "".join(extractor.parts)).strip()
-
-
 def is_valid_rich_html(text):
-    if not text or len(text) > MAX_RICH_MESSAGE_LENGTH:
+    if not text or len(text.encode("utf-8")) > MAX_RICH_MESSAGE_LENGTH:
         return False
     validator = _RichHTMLValidator()
     try:
@@ -192,21 +128,34 @@ def is_valid_rich_html(text):
     return True
 
 
-async def reply_plain_answer(message, text, reply_to_original=True):
-    text = plain_text(text)
+def _split_text(text, limit):
+    remaining = text
+    while remaining:
+        if len(remaining) <= limit:
+            yield remaining
+            return
+        newline = remaining.rfind("\n", 0, limit)
+        space = remaining.rfind(" ", 0, limit)
+        split_at = newline + 1 if newline >= limit // 2 else 0
+        if not split_at and space >= limit // 2:
+            split_at = space + 1
+        if not split_at:
+            split_at = limit
+        yield remaining[:split_at]
+        remaining = remaining[split_at:]
+
+
+async def reply_plain_answer(
+    message,
+    text,
+    reply_to_original=True,
+    already_plain=False,
+):
+    text = text if already_plain else plain_text(text)
     if not text:
         text = "I could not format a readable response. Please try again."
     is_first_chunk = True
-    while text:
-        if len(text) <= 4000:
-            chunk, text = text, ""
-        else:
-            split_at = text.rfind("\n", 0, 4000)
-            if split_at < 2000:
-                split_at = text.rfind(" ", 0, 4000)
-            if split_at < 2000:
-                split_at = 4000
-            chunk, text = text[:split_at].rstrip(), text[split_at:].lstrip()
+    for chunk in _split_text(text, 4000):
         if is_first_chunk and reply_to_original:
             await message.reply_text(
                 chunk,
@@ -254,22 +203,68 @@ def _top_level_blocks(text):
     return blocks
 
 
-def _split_rich_answer(text):
-    if len(text) <= MAX_RICH_MESSAGE_LENGTH:
-        return [text]
+def _rich_block_cost(block):
+    cost = 1
+    if block.kind in {"ordered_list", "bullets"}:
+        cost += block.rich.count("<li>")
+    elif block.kind == "table":
+        cost += block.rich.count("<tr>")
+    elif block.kind == "key_value_rows":
+        cost = max(1, block.rich.count("<p>"))
+    return cost
+
+
+def rich_block_count(blocks):
+    return sum(_rich_block_cost(block) for block in blocks)
+
+
+def _split_rendered_blocks(blocks):
+    expanded = []
+    for block in blocks:
+        block_cost = _rich_block_cost(block)
+        if block_cost > MAX_RICH_BLOCKS:
+            block = type(block)(
+                "paragraph",
+                f"<p>{escape(block.plain)}</p>",
+                block.plain,
+            )
+            block_cost = 1
+        if len(block.rich.encode("utf-8")) <= MAX_RICH_MESSAGE_LENGTH:
+            expanded.append(block)
+            continue
+        code = block.kind == "code"
+        opening = "<pre><code>" if code else "<p>"
+        closing = "</code></pre>" if code else "</p>"
+        for part in _split_text(block.plain, 5000):
+            expanded.append(
+                type(block)(
+                    block.kind,
+                    f"{opening}{escape(part)}{closing}",
+                    part,
+                )
+            )
 
     chunks = []
-    current = ""
-    for block in _top_level_blocks(text):
-        if len(block) > MAX_RICH_MESSAGE_LENGTH:
-            return None
-        if current and len(current) + len(block) > MAX_RICH_MESSAGE_LENGTH:
+    current = []
+    current_length = 0
+    current_cost = 0
+    for block in expanded:
+        block_cost = _rich_block_cost(block)
+        rich_length = len(block.rich.encode("utf-8"))
+        if current and (
+            current_length + rich_length > MAX_RICH_MESSAGE_LENGTH
+            or current_cost + block_cost > MAX_RICH_BLOCKS
+        ):
             chunks.append(current)
-            current = ""
-        current += block
+            current = []
+            current_length = 0
+            current_cost = 0
+        current.append(block)
+        current_length += rich_length
+        current_cost += block_cost
     if current:
         chunks.append(current)
-    return chunks or None
+    return chunks
 
 
 def recover_rich_blocks(text):
@@ -291,8 +286,15 @@ def recover_rich_blocks(text):
     return "".join(recovered)
 
 
-def _preview_rich_message(text):
-    html = format_answer(text, streaming=True)
+def _preview_rich_message(text, intent=None):
+    rendered = render_answer(
+        text,
+        intent=intent,
+        streaming=True,
+    )
+    if rich_block_count(rendered.blocks) > MAX_RICH_BLOCKS:
+        return None
+    html = rendered.rich
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
     if not is_valid_rich_html(html):
@@ -307,10 +309,11 @@ class RichMessageDraft:
     UPDATE_INTERVAL_SECONDS = 0.35
     STATUS_DELAY_SECONDS = 0.35
 
-    def __init__(self, message, bot, started_at):
+    def __init__(self, message, bot, started_at, intent=None):
         self.message = message
         self.bot = bot
         self.started_at = started_at
+        self.intent = intent
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
         self.first_preview_sent_ms = None
         self._text = ""
@@ -480,7 +483,10 @@ class RichMessageDraft:
                     return
                 continue
 
-            rich_message = _preview_rich_message(source)
+            rich_message = _preview_rich_message(
+                source,
+                intent=self.intent,
+            )
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
                     rich_message,
@@ -513,12 +519,19 @@ async def reply_answer(
     text,
     bot,
     reply_to_original=True,
+    fallback_text=None,
 ):
+    fallback_text = fallback_text or plain_text(text)
     if not is_valid_rich_html(text):
         logger.warning(
             "Rich fallback (reason=local_validation); sending plain text."
         )
-        await reply_plain_answer(message, text, reply_to_original)
+        await reply_plain_answer(
+            message,
+            fallback_text,
+            reply_to_original,
+            already_plain=True,
+        )
         return
 
     parameters = {
@@ -540,26 +553,48 @@ async def reply_answer(
         logger.warning(
             "Rich fallback (reason=telegram_rejected); sending plain text."
         )
-        await reply_plain_answer(message, text, reply_to_original)
-
-
-async def send_answer(message, answer, bot):
-    answer = format_answer(answer)
-    if not is_valid_rich_html(answer):
-        answer = recover_rich_blocks(answer)
-    chunks = _split_rich_answer(answer)
-    if chunks is None:
-        logger.warning(
-            "Rich fallback (reason=single_block_limit); sending plain text."
+        await reply_plain_answer(
+            message,
+            fallback_text,
+            reply_to_original,
+            already_plain=True,
         )
-        await reply_plain_answer(message, answer)
+
+
+async def send_answer(message, answer, bot, sources=None, intent=None):
+    rendered = render_answer(answer, sources=sources, intent=intent)
+    blocks = []
+    for block in rendered.blocks:
+        if is_valid_rich_html(block.rich):
+            blocks.append(block)
+            continue
+        logger.warning(
+            "Rich block degraded (reason=local_validation)."
+        )
+        blocks.append(
+            type(block)(
+                "paragraph",
+                f"<p>{escape(block.plain)}</p>" if block.plain else "",
+                block.plain,
+            )
+        )
+    chunks = _split_rendered_blocks(blocks)
+    if not chunks:
+        await reply_plain_answer(
+            message,
+            "I could not format a readable response. Please try again.",
+            already_plain=True,
+        )
         return
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
-    for index, chunk in enumerate(chunks):
+    for index, chunk_blocks in enumerate(chunks):
         await reply_answer(
             message,
-            chunk,
+            "".join(block.rich for block in chunk_blocks),
             bot,
             reply_to_original=index == 0,
+            fallback_text="\n\n".join(
+                block.plain for block in chunk_blocks if block.plain
+            ),
         )

@@ -71,7 +71,7 @@
       {
         "title": "Today's headline",
         "url": "https://news.example.test/current",
-        "publishedDate": "2026-12-14",
+        "publishedDate": "2026-12-15T00:30:00Z",
         "content": "Today, the council approved the transit plan."
       },
       {
