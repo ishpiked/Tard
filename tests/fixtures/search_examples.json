@@ -45,20 +45,20 @@
     "expected_query": "Barcelona next match",
     "results": [
       {
-        "title": "FC Barcelona fixtures",
-        "url": "https://www.fcbarcelona.com/en/football/first-team/schedule",
-        "content": "Next scheduled fixture across all competitions: FC Barcelona vs Sevilla on 2026-03-22."
+        "title": "Barcelona next match",
+        "url": "https://example.test/barcelona-next-match",
+        "content": "Barcelona's next match is Friday at 20:00 UTC."
       }
     ],
     "selected_urls": [
-      "https://www.fcbarcelona.com/en/football/first-team/schedule"
+      "https://example.test/barcelona-next-match"
     ],
     "selected_chunks": [
-      "Next scheduled fixture across all competitions: FC Barcelona vs Sevilla on 2026-03-22."
+      "Barcelona's next match is Friday at 20:00 UTC."
     ],
     "rejected_urls": [],
     "rejected_chunks": [],
-    "expected_claim": "2026-03-22",
+    "expected_claim": "20:00 UTC",
     "expected_source_ids": ["1"]
   },
   {
@@ -71,7 +71,7 @@
       {
         "title": "Today's headline",
         "url": "https://news.example.test/current",
-        "publishedDate": "2026-12-15T00:30:00Z",
+        "publishedDate": "2026-12-14",
         "content": "Today, the council approved the transit plan."
       },
       {

@@ -1,9 +1,4 @@
 .env
-.env.*
-!.env.example
-.dev.vars
-.dev.vars.*
-.wrangler/
 AGENTS.md
 __pycache__/
 .pytest_cache/

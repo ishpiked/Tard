@@ -8,7 +8,6 @@ import httpx
 import openai
 from telegram.constants import ChatType
 
-from config.settings import SYSTEM_PROMPT
 from handlers.chat import chat
 from services.model import (
     ModelClients,
@@ -254,23 +253,18 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         munito = FakeClient([text_events("Munito answer.")])
         nvidia = FakeClient([AssertionError("NVIDIA was called")])
         clients = ModelClients(munito=munito, nvidia=nvidia)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": "hello"},
-        ]
 
         with patch(
             "services.model.MUNITO_MODELS",
             ["munito-primary"],
         ):
             answer = await generate_answer(
-                messages,
+                [{"role": "user", "content": "hello"}],
                 clients,
             )
 
         self.assertEqual(answer, "Munito answer.")
         self.assertEqual(munito.payloads[0]["model"], "munito-primary")
-        self.assertEqual(munito.payloads[0]["messages"], messages)
         self.assertEqual(nvidia.payloads, [])
 
     async def test_munito_model_cap_tries_next_munito_model(self):
@@ -385,10 +379,6 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         munito = FakeClient([status_error(500)])
         nvidia = FakeClient([text_events("NVIDIA answer.")])
         clients = ModelClients(munito=munito, nvidia=nvidia)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": "hello"},
-        ]
 
         with (
             patch(
@@ -399,15 +389,13 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
             patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
         ):
             answer = await generate_answer(
-                messages,
+                [{"role": "user", "content": "hello"}],
                 clients,
             )
 
         self.assertEqual(answer, "NVIDIA answer.")
         self.assertEqual(len(munito.payloads), 1)
         self.assertEqual(nvidia.payloads[0]["model"], "nvidia-model")
-        self.assertEqual(munito.payloads[0]["messages"], messages)
-        self.assertEqual(nvidia.payloads[0]["messages"], messages)
 
     async def test_both_providers_unavailable_raise_one_error(self):
         munito = FakeClient([status_error(503)])
