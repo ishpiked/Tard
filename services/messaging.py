@@ -298,13 +298,16 @@ def _preview_rich_message(
     intent=None,
     request=None,
     previous_answer=None,
+    plan=None,
+    streaming=True,
 ):
     rendered = render_answer(
         text,
         intent=intent,
-        streaming=True,
+        streaming=streaming,
         request=request,
         previous_answer=previous_answer,
+        plan=plan,
     )
     if rich_block_count(rendered.blocks) > MAX_RICH_BLOCKS:
         return None
@@ -495,6 +498,7 @@ class RichMessageDraft:
         intent=None,
         request=None,
         previous_answer=None,
+        plan=None,
     ):
         self.message = message
         self.bot = bot
@@ -502,6 +506,7 @@ class RichMessageDraft:
         self.intent = intent
         self.request = request
         self.previous_answer = previous_answer
+        self.plan = plan
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
         self.first_preview_sent_ms = None
         self._text = ""
@@ -676,6 +681,8 @@ class RichMessageDraft:
                 intent=self.intent,
                 request=self.request,
                 previous_answer=self.previous_answer,
+                plan=self.plan,
+                streaming=not self._finished,
             )
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
@@ -1023,6 +1030,7 @@ async def send_answer(
     intent=None,
     request=None,
     previous_answer=None,
+    plan=None,
 ):
     rendered = render_answer(
         answer,
@@ -1030,6 +1038,7 @@ async def send_answer(
         intent=intent,
         request=request,
         previous_answer=previous_answer,
+        plan=plan,
     )
     layout = (
         "paragraphs"

@@ -21,11 +21,13 @@ from telegram.ext import ContextTypes
 from config.settings import (
     GUEST_STREAM_EDIT_ENABLED,
     SYSTEM_PROMPT,
+    YOUTUBE_SUMMARIES_ENABLED,
 )
 from services.conversation import (
     latest_request_text,
     message_text,
     reply_context,
+    reply_context_hint,
 )
 from services.messaging import (
     MAX_RICH_BLOCKS,
@@ -34,9 +36,10 @@ from services.messaging import (
     rich_block_count,
 )
 from services.formatting import (
+    choose_format,
     clean_user_text,
-    formatting_cue,
     render_answer,
+    resolve_revision_target,
 )
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool
@@ -48,6 +51,13 @@ from services.search import (
     search_failure_message,
 )
 from services.user import user_message
+from services.youtube import (
+    build_video_prompt,
+    fetch_transcript,
+    find_video_request,
+    finalize_video_answer,
+    video_failure_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +76,7 @@ def _prepare_guest_answer(
     intent=None,
     request=None,
     previous_answer=None,
+    plan=None,
 ):
     text = clean_user_text(text)
     rendered = render_answer(
@@ -74,6 +85,7 @@ def _prepare_guest_answer(
         intent=intent,
         request=request,
         previous_answer=previous_answer,
+        plan=plan,
     )
     rich_blocks = []
     for block in rendered.blocks:
@@ -101,31 +113,11 @@ def guest_request_text(message, bot_username=None):
         or getattr(message, "caption", None)
         or ""
     )
-    if latest_request_text(text, bot_username) != (
+    if latest_request_text(text, bot_username) == (
         "(The latest message only mentions the bot.)"
     ):
-        return text
-
-    quote = getattr(message, "quote", None)
-    quote_text = (
-        getattr(quote, "text", None)
-        or getattr(quote, "rich_texts", None)
-    )
-    if isinstance(quote_text, (list, tuple)):
-        quote_text = "\n".join(
-            item if isinstance(item, str) else ""
-            for item in quote_text
-        )
-    if isinstance(quote_text, str) and quote_text:
-        return quote_text
-
-    replied = (
-        getattr(message, "reply_to_message", None)
-        or getattr(message, "external_reply", None)
-    )
-    if replied is not None:
-        return message_text(replied)
-    return reply_context(message)
+        return ""
+    return text
 
 
 async def answer_guest_query(
@@ -138,6 +130,7 @@ async def answer_guest_query(
     request=None,
     previous_answer=None,
     request_timeout=None,
+    plan=None,
 ):
     guest_message = update.guest_message
     guest_query_id = (
@@ -162,6 +155,7 @@ async def answer_guest_query(
             intent=intent,
             request=request,
             previous_answer=previous_answer,
+            plan=plan,
         )
     result = InlineQueryResultArticle(
         id=str(update.update_id),
@@ -309,12 +303,14 @@ class GuestEditStream:
         final_send=None,
         request=None,
         previous_answer=None,
+        plan=None,
     ):
         self.bot = bot
         self.inline_message_id = inline_message_id
         self.initial_send = initial_send
         self.final_send = final_send
         self._request = request
+        self._plan = plan
         self._text = ""
         self._status = ""
         self._changed = asyncio.Event()
@@ -364,6 +360,7 @@ class GuestEditStream:
         sources=None,
         request=None,
         previous_answer=None,
+        plan=None,
     ):
         if self._finished:
             return
@@ -371,6 +368,7 @@ class GuestEditStream:
         self._final_sources = sources
         self._final_request = request or self._request
         self._previous_answer = previous_answer or self._previous_answer
+        self._plan = plan or self._plan
         self._finished = True
         self._revision += 1
         self._changed.set()
@@ -384,6 +382,7 @@ class GuestEditStream:
                 request=self._request,
                 previous_answer=self._previous_answer,
                 streaming=True,
+                plan=self._plan,
             )
             preview = rendered.plain.strip()
         else:
@@ -613,6 +612,7 @@ class GuestEditStream:
             sources=self._final_sources,
             request=self._final_request,
             previous_answer=self._previous_answer,
+            plan=self._plan,
         )
         try:
             if safe_html:
@@ -770,8 +770,14 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             guest_message,
             getattr(context.bot, "username", None),
         )
+    reply_details = reply_context(guest_message)
+    video_request = find_video_request(
+        guest_message,
+        request_text,
+        getattr(context.bot, "username", None),
+    )
 
-    if not request_text.strip() and not reply_context(guest_message):
+    if not request_text.strip() and not reply_details:
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
@@ -794,13 +800,33 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         and getattr(reply_sender, "is_bot", False)
         else None
     )
+    reference = resolve_revision_target(
+        guest_message,
+        None,
+        request_text,
+        selected_quote=reply_details.selected_quote,
+        parent_message=reply_details.parent_message,
+    )
+    plan_request = request_text
+    if not plan_request.strip() and reply_details:
+        plan_request = (
+            reply_details.selected_quote
+            or reply_details.parent_message
+        )
+    plan = choose_format(plan_request, reference=reference)
     search_client = context.application.bot_data.get("search_client")
-    search_request = build_search_request(request_text)
+    search_request = (
+        None
+        if video_request is not None
+        else build_search_request(request_text)
+    )
     search_outcome = None
+    video_prompt = None
+    video_failed = False
     edit_stream = None
     edit_task = None
 
-    if GUEST_STREAM_EDIT_ENABLED:
+    if GUEST_STREAM_EDIT_ENABLED and video_request is None:
         async def send_preview(text, timeout):
             return await answer_guest_query(
                 update,
@@ -827,6 +853,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 request=request,
                 previous_answer=previous,
                 request_timeout=timeout,
+                plan=plan,
             )
 
         edit_stream = GuestEditStream(
@@ -835,6 +862,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             final_send=send_final,
             request=request_text,
             previous_answer=previous_answer,
+            plan=plan,
         )
         edit_task = asyncio.create_task(edit_stream.run())
 
@@ -862,17 +890,66 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     try:
+        system_content = SYSTEM_PROMPT
+        reply_hint = reply_context_hint(
+            reply_details,
+            implicit_request=not request_text.strip() and bool(reply_details),
+        )
+        if reply_hint:
+            system_content += "\n\n" + reply_hint
+        if plan.model_hint:
+            system_content += "\n\n" + plan.model_hint
         messages = [
             {
                 "role": "system",
-                "content": (
-                    SYSTEM_PROMPT
-                    + "\n\n"
-                    + formatting_cue(request_text, previous_answer)
-                ),
+                "content": system_content,
             },
-            await user_message(update, context, request_text),
+            await user_message(
+                update,
+                context,
+                request_text,
+                reply=reply_details,
+            ),
         ]
+        if video_request is not None:
+            if not YOUTUBE_SUMMARIES_ENABLED:
+                answer = video_failure_message("disabled")
+                video_failed = True
+            elif (
+                video_request.status != "ok"
+                or video_request.video_id is None
+            ):
+                answer = video_failure_message(video_request.status)
+                video_failed = True
+            else:
+                transcript_outcome = await fetch_transcript(
+                    video_request.video_id,
+                    video_request.language,
+                )
+                if (
+                    transcript_outcome.status == "ok"
+                    and transcript_outcome.transcript is not None
+                ):
+                    video_prompt = build_video_prompt(
+                        video_request,
+                        transcript_outcome.transcript,
+                    )
+                    if video_prompt is None:
+                        answer = video_failure_message("no_captions")
+                        video_failed = True
+                    else:
+                        messages[0]["content"] += (
+                            "\n\n" + video_prompt.system_hint
+                        )
+                        messages.append({
+                            "role": "user",
+                            "content": video_prompt.content,
+                        })
+                else:
+                    answer = video_failure_message(
+                        transcript_outcome.status
+                    )
+                    video_failed = True
         if search_outcome is not None:
             if search_outcome.status == "ok":
                 messages.append({
@@ -882,7 +959,13 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 answer = search_failure_message(search_outcome)
 
-        if search_outcome is None or search_outcome.status == "ok":
+        if (
+            not video_failed
+            and (
+                search_outcome is None
+                or search_outcome.status == "ok"
+            )
+        ):
             async def on_text_delta(text):
                 if edit_stream is not None:
                     await edit_stream.add_text(text)
@@ -894,10 +977,14 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             answer = await generate_answer(
                 messages,
                 context.application.bot_data["model_client"],
-                tool_handler=lambda call: execute_profile_photo_tool(
-                    call,
-                    update,
-                    context,
+                tool_handler=(
+                    None
+                    if video_request is not None
+                    else lambda call: execute_profile_photo_tool(
+                        call,
+                        update,
+                        context,
+                    )
                 ),
                 on_text_delta=on_text_delta,
                 on_text_reset=on_text_reset,
@@ -905,6 +992,13 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as error:
         log_generation_error(error)
         answer = "I could not generate a response. Please try again."
+
+    if video_prompt is not None and not video_failed:
+        answer = finalize_video_answer(
+            answer,
+            video_request,
+            video_prompt,
+        )
 
     if not isinstance(answer, str) or not answer.strip():
         answer = "I could not generate a response. Please try again."
@@ -916,6 +1010,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sources=search_sources(search_outcome),
                 request=request_text,
                 previous_answer=previous_answer,
+                plan=plan,
             )
             delivered = await edit_task
             if not delivered:
@@ -932,6 +1027,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sources=search_sources(search_outcome),
                 request=request_text,
                 previous_answer=previous_answer,
+                plan=plan,
             )
     except Exception as error:
         logger.error(

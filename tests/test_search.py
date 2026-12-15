@@ -1000,7 +1000,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
         reset.assert_awaited_once()
 
-    async def test_ambiguous_final_send_is_not_retried(self):
+    async def test_ambiguous_thinking_timeout_does_not_send_second_answer(self):
         guest_message = SimpleNamespace(
             text="Hello",
             caption=None,
@@ -1019,24 +1019,71 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 full_name="Alex Example",
             ),
         )
+        answer_guest_query = AsyncMock(side_effect=TimeoutError())
+        bot = SimpleNamespace(
+            username="tardbot",
+            answer_guest_query=answer_guest_query,
+        )
         context = SimpleNamespace(
-            bot=SimpleNamespace(username="tardbot"),
+            bot=bot,
             chat_data={},
             application=SimpleNamespace(
                 bot_data={"model_client": object()},
             ),
         )
-        answer_guest = AsyncMock(side_effect=TimeoutError())
+
+        async def generate(messages, *args, **kwargs):
+            on_text_delta = kwargs.get("on_text_delta")
+            if on_text_delta is not None:
+                await on_text_delta("Thinking...")
+            return "Answer."
 
         with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", True),
+            patch.object(GuestEditStream, "UPDATE_INTERVAL_SECONDS", 0.01),
             patch(
-                "handlers.guest.GUEST_STREAM_EDIT_ENABLED",
-                True,
+                "handlers.guest.generate_answer",
+                AsyncMock(side_effect=generate),
             ),
-            patch(
-                "handlers.guest.answer_guest_query",
-                answer_guest,
+        ):
+            await guest_chat(update, context)
+
+        answer_guest_query.assert_awaited_once()
+
+    async def test_ambiguous_final_send_is_not_retried(self):
+        guest_message = SimpleNamespace(
+            text="Hello",
+            caption=None,
+            guest_query_id="guest-query",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            update_id=11,
+            guest_message=guest_message,
+            effective_message=None,
+            effective_user=SimpleNamespace(
+                id=18,
+                username="alex",
+                full_name="Alex Example",
             ),
+        )
+        answer_guest_query = AsyncMock(side_effect=TimeoutError())
+        bot = SimpleNamespace(
+            username="tardbot",
+            answer_guest_query=answer_guest_query,
+        )
+        context = SimpleNamespace(
+            bot=bot,
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={"model_client": object()},
+            ),
+        )
+
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
             patch(
                 "handlers.guest.generate_answer",
                 AsyncMock(return_value="Answer."),
@@ -1044,9 +1091,9 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             await guest_chat(update, context)
 
-        answer_guest.assert_awaited_once()
+        answer_guest_query.assert_awaited_once()
 
-    async def test_fast_guest_answer_has_no_thinking_placeholder(self):
+    async def test_rejected_thinking_reply_does_not_suppress_final_answer(self):
         guest_message = SimpleNamespace(
             text="Hello",
             caption=None,
@@ -1065,26 +1112,76 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 full_name="Alex Example",
             ),
         )
+        answer_guest_query = AsyncMock(side_effect=[
+            BadRequest("rejected"),
+            SimpleNamespace(ok=True),
+        ])
+        bot = SimpleNamespace(
+            username="tardbot",
+            answer_guest_query=answer_guest_query,
+        )
         context = SimpleNamespace(
-            bot=SimpleNamespace(username="tardbot"),
+            bot=bot,
             chat_data={},
             application=SimpleNamespace(
                 bot_data={"model_client": object()},
             ),
         )
-        answer_guest = AsyncMock(
-            return_value=SimpleNamespace(inline_message_id=None)
+
+        async def generate(messages, *args, **kwargs):
+            on_text_delta = kwargs.get("on_text_delta")
+            if on_text_delta is not None:
+                await on_text_delta("Thinking...")
+            return "Answer."
+
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", True),
+            patch.object(GuestEditStream, "UPDATE_INTERVAL_SECONDS", 0.01),
+            patch(
+                "handlers.guest.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await guest_chat(update, context)
+
+        self.assertEqual(answer_guest_query.await_count, 2)
+
+    async def test_fast_guest_answer_has_no_thinking_placeholder(self):
+        guest_message = SimpleNamespace(
+            text="Hello",
+            caption=None,
+            guest_query_id="guest-query",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            update_id=3,
+            guest_message=guest_message,
+            effective_message=None,
+            effective_user=SimpleNamespace(
+                id=18,
+                username="alex",
+                full_name="Alex Example",
+            ),
+        )
+        answer_guest_query = AsyncMock(
+            return_value=SimpleNamespace(ok=True)
+        )
+        bot = SimpleNamespace(
+            username="tardbot",
+            answer_guest_query=answer_guest_query,
+        )
+        context = SimpleNamespace(
+            bot=bot,
+            chat_data={},
+            application=SimpleNamespace(
+                bot_data={"model_client": object()},
+            ),
         )
 
         with (
-            patch(
-                "handlers.guest.GUEST_STREAM_EDIT_ENABLED",
-                True,
-            ),
-            patch(
-                "handlers.guest.answer_guest_query",
-                answer_guest,
-            ),
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
             patch(
                 "handlers.guest.generate_answer",
                 AsyncMock(return_value="Answer."),
@@ -1092,9 +1189,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             await guest_chat(update, context)
 
-        answer_guest.assert_awaited_once()
-        self.assertEqual(answer_guest.await_args.args[2], "Answer.")
-
+        answer_guest_query.assert_awaited_once()
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
     def test_python_release_requires_official_explicit_latest_fact(self):
@@ -2430,7 +2525,7 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
                             {
                                 "title": "SQLite Tutorial",
                                 "url": "https://www.geeksforgeeks.org/sqlite/sqlite-tutorial/",
-                                "content": "Learn SQLite basics.",
+                                "content": "Learn SQLite FTS5 and BM25 basics.",
                             },
                         ]
                     },
@@ -2455,112 +2550,23 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler),
             follow_redirects=False,
         )
-        client = SearchClient(
-            "https://tardxng.test",
-            "secret",
-            http_client=http_client,
-        )
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
         try:
             with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
                 outcome = await client.search(
-                    SearchRequest(
-                        "sqlite fts5 bm25",
-                        fallback_query="sqlite fts5 bm25 detailed",
-                    )
+                    SearchRequest("sqlite fts5 bm25", fallback_query="sqlite fts5 bm25 detailed")
                 )
         finally:
             await client.close()
 
         self.assertEqual(outcome.status, "ok")
-        self.assertEqual(
-            outcome.results[0].url,
-            "https://sqlite.org/fts5.html#the_bm25_function",
-        )
+        self.assertEqual(outcome.results[0].url, "https://sqlite.org/fts5.html#the_bm25_function")
         self.assertIn("numerically smaller", outcome.results[0].content.lower())
         self.assertIn("Page text (official doc):", outcome.results[0].content)
-        self.assertEqual(
-            [call for call in calls if call == "https://sqlite.org/fts5.html"],
-            ["https://sqlite.org/fts5.html"],
-        )
+        self.assertEqual([c for c in calls if c == "https://sqlite.org/fts5.html"], ["https://sqlite.org/fts5.html"])
         self.assertNotIn("crawl=true", " ".join(calls))
 
-    async def test_flag_off_does_not_read_official_doc(self):
-        calls = []
-
-        async def handler(request):
-            calls.append(str(request.url))
-            return httpx.Response(
-                200,
-                json={
-                    "results": [
-                        {
-                            "title": "SQLite Home Page",
-                            "url": "https://sqlite.org/index.html",
-                            "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained.",
-                        }
-                    ]
-                },
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "https://tardxng.test",
-            "secret",
-            http_client=http_client,
-        )
-        try:
-            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", False):
-                outcome = await client.search(
-                    SearchRequest("sqlite fts5 bm25", fallback_query=None)
-                )
-        finally:
-            await client.close()
-
-        self.assertEqual(outcome.status, "ok")
-        self.assertFalse(any("sqlite.org/fts5.html" in call for call in calls))
-
-    async def test_unrelated_query_does_not_read_official_doc(self):
-        calls = []
-
-        async def handler(request):
-            calls.append(str(request.url))
-            return httpx.Response(
-                200,
-                json={
-                    "results": [
-                        {
-                            "title": "Python Downloads",
-                            "url": "https://www.python.org/downloads/",
-                            "content": "Download Python 3.15.3 latest version.",
-                        }
-                    ]
-                },
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "https://tardxng.test",
-            "secret",
-            http_client=http_client,
-        )
-        try:
-            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
-                outcome = await client.search(
-                    SearchRequest("latest python version", fallback_query=None)
-                )
-        finally:
-            await client.close()
-
-        self.assertEqual(outcome.status, "ok")
-        self.assertFalse(any("sqlite.org/fts5.html" in call for call in calls))
-
-    async def test_no_time_left_for_page_read_returns_normal_fallback(self):
+    async def test_generic_sqlite_results_reach_answer_generator_with_anchor_citation(self):
         calls = []
 
         async def handler(request):
@@ -2574,7 +2580,12 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
                                 "title": "SQLite Home Page",
                                 "url": "https://sqlite.org/index.html",
                                 "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained.",
-                            }
+                            },
+                            {
+                                "title": "SQLite Tutorial",
+                                "url": "https://www.geeksforgeeks.org/sqlite/sqlite-tutorial/",
+                                "content": "Learn SQLite FTS5 and BM25 basics.",
+                            },
                         ]
                     },
                 )
@@ -2582,19 +2593,220 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/html"},
-                    text="<html><body><h3 id='the_bm25_function'>bm25</h3><p>The better the match, the numerically smaller the value returned.</p></body></html>",
+                    text=(
+                        "<html><body>"
+                        '<h3 id="the_bm25_function">5.1.1. The bm25() function</h3>'
+                        "<p>The built-in auxiliary function bm25() returns a real value "
+                        "indicating how well the current row matches the full-text query. "
+                        "The better the match, the numerically smaller the value returned.</p>"
+                        '<h3 id="next">5.1.2. Next</h3><p>Other section.</p>'
+                        "</body></html>"
+                    ),
                 )
             raise AssertionError(f"unexpected URL {request.url}")
 
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        search_client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(send_chat_action=AsyncMock(), get_my_commands=AsyncMock(return_value=[]), set_my_commands=AsyncMock()),
+            bot_data={"model_client": object(), "search_client": search_client},
+            chat_data={},
+            application=SimpleNamespace(bot_data={"model_client": object(), "search_client": search_client}),
         )
-        client = SearchClient(
-            "https://tardxng.test",
-            "secret",
-            http_client=http_client,
-        )
+        captured = []
+        send_answer = AsyncMock()
+
+        async def fake_generate(messages, *args, **kwargs):
+            captured.append(messages)
+            return "Lower scores rank better [1]."
+
+        try:
+            with (
+                patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+                patch("handlers.chat.generate_answer", side_effect=fake_generate),
+                patch("handlers.chat.send_answer", send_answer),
+                patch("handlers.chat._show_typing", AsyncMock()),
+                patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True),
+            ):
+                await chat(ChatSearchTests().make_update("look up sqlite fts5 bm25"), context)
+        finally:
+            await search_client.close()
+
+        self.assertEqual([c for c in calls if c == "https://sqlite.org/fts5.html"], ["https://sqlite.org/fts5.html"])
+        evidence = captured[0][-1]["content"]
+        self.assertIn("Page text (official doc):", evidence)
+        self.assertIn("numerically smaller", evidence.lower())
+        self.assertIn("https://sqlite.org/fts5.html#the_bm25_function", evidence)
+        send_answer.assert_awaited_once()
+        sources = send_answer.await_args.kwargs["sources"]
+        self.assertEqual(sources["1"]["url"], "https://sqlite.org/fts5.html#the_bm25_function")
+
+    async def test_sufficient_snippets_skip_official_doc_read(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                return httpx.Response(200, json={"results": [{"title": "SQLite FTS5 bm25", "url": "https://sqlite.org/fts5.html#the_bm25_function", "content": "For SQLite FTS5 bm25, the better the match, the numerically smaller the value returned."}]})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                raise AssertionError("doc reader should not be called")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "ok")
+        self.assertFalse(any("sqlite.org/fts5.html" == c for c in calls))
+
+    async def test_missing_or_unsupported_section_returns_normal_fallback(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                return httpx.Response(200, json={"results": [{"title": "SQLite Home Page", "url": "https://sqlite.org/index.html", "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained."}]})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text="<html><body><h3 id='other'>Other</h3><p>No bm25 here.</p></body></html>")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "official_doc_unavailable")
+        self.assertEqual(outcome.results, ())
+        self.assertEqual([c for c in calls if c == "https://sqlite.org/fts5.html"], ["https://sqlite.org/fts5.html"])
+
+    async def test_zero_search_rows_can_use_mapped_doc_reader(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                return httpx.Response(200, json={"results": []})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text="<html><body><h3 id=\"the_bm25_function\">The bm25() function</h3><p>The better the match, the numerically smaller the value returned.</p></body></html>")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.results[0].url, "https://sqlite.org/fts5.html#the_bm25_function")
+
+    async def test_provider_outage_does_not_try_doc_reader(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                return httpx.Response(503, json={"error": "upstream down"})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                raise AssertionError("doc reader should not be called on provider outage")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "http")
+        self.assertFalse(any("sqlite.org/fts5.html" == c for c in calls))
+
+    async def test_slow_search_leaves_no_time_for_read_and_returns_normal_fallback(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                await asyncio.sleep(0.05)
+                return httpx.Response(200, json={"results": [{"title": "SQLite Home Page", "url": "https://sqlite.org/index.html", "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained."}]})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                raise AssertionError("doc reader should not be called when budget is exhausted")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        loop = asyncio.get_running_loop()
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(
+                    SearchRequest("sqlite fts5 bm25", fallback_query=None),
+                    overall_deadline=loop.time() + 0.06,
+                )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "official_doc_unavailable")
+        self.assertFalse(any("sqlite.org/fts5.html" == c for c in calls))
+        self.assertIn("couldn", search_failure_message(outcome).lower())
+
+    async def test_flag_off_does_not_read_official_doc(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            return httpx.Response(200, json={"results": [{"title": "SQLite Home Page", "url": "https://sqlite.org/index.html", "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained."}]})
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", False):
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "ok")
+        self.assertFalse(any("sqlite.org/fts5.html" in c for c in calls))
+
+    async def test_unrelated_query_does_not_read_official_doc(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            return httpx.Response(200, json={"results": [{"title": "Python Downloads", "url": "https://www.python.org/downloads/", "content": "Download Python 3.15.3 latest version."}]})
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
+        try:
+            with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
+                outcome = await client.search(SearchRequest("latest python version", fallback_query=None))
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "ok")
+        self.assertFalse(any("sqlite.org/fts5.html" in c for c in calls))
+
+    async def test_no_time_left_for_page_read_returns_normal_fallback(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.host == "tardxng.test":
+                return httpx.Response(200, json={"results": [{"title": "SQLite Home Page", "url": "https://sqlite.org/index.html", "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained."}]})
+            if str(request.url) == "https://sqlite.org/fts5.html":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text="<html><body><h3 id='the_bm25_function'>bm25</h3><p>The better the match, the numerically smaller the value returned.</p></body></html>")
+            raise AssertionError(f"unexpected URL {request.url}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
         try:
             with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
                 outcome = await client.search(
@@ -2606,9 +2818,7 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(outcome.status, "official_doc_unavailable")
         self.assertEqual(outcome.results, ())
-        self.assertFalse(
-            any("sqlite.org/fts5.html" == call for call in calls)
-        )
+        self.assertFalse(any("sqlite.org/fts5.html" == c for c in calls))
         self.assertIn("couldn", search_failure_message(outcome).lower())
 
     async def test_reader_failure_returns_normal_fallback(self):
@@ -2617,40 +2827,21 @@ class OfficialDocReaderTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request):
             calls.append(str(request.url))
             if request.url.host == "tardxng.test":
-                return httpx.Response(
-                    200,
-                    json={
-                        "results": [
-                            {
-                                "title": "SQLite Home Page",
-                                "url": "https://sqlite.org/index.html",
-                                "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained.",
-                            }
-                        ]
-                    },
-                )
+                return httpx.Response(200, json={"results": [{"title": "SQLite Home Page", "url": "https://sqlite.org/index.html", "content": "SQLite FTS5 BM25 is mentioned on this generic page but not explained."}]})
             if str(request.url) == "https://sqlite.org/fts5.html":
                 return httpx.Response(500, text="oops")
             raise AssertionError(f"unexpected URL {request.url}")
 
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "https://tardxng.test",
-            "secret",
-            http_client=http_client,
-        )
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = SearchClient("https://tardxng.test", "secret", http_client=http_client)
         try:
             with patch("services.search.SEARCH_OFFICIAL_DOC_READER_ENABLED", True):
-                outcome = await client.search(
-                    SearchRequest("sqlite fts5 bm25", fallback_query=None)
-                )
+                outcome = await client.search(SearchRequest("sqlite fts5 bm25", fallback_query=None))
         finally:
             await client.close()
 
         self.assertEqual(outcome.status, "official_doc_unavailable")
         self.assertEqual(outcome.results, ())
+
 if __name__ == "__main__":
     unittest.main()

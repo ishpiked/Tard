@@ -1437,41 +1437,43 @@ class SearchClient:
                     provider_error=fallback.provider_error,
                 )
 
-        if primary.status == "ok":
-            selected = _select_results(primary.results, request)
-            topic = _official_doc_topic(request.query)
-            if (
-                SEARCH_OFFICIAL_DOC_READER_ENABLED
-                and topic is not None
-                and not _snippets_answer_topic(topic, selected)
-            ):
-                doc = await self._read_official_doc(
-                    topic,
-                    deadline,
-                    overall_deadline,
-                )
-                if doc is not None:
-                    selected = _select_results((doc, *selected), request)
-                    primary = SearchOutcome(
-                        "ok",
-                        selected,
-                        primary.query,
-                        primary.fallback_used,
-                    )
-                else:
-                    primary = SearchOutcome(
-                        "official_doc_unavailable",
-                        (),
-                        request.query,
-                        primary.fallback_used,
-                    )
-            else:
+        topic = _official_doc_topic(request.query)
+        search_results = primary.results if primary.status == "ok" else ()
+        selected = _select_results(search_results, request) if primary.status == "ok" else ()
+        should_try_official_doc = (
+            SEARCH_OFFICIAL_DOC_READER_ENABLED
+            and topic is not None
+            and primary.status in {"ok", "empty"}
+            and not _snippets_answer_topic(topic, selected)
+        )
+        if should_try_official_doc:
+            doc = await self._read_official_doc(
+                topic,
+                deadline,
+                overall_deadline,
+            )
+            if doc is not None:
+                selected = _select_results((doc, *selected), request)
                 primary = SearchOutcome(
                     "ok",
                     selected,
-                    primary.query,
+                    request.query,
                     primary.fallback_used,
                 )
+            else:
+                primary = SearchOutcome(
+                    "official_doc_unavailable",
+                    (),
+                    request.query,
+                    primary.fallback_used,
+                )
+        elif primary.status == "ok":
+            primary = SearchOutcome(
+                "ok",
+                selected,
+                primary.query,
+                primary.fallback_used,
+            )
         logger.info(
             "Search request "
             "(outcome=%s, result_count=%s, provider_error=%s, "

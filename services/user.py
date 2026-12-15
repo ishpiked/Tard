@@ -3,7 +3,13 @@ from datetime import datetime
 from services.conversation import latest_request_text, reply_context
 
 
-async def user_message(update, context, text, include_reply=True):
+async def user_message(
+    update,
+    context,
+    text,
+    include_reply=True,
+    reply=None,
+):
     user = update.effective_user
     username = getattr(user, "username", None)
     display_name = (
@@ -27,8 +33,21 @@ async def user_message(update, context, text, include_reply=True):
             + "."
         )
     if include_reply:
-        reply = reply_context(current_message)
-        if reply:
-            parts.append(reply)
+        details = reply if reply is not None else reply_context(current_message)
+        if details.selected_quote:
+            parts.append(
+                "Selected excerpt from the replied-to message:\n"
+                f"{details.selected_quote}"
+            )
+        if details.parent_message:
+            parts.append(
+                f"Message being replied to from {details.parent_sender}:\n"
+                f"{details.parent_message}"
+            )
+        elif details.unreadable_parent:
+            parts.append(
+                f"Message being replied to from {details.parent_sender} "
+                "contains rich content with no readable text."
+            )
     parts.append(f"Latest message from {display_name}:\n{request}")
     return {"role": "user", "content": "\n\n".join(parts)}

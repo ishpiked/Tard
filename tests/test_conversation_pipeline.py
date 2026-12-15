@@ -29,12 +29,15 @@ from services.conversation import (
     conversation_history,
     history_messages,
     record_turn,
+    reply_context,
 )
 from services.formatting import (
+    choose_format,
     format_answer,
     formatting_cue,
     intent_for_request,
     render_answer,
+    resolve_revision_target,
 )
 from services.messaging import (
     RichMessageDraft,
@@ -54,6 +57,11 @@ from services.model import (
     generate_answer,
 )
 from services.user import user_message
+from services.youtube import (
+    Transcript,
+    TranscriptOutcome,
+    TranscriptSegment,
+)
 from services.search import SearchOutcome, SearchProgress
 
 
@@ -590,15 +598,15 @@ class FormattingTests(unittest.TestCase):
             intent_for_request("compare MongoDB vs Supabase in a table"),
             "table",
         )
-        self.assertIn("Honor the table request", formatting_cue("put that in a table"))
         self.assertIn(
-            "Revise the relevant reply",
+            "Answer shape: table",
+            formatting_cue("put that in a table"),
+        )
+        self.assertIn(
+            "Revise the referenced answer",
             formatting_cue("make it shorter", "A longer prior answer."),
         )
-        self.assertIn(
-            "Keep quick replies plain",
-            formatting_cue("17 * 23"),
-        )
+        self.assertEqual(formatting_cue("17 * 23"), "")
 
     def test_messy_and_incomplete_output_is_not_promoted_to_structure(self):
         messy = render_answer(
@@ -766,6 +774,57 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Writer Person (@writer)", normalized["content"])
         self.assertIn("Alex Example (@alex)", normalized["content"])
         self.assertNotIn("@tardbot", normalized["content"])
+
+    async def test_native_quote_is_separate_even_when_parent_contains_it(self):
+        message = FakeMessage("@tardbot why?")
+        selected = "The second claim is that the trial failed."
+        parent = SimpleNamespace(
+            text=(
+                "The first claim is about the budget. "
+                + selected
+            ),
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            from_user=SimpleNamespace(
+                id=33,
+                username="writer",
+                full_name="Writer Person",
+            ),
+        )
+        message.reply_to_message = parent
+        message.quote = SimpleNamespace(text=selected, rich_texts=None)
+
+        details = reply_context(message)
+
+        self.assertEqual(details.selected_quote, selected)
+        self.assertEqual(details.parent_message, parent.text)
+
+        typed_block = FakeMessage("@tardbot why?\n> " + selected)
+        self.assertEqual(reply_context(typed_block).selected_quote, "")
+
+    async def test_reply_without_selection_keeps_parent_as_target(self):
+        message = FakeMessage("why?")
+        parent_text = "The original statement."
+        message.reply_to_message = SimpleNamespace(
+            text=parent_text,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+        )
+
+        details = reply_context(message)
+        reference = resolve_revision_target(
+            message,
+            request=message.text,
+            selected_quote=details.selected_quote,
+            parent_message=details.parent_message,
+        )
+
+        self.assertEqual(details.selected_quote, "")
+        self.assertEqual(details.parent_message, parent_text)
+        self.assertEqual(reference.kind, "reply")
+        self.assertEqual(reference.text, parent_text)
 
     async def test_fixture_reply_context_distinguishes_short_requests(self):
         fixture_path = os.path.join(
@@ -1056,6 +1115,273 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             application=SimpleNamespace(bot_data={"model_client": object()}),
         )
 
+    async def run_quote_chat(self, current_text, quote, parent=None):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        search_client = SimpleNamespace(search=AsyncMock())
+        context.application.bot_data["search_client"] = search_client
+        update = self.make_update(current_text)
+        update.message.quote = quote
+        update.message.reply_to_message = parent
+        observed_messages = []
+
+        async def generate(messages, client, **kwargs):
+            observed_messages.extend(messages)
+            return "A focused explanation."
+
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                side_effect=generate,
+            ),
+            patch(
+                "handlers.chat.choose_format",
+                wraps=choose_format,
+            ) as choose,
+        ):
+            await chat(update, context)
+
+        return (
+            search_client,
+            observed_messages,
+            choose.call_args.kwargs["reference"],
+        )
+
+    async def run_video_chat(
+        self,
+        text,
+        transcript_outcome=None,
+        enabled=True,
+        parent=None,
+    ):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        search_client = SimpleNamespace(search=AsyncMock())
+        context.application.bot_data["search_client"] = search_client
+        update = self.make_update(text)
+        update.message.reply_to_message = parent
+        observed_messages = []
+
+        async def generate(messages, client, **kwargs):
+            observed_messages.extend(messages)
+            return "A caption based answer [V0001]."
+
+        with (
+            patch("handlers.chat.YOUTUBE_SUMMARIES_ENABLED", enabled),
+            patch(
+                "handlers.chat.fetch_transcript",
+                AsyncMock(
+                    return_value=transcript_outcome
+                    or TranscriptOutcome(
+                        "ok",
+                        Transcript(
+                            segments=(
+                                TranscriptSegment(
+                                    "The speaker explains the launch.",
+                                    42.8,
+                                    3.2,
+                                ),
+                            ),
+                            language="Hindi",
+                            language_code="hi",
+                            is_generated=True,
+                        ),
+                    ),
+                ),
+            ) as fetch,
+            patch(
+                "handlers.chat.generate_answer",
+                side_effect=generate,
+            ) as model,
+            patch("handlers.chat._show_typing", AsyncMock()),
+        ):
+            await chat(update, context)
+
+        return bot, search_client, fetch, model, observed_messages
+
+    async def test_selected_quote_is_the_focus_for_why_follow_up(self):
+        selected = "The second claim is that the trial failed."
+        parent = SimpleNamespace(
+            text="The first claim concerns cost. " + selected,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            from_user=SimpleNamespace(
+                id=33,
+                username="writer",
+                full_name="Writer Person",
+            ),
+        )
+        search, messages, reference = await self.run_quote_chat(
+            "@tardbot why?",
+            SimpleNamespace(text=selected, rich_texts=None),
+            parent,
+        )
+
+        search.search.assert_not_awaited()
+        self.assertEqual(reference.text, selected)
+        context = messages[-1]["content"]
+        self.assertIn(
+            "Selected excerpt from the replied-to message:\n" + selected,
+            context,
+        )
+        self.assertIn(
+            "Message being replied to from Writer Person (@writer):\n"
+            + parent.text,
+            context,
+        )
+        self.assertIn("Latest message from Alex Example:\nwhy?", context)
+        self.assertIn("Treat the selected quote", messages[0]["content"])
+
+    async def test_rich_quote_without_parent_cannot_trigger_search(self):
+        search_phrase = "search the web"
+        search, messages, reference = await self.run_quote_chat(
+            "@tardbot what does this mean?",
+            SimpleNamespace(
+                text=None,
+                rich_texts=[{"text": search_phrase, "bold": True}],
+            ),
+        )
+
+        search.search.assert_not_awaited()
+        self.assertEqual(reference.text, search_phrase)
+        self.assertIn(search_phrase, messages[-1]["content"])
+        self.assertNotIn("Message being replied to from", messages[-1]["content"])
+        self.assertIn(
+            "Latest message from Alex Example:\nwhat does this mean?",
+            messages[-1]["content"],
+        )
+
+    async def test_video_summary_uses_captions_without_search(self):
+        video_id = "Abcdef_123-"
+        bot, search, fetch, model, messages = await self.run_video_chat(
+            f"https://youtu.be/{video_id}",
+        )
+
+        search.search.assert_not_awaited()
+        fetch.assert_awaited_once()
+        self.assertEqual(fetch.await_args.args[:2], (video_id, None))
+        model.assert_awaited_once()
+        self.assertIn("Requested caption language: Hindi (hi)", messages[-1]["content"])
+        self.assertIn("Write a short English overview", messages[0]["content"])
+        self.assertEqual(len(bot.rich_payloads), 1)
+        html = bot.rich_payloads[0]["parameters"]["rich_message"]["html"]
+        self.assertIn(
+            'href="https://youtu.be/Abcdef_123-?t=42"',
+            html,
+        )
+        self.assertIn("0:42", html)
+
+    async def test_video_question_uses_link_entity_from_replied_message(self):
+        parent = SimpleNamespace(
+            text="the clip",
+            entities=[
+                SimpleNamespace(
+                    type="text_link",
+                    url="https://youtube.com/watch?v=Abcdef_123-",
+                )
+            ],
+        )
+        bot, search, fetch, model, messages = await self.run_video_chat(
+            "what did they say about the launch?",
+            parent=parent,
+        )
+
+        search.search.assert_not_awaited()
+        fetch.assert_awaited_once()
+        self.assertIn(
+            "Question: what did they say about the launch?",
+            messages[-1]["content"],
+        )
+        self.assertIn("Answer the user's question directly", messages[0]["content"])
+        self.assertEqual(len(bot.rich_payloads), 1)
+
+    async def test_video_failures_and_default_off_never_search_or_fabricate(self):
+        for enabled, outcome, text, fetches, expected in (
+            (
+                False,
+                None,
+                "https://youtu.be/Abcdef_123-",
+                0,
+                "aren't enabled",
+            ),
+            (
+                True,
+                TranscriptOutcome("no_captions"),
+                "https://youtu.be/Abcdef_123-",
+                1,
+                "couldn't find captions",
+            ),
+            (
+                True,
+                TranscriptOutcome("blocked"),
+                "https://youtu.be/Abcdef_123-",
+                1,
+                "couldn't access",
+            ),
+            (
+                True,
+                TranscriptOutcome("unavailable"),
+                "https://youtu.be/Abcdef_123-",
+                1,
+                "appears to be unavailable",
+            ),
+            (
+                True,
+                TranscriptOutcome("timeout"),
+                "https://youtu.be/Abcdef_123-",
+                1,
+                "request timed out",
+            ),
+            (
+                True,
+                None,
+                "https://youtube.com.evil.example/watch?v=Abcdef_123-",
+                0,
+                "isn't a supported YouTube video link",
+            ),
+        ):
+            with self.subTest(enabled=enabled, expected=expected):
+                bot, search, fetch, model, _ = await self.run_video_chat(
+                    text,
+                    transcript_outcome=outcome,
+                    enabled=enabled,
+                )
+                search.search.assert_not_awaited()
+                self.assertEqual(fetch.await_count, fetches)
+                model.assert_not_awaited()
+                self.assertEqual(len(bot.rich_payloads), 1)
+                plain = plain_text(
+                    bot.rich_payloads[0]["parameters"]["rich_message"]["html"]
+                )
+                self.assertIn(expected, plain)
+
+    async def test_explicit_whole_message_request_overrides_selection(self):
+        parent_text = "First claim. Second claim."
+        message = FakeMessage("summarize the whole message")
+        message.quote = SimpleNamespace(
+            text="Second claim.",
+            rich_texts=None,
+        )
+        message.reply_to_message = SimpleNamespace(
+            text=parent_text,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+        )
+        details = reply_context(message)
+
+        reference = resolve_revision_target(
+            message,
+            request=message.text,
+            selected_quote=details.selected_quote,
+            parent_message=details.parent_message,
+        )
+
+        self.assertEqual(reference.text, parent_text)
+        self.assertEqual(reference.kind, "reply")
+
     async def test_history_commits_only_after_successful_delivery(self):
         bot = self.SendingBot()
         context = self.make_context(bot)
@@ -1117,7 +1443,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(model.await_count, 1)
         self.assertIn(
-            "Formatting cue: Revise the relevant reply",
+            "Revise the referenced answer",
             observed_messages[0]["content"],
         )
         self.assertIn(
@@ -1128,6 +1454,88 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             bot.rich_payloads[0]["parameters"]["rich_message"]["html"],
             "<p>Run <code>python -m venv .venv</code>.</p>",
         )
+
+    async def test_revision_uses_replied_answer_after_unrelated_assistant_turn(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        update = self.make_update("make it shorter")
+        update.effective_chat.type = ChatType.GROUP
+        original_answer = (
+            "| Criterion | A | B |\n"
+            "| --- | --- | --- |\n"
+            "| Cost | 10 | 20 |"
+        )
+        unrelated_answer = "The weather is mild and dry."
+        update.message.reply_to_message = SimpleNamespace(
+            text=original_answer,
+            caption=None,
+            rich_message=None,
+            api_kwargs={},
+            from_user=SimpleNamespace(
+                id=99,
+                username="tardbot",
+                full_name="Tard",
+                is_bot=True,
+            ),
+        )
+        history = conversation_history(context, update)
+        record_turn(
+            history,
+            {"role": "user", "content": "compare A and B"},
+            original_answer,
+        )
+        record_turn(
+            history,
+            {"role": "user", "content": "what is the weather?"},
+            unrelated_answer,
+        )
+        observed_messages = []
+        delivered = {}
+
+        async def generate(messages, client, **kwargs):
+            observed_messages.extend(messages)
+            return (
+                "| Option | Cost |\n"
+                "| --- | --- |\n"
+                "| A | 10 |\n"
+                "| B | 20 |"
+            )
+
+        async def capture_delivery(message, answer, bot_arg, **kwargs):
+            delivered.update(kwargs)
+            return await send_answer(message, answer, bot_arg, **kwargs)
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+            patch(
+                "handlers.chat.send_answer",
+                AsyncMock(side_effect=capture_delivery),
+            ),
+        ):
+            await chat(update, context)
+
+        plan = delivered["plan"]
+        self.assertTrue(plan.revision)
+        self.assertEqual(plan.reference.text, original_answer)
+        self.assertEqual(plan.reference.source, "reply")
+        self.assertIn(
+            unrelated_answer,
+            "\n".join(item["content"] for item in observed_messages),
+        )
+        self.assertIn(
+            "Revise the referenced answer",
+            observed_messages[0]["content"],
+        )
+        final_html = bot.rich_payloads[-1]["parameters"][
+            "rich_message"
+        ]["html"]
+        self.assertIn("<table>", final_html)
+        self.assertIn("<th>Option</th>", final_html)
 
     async def test_explicit_table_cue_reaches_one_model_call_and_renderer(self):
         bot = self.SendingBot()
@@ -1156,7 +1564,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.await_count, 1)
         search_client.search.assert_not_awaited()
         self.assertIn(
-            "Formatting cue: Honor the table request",
+            "Answer shape: table",
             observed_messages[0]["content"],
         )
         self.assertIn(
@@ -2250,6 +2658,73 @@ class GuestStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_video_link_bypasses_guest_search_when_feature_is_off(self):
+        transport = self.Transport()
+        search_client = SimpleNamespace(search=AsyncMock())
+        update, context = self.make_update_context(
+            "https://youtu.be/Abcdef_123-",
+            transport,
+            search_client,
+        )
+        model = AsyncMock()
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+            patch("handlers.guest.YOUTUBE_SUMMARIES_ENABLED", False),
+            patch("handlers.guest.fetch_transcript", AsyncMock()) as fetch,
+            patch("handlers.guest.generate_answer", model),
+        ):
+            await guest_chat(update, context)
+
+        search_client.search.assert_not_awaited()
+        fetch.assert_not_awaited()
+        model.assert_not_awaited()
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(
+            transport.calls[0]["method"],
+            "answerGuestQuery",
+        )
+        self.assertIn("enabled here yet", transport.calls[0]["rich"])
+
+    async def test_guest_video_summary_uses_caption_evidence(self):
+        transport = self.Transport()
+        search_client = SimpleNamespace(search=AsyncMock())
+        update, context = self.make_update_context(
+            "https://youtu.be/Abcdef_123-",
+            transport,
+            search_client,
+        )
+        transcript = TranscriptOutcome(
+            "ok",
+            Transcript(
+                segments=(
+                    TranscriptSegment("The speaker explains the launch.", 42, 3),
+                ),
+                language="Hindi",
+                language_code="hi",
+                is_generated=True,
+            ),
+        )
+        model = AsyncMock(return_value="The launch is discussed [V0001].")
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+            patch("handlers.guest.YOUTUBE_SUMMARIES_ENABLED", True),
+            patch(
+                "handlers.guest.fetch_transcript",
+                AsyncMock(return_value=transcript),
+            ) as fetch,
+            patch("handlers.guest.generate_answer", model),
+        ):
+            await guest_chat(update, context)
+
+        search_client.search.assert_not_awaited()
+        fetch.assert_awaited_once()
+        self.assertIn("Hindi (hi)", model.await_args.args[0][-1]["content"])
+        self.assertEqual(len(transport.calls), 1)
+        self.assertIn(
+            'href="https://youtu.be/Abcdef_123-?t=42"',
+            transport.calls[0]["rich"],
+        )
+
 
 class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -2629,8 +3104,8 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
             await guest_chat(update, context)
 
-        self.assertIn(
-            "Formatting cue: Keep quick replies plain",
+        self.assertNotIn(
+            "Answer shape:",
             client.payloads[0]["messages"][0]["content"],
         )
         self.assertIn(
@@ -2638,8 +3113,22 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             client.payloads[0]["messages"][1]["content"],
         )
         self.assertIn(
-            "Latest message from Alex:\nWhat is 6 times 7?",
+            "Selected excerpt from the replied-to message:\n"
+            "What is 6 times 7?",
             client.payloads[0]["messages"][1]["content"],
+        )
+        self.assertIn(
+            "Message being replied to from Sam:\nWhat is 6 times 7?",
+            client.payloads[0]["messages"][1]["content"],
+        )
+        self.assertIn(
+            "Latest message from Alex:\n"
+            "(The latest message only mentions the bot.)",
+            client.payloads[0]["messages"][1]["content"],
+        )
+        self.assertIn(
+            "The guest message only mentions the bot.",
+            client.payloads[0]["messages"][0]["content"],
         )
         call = self.request.calls[-1]
         result = json.loads(call["parameters"]["result"])
@@ -3563,6 +4052,52 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AddressingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_quote_mention_does_not_address_current_group_message(self):
+        bot = Bot("99:TEST_TOKEN")
+        update_data = {
+            "update_id": 3,
+            "message": {
+                "message_id": 5,
+                "date": 1,
+                "chat": {"id": -20, "type": "supergroup"},
+                "from": {
+                    "id": 17,
+                    "is_bot": False,
+                    "first_name": "Alex",
+                },
+                "text": "why?",
+                "quote": {
+                    "text": "@tardbot this sentence is quoted",
+                    "position": 0,
+                },
+                "reply_to_message": {
+                    "message_id": 4,
+                    "date": 1,
+                    "chat": {"id": -20, "type": "supergroup"},
+                    "from": {
+                        "id": 18,
+                        "is_bot": False,
+                        "first_name": "Sam",
+                    },
+                    "text": "@tardbot in the parent",
+                },
+            },
+        }
+        update = Update.de_json(update_data, bot)
+        self.assertEqual(
+            update.effective_message.quote.text,
+            "@tardbot this sentence is quoted",
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="tardbot")
+        )
+
+        self.assertFalse(await is_addressed(update, context))
+
+        update_data["message"]["text"] = "@tardbot why?"
+        addressed_update = Update.de_json(update_data, bot)
+        self.assertTrue(await is_addressed(addressed_update, context))
+
     async def test_group_reply_to_rich_bot_message_is_addressed(self):
         bot = Bot("99:TEST_TOKEN")
         update_data = {
