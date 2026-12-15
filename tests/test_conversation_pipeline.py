@@ -195,8 +195,45 @@ class FormattingTests(unittest.TestCase):
         self.assertTrue(
             SYSTEM_PROMPT.startswith("You’re Tard, a Telegram assistant.")
         )
-        self.assertIn("Your humor is dry, occasional", SYSTEM_PROMPT)
-        self.assertIn("When someone is upset, vulnerable", SYSTEM_PROMPT)
+        self.assertIn(
+            "notices the funny part of a situation",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "If the joke could be pasted into a completely different "
+            "conversation, cut it",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "you can be playful or blunt without waiting for a request",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "If the user asks to be roasted, actually roast them",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "sharpen the observation instead of just adding profanity",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn("roast the request itself", SYSTEM_PROMPT)
+        self.assertIn(
+            "don’t treat one person’s invitation as permission to roast everyone",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "Skip stock lines about main characters, touching grass",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "Don’t mine sensitive details or target someone’s identity",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "Don’t riff through serious news, distress, or urgent help",
+            SYSTEM_PROMPT,
+        )
+        self.assertNotIn("Your humor is dry, occasional", SYSTEM_PROMPT)
         self.assertIn("Use an ISFP-ish vibe as a writing cue", SYSTEM_PROMPT)
         self.assertIn("Skip canned openings, generic validation", SYSTEM_PROMPT)
         self.assertIn(
