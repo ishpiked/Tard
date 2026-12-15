@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { createWorker } from "../cloudflare/worker.mjs";
 
-const origin = "https://tard-telegram-bot.onrender.com";
+const origin = "https://example.onrender.com";
 
 function mockLogger() {
   const entries = [];

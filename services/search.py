@@ -25,7 +25,7 @@ _STOP_WORDS = {
 }
 _AUTOMATIC_SEARCH = re.compile(
     r"\b(?:"
-    r"latest|current|this\s+week|compare|disputed|versus|"
+    r"latest|current|this\s+week|disputed|"
     r"score|scores|standings|price|prices|cost|costs|"
     r"weather|forecast|exchange\s+rate|"
     r"source|sources|citation|citations|reference|references"
@@ -57,7 +57,7 @@ _TECHNICAL = re.compile(
     re.IGNORECASE,
 )
 _CONTEXTUAL_PRONOUN = re.compile(
-    r"\b(?:their|its|his|her|they|it)\b",
+    r"\b(?:their|its|his|her|they|it|these|those)\b",
     re.IGNORECASE,
 )
 _SUBJECTLESS_FOLLOW_UP = re.compile(
@@ -1060,12 +1060,24 @@ class SearchClient:
                 error,
             )
 
-    def _log_engine_health(self, state, http_status=None, reason=None):
+    def _log_engine_health(
+        self,
+        state,
+        http_status=None,
+        reason=None,
+        unresponsive_engine_count=None,
+    ):
         logger.info(
-            "Search engine health (state=%s, http_status=%s, reason=%s).",
+            "Search engine health (state=%s, http_status=%s, reason=%s, "
+            "unresponsive_engine_count=%s).",
             state,
             http_status if http_status is not None else "unavailable",
             reason or "none",
+            (
+                unresponsive_engine_count
+                if unresponsive_engine_count is not None
+                else "unknown"
+            ),
         )
 
     async def _search_once(self, query, request, deadline):
@@ -1102,25 +1114,40 @@ class SearchClient:
         except (json.JSONDecodeError, ValueError):
             data = None
         provider_error = self._provider_error(data)
-        health_state = (
-            "healthy"
-            if (
-                200 <= response.status_code < 300
-                and data is not None
-                and not provider_error
-            )
-            else "degraded"
+        unresponsive_engines = (
+            data.get("unresponsive_engines")
+            if isinstance(data, dict)
+            else None
         )
+        unresponsive_engine_count = (
+            len(unresponsive_engines)
+            if isinstance(unresponsive_engines, list)
+            else None
+        )
+        health_state = (
+            "degraded"
+            if provider_error or unresponsive_engine_count
+            else "healthy"
+        )
+        if (
+            response.status_code < 200
+            or response.status_code >= 300
+            or data is None
+        ):
+            health_state = "degraded"
         self._log_engine_health(
             health_state,
             http_status=response.status_code,
             reason=(
                 "provider_error"
                 if provider_error
+                else "unresponsive_engines"
+                if unresponsive_engine_count
                 else "invalid_json"
                 if data is None
                 else "none"
             ),
+            unresponsive_engine_count=unresponsive_engine_count,
         )
         if response.status_code in {401, 403}:
             self._log_provider_error(

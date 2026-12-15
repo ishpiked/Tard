@@ -123,6 +123,10 @@ Tard uses `https://tardxng.onrender.com` by default. Set
 requests use the bearer key, never include it in the URL, and do not follow
 redirects with the bearer token. Search results are untrusted evidence and
 are cited only when they are supplied for the current request.
+Searches for “today” filter publication timestamps against the bot process's
+local calendar date. No per-user timezone is stored, so the host timezone is
+the documented fallback; the provider's rolling `time_range=day` is only a
+retrieval hint.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final
@@ -172,6 +176,9 @@ polling stops, and returns only a short status body with
 `Cache-Control: no-store`. The listener makes no upstream requests. PTB handles
 `SIGTERM`, stops polling, and runs the existing shutdown hooks before the
 listener closes.
+These flags report local lifecycle, not Telegram API reachability: PTB keeps
+its updater running while retrying failed `getUpdates` calls, so health can
+remain `200` during repeated network errors.
 Reload mode is rejected in a Render environment.
 
 The Blueprint pins Python `3.12.10` and binds these exact environment names
@@ -225,9 +232,10 @@ The root [`wrangler.toml`](wrangler.toml) configures the cron-only
 minutes in UTC. It makes one bounded, uncached `GET` to the configured Render
 origin's `/healthz`, does not follow redirects, logs status and elapsed time,
 and fails the scheduled invocation on a non-2xx response or timeout. It has
-no `fetch` handler or public proxy. The origin is a non-secret Wrangler
-variable; update it to the actual Render service origin before deploying the
-Worker.
+no `fetch` handler or public proxy. The origin is intentionally not pinned in
+the repository because no staging bot origin is verified. Before deploying,
+set the non-secret `RENDER_ORIGIN` Worker variable to the authorized staging
+service origin in Cloudflare's Worker settings.
 
 Run the mock-based Worker tests locally with:
 
@@ -235,11 +243,11 @@ Run the mock-based Worker tests locally with:
 node --test tests/test_worker.mjs
 ```
 
-To exercise Wrangler's local scheduled-event route after configuring a
-staging Render origin, run:
+To exercise Wrangler's local scheduled-event route against an authorized
+staging Render origin, supply that origin as a local binding:
 
 ```sh
-npx wrangler dev
+npx wrangler dev --var "RENDER_ORIGIN:https://YOUR-VERIFIED-SERVICE.onrender.com"
 curl.exe "http://127.0.0.1:8787/cdn-cgi/local/scheduled?cron=*/10+*+*+*+*"
 ```
 

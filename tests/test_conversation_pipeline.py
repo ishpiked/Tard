@@ -1749,6 +1749,39 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>Tuple:</b>", wide_html)
         self.assertNotIn("<b>:</b>", wide_html)
 
+    async def test_empty_header_table_survives_rich_delivery_fallback(self):
+        class RejectingBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest(
+                    "Bad Request: can't parse entities: unsupported rich tag"
+                )
+
+        answer = (
+            "| | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Hashability | Not applicable for mutable lists | "
+            "Only when every element is hashable |"
+        )
+        message = FakeMessage("put that in a table")
+
+        with self.assertLogs("services.messaging", level="INFO") as logs:
+            await send_answer(
+                message,
+                answer,
+                RejectingBot(),
+                intent="table",
+            )
+
+        delivered_html = message.replies[0]
+        log_text = "\n".join(logs.output)
+        self.assertIn("layout=labeled_rows", log_text)
+        self.assertIn("final_delivery_mode=sendMessage_html", log_text)
+        self.assertEqual(message.reply_options[0]["parse_mode"], "HTML")
+        self.assertIn("<b>Hashability</b>", delivered_html)
+        self.assertIn("<b>Tuple:</b>", delivered_html)
+        self.assertNotIn("<table>", delivered_html)
+        self.assertNotIn("<b>:</b>", delivered_html)
+
     async def test_guest_update_flows_through_context_model_and_rich_payload(self):
         client = ModelTests.StreamClient([
             {"choices": [{"delta": {"content": "The answer is 42."}}]},

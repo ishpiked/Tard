@@ -3,8 +3,8 @@ main = "cloudflare/worker.mjs"
 compatibility_date = "2026-12-15"
 workers_dev = false
 
+[vars]
+RENDER_ORIGIN = "https://tardbot.onrender.com"
+
 [triggers]
 crons = ["*/10 * * * *"]
-
-[vars]
-RENDER_ORIGIN = "https://tard-telegram-bot.onrender.com"

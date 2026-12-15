@@ -435,6 +435,9 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             "put that in a table",
             "make it shorter",
             "list vs tuple",
+            "compare tcp and udp in a table",
+            "compare bubble sort and merge sort",
+            "briefly explain tcp vs udp",
         )
         for text in requests:
             with self.subTest(text=text):
@@ -482,6 +485,43 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [request.query for request in search_client.requests],
             ["sqlite fts5 bm25"],
+        )
+
+    async def test_contextual_price_comparison_resolves_product_antecedent(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "I could not verify current prices."
+
+        context = self.make_context(search_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update("ThinkPad X1 Carbon and Dell XPS 13"),
+                context,
+            )
+            await chat(self.make_update("compare their latest prices"), context)
+            await chat(
+                self.make_update("compare current prices for these laptops"),
+                context,
+            )
+
+        self.assertEqual(
+            [request.query for request in search_client.requests],
+            [
+                "compare ThinkPad X1 Carbon and Dell XPS 13 latest prices",
+                "compare current prices for ThinkPad X1 Carbon and Dell XPS 13 laptops",
+            ],
         )
 
     async def test_contextual_fixture_replaces_completed_match_intent(self):
@@ -1817,6 +1857,73 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("provider-secret", log_text)
         self.assertNotIn("api-secret", log_text)
 
+    async def test_200_engine_failures_are_counted_without_engine_details(self):
+        async def handler(http_request):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [],
+                    "unresponsive_engines": [
+                        ["private-engine-name", "timeout", False],
+                    ],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            with self.assertLogs("services.search", level="INFO") as logs:
+                outcome = await client.search(
+                    SearchRequest("test", fallback_query=None)
+                )
+        finally:
+            await client.close()
+
+        log_text = "\n".join(logs.output)
+        self.assertEqual(outcome.status, "empty")
+        self.assertIn("state=degraded", log_text)
+        self.assertIn("http_status=200", log_text)
+        self.assertIn("unresponsive_engine_count=1", log_text)
+        self.assertIn("raw results (count=0)", log_text)
+        self.assertNotIn("private-engine-name", log_text)
+
+    async def test_200_provider_error_is_not_reported_as_empty_success(self):
+        async def handler(http_request):
+            return httpx.Response(
+                200,
+                json={"error": "search engines unavailable"},
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            with self.assertLogs("services.search", level="INFO") as logs:
+                outcome = await client.search(
+                    SearchRequest("test", fallback_query=None)
+                )
+        finally:
+            await client.close()
+
+        self.assertEqual(outcome.status, "provider_error")
+        self.assertIn(
+            "reason=provider_error",
+            "\n".join(logs.output),
+        )
+
     async def test_empty_results_and_redirect_are_distinct(self):
         async def handler(request):
             if "empty" in str(request.url):
@@ -1862,13 +1969,13 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
     def test_comparison_requests_more_evidence(self):
         request = build_search_request(
-            "Compare Python async cancellation with JavaScript"
+            "Compare Python async cancellation with JavaScript with sources"
         )
         self.assertTrue(request.requires_multiple)
 
     def test_comparison_selects_evidence_for_each_side(self):
         request = build_search_request(
-            "Compare Python with JavaScript"
+            "Compare Python with JavaScript with sources"
         )
         ranked = rank_search_results(
             {
