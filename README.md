@@ -80,10 +80,10 @@ MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4-flash
 
 `MUNITO_TOOL_MODELS` and `MUNITO_IMAGE_MODELS` restrict tool and image requests
 to the specified model lists. Tool calls default to the first Munito model.
-Image requests default to google/gemma-4-12b if listed, otherwise the first
-model. An explicit MUNITO_IMAGE_MODELS value overrides this choice. Check
-that your provider accepts image inputs for the configured model. NVIDIA remains optional and is used only after Munito's
-attempt budget is exhausted or Munito reports a provider-wide outage:
+Image requests default to `deepseek-ai/deepseek-v4.1-flash-1017` if listed,
+otherwise the first model. An explicit `MUNITO_IMAGE_MODELS` value overrides
+this choice and must name a vision capable model. NVIDIA remains optional and
+is used after Munito fails over or its attempt budget is exhausted:
 
 ```dotenv
 NVIDIA_API_KEY=your_nvidia_api_key

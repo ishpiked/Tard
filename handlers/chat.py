@@ -13,6 +13,8 @@ from services.conversation import (
     conversation_history,
     conversation_lock,
     history_messages,
+    latest_request_text,
+    lookup_history,
     record_turn,
     remember_group_message,
     scope_key,
@@ -41,7 +43,22 @@ from services.user import history_request, user_message
 logger = logging.getLogger(__name__)
 
 
+def _observe_background_task(task):
+    if task.cancelled():
+        return
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    if error is not None:
+        logger.warning(
+            "Telegram typing task failed (%s).",
+            type(error).__name__,
+        )
+
+
 async def _show_typing(context, chat_id):
+    started = time.perf_counter()
     try:
         await context.bot.send_chat_action(
             chat_id=chat_id,
@@ -52,6 +69,14 @@ async def _show_typing(context, chat_id):
             "Could not show typing indicator (%s).",
             type(error).__name__,
         )
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        if elapsed_ms >= 250:
+            logger.warning(
+                "Telegram chat action was slow or interrupted "
+                "(duration_ms=%.1f).",
+                elapsed_ms,
+            )
 
 
 async def _keep_typing(context, chat_id, answer_started):
@@ -130,14 +155,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             search_client = context.application.bot_data.get(
                 "search_client"
             )
+            request = latest_request_text(current_text, getattr(context.bot, "username", None))
+            intent_text = "" if request == "(The latest message only mentions the bot.)" else request
             photo_needed = not media and (
-                profile_photo_requested(current_text)
+                profile_photo_requested(intent_text)
                 or (update.effective_chat.type == ChatType.PRIVATE
-                    and photo_followup(current_text, prior_messages))
+                    and photo_followup(intent_text, prior_messages))
             )
             search_request = None
-            if not photo_needed and (not media or explicit_lookup(current_text)):
-                search_request = build_search_request(current_text, prior_messages)
+            if not photo_needed and (not media or explicit_lookup(intent_text)):
+                search_request = build_search_request(intent_text, lookup_history(history, update, context))
             search_outcome = None
             if search_client is not None and search_request is not None:
                 try:
@@ -239,7 +266,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
             finally:
                 answer_started.set()
-                await typing_task
+                typing_task.cancel()
+                typing_task.add_done_callback(_observe_background_task)
                 if preview_task is not None:
                     preview_task.cancel()
                     try:
@@ -298,4 +326,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        record_turn(history, history_request(update, context, current_text), answer)
+        record_turn(
+            history, history_request(update, context, current_text), answer,
+            speaker=getattr(update.effective_user, "id", None),
+        )

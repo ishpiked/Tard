@@ -14,6 +14,7 @@ from config.settings import (
     SEARCH_DEADLINE_SECONDS,
     TARDXNG_BASE_URL,
 )
+from services.intent import acknowledgement, request_body, skip_lookup
 from services.formatting import (
     format_answer,
     resolve_citations_in_rich_html,
@@ -101,23 +102,28 @@ class SearchProgress:
     domains: tuple = ()
 
 
+_LOOKUP = re.compile(
+    r"^(?:search(?: the web)?(?: for)?|look up|find(?: me)?(?: sources? for)?|"
+    r"give me sources? for|check(?: the web)?(?: for)?|google|browse)\s+(.+)$", re.I,
+)
+_CARRY = re.compile(
+    r"^(?:look (?:it|that|this) up|(?:look up|search(?: the web)?(?: for)?|"
+    r"google|check|verify|fact.check) (?:it|this|that)|sources?)\W*$", re.I,
+)
+_LOCAL_MEANING = re.compile(
+    r"\b(?:electric(?:al)? current|current (?:directory|folder|variable|conversation|chat|"
+    r"paragraph|sentence|draft|code|function|situation|mood)|source code|open source|"
+    r"reference (?:error|variable|type)|bad news|good news|news to me|"
+    r"(?:i|we) (?:just )?(?:heard|saw|read|received|have|got) (?:some |the )?(?:news|headlines?)|"
+    r"find (?:the )?(?:words|mistake|typo|bug|error) (?:to|in)|"
+    r"compare (?:these|those|the two|my|our|both) (?:messages|answers|drafts|snippets|texts))\b",
+    re.I,
+)
+
+
 def _extract_explicit_query(text):
-    patterns = (
-        r"\bsearch(?:\s+the\s+web)?(?:\s+for)?\s+(.+)",
-        r"\blook\s+(?:something\s+)?up\s+(.+)",
-        r"\bfind(?:\s+me)?(?:\s+sources?\s+for)?\s+(.+)",
-        r"\bgive\s+me\s+sources?\s+for\s+(.+)",
-        r"\bcheck(?:\s+the\s+web)?(?:\s+for)?\s+(.+)",
-        r"\bgoogle\s+(.+)",
-        r"\bbrowse\s+(.+)",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            query = match.group(1).strip(" \t\r\n.,!?;:")
-            if query:
-                return query
-    return None
+    match = _LOOKUP.match(text)
+    return match[1].strip(" \t\r\n.,!?;:") if match else None
 
 
 def _query_label(query):
@@ -145,12 +151,18 @@ def _latest_prior_request(prior_messages):
         content = message.get("content")
         if not isinstance(content, str):
             continue
-        match = re.search(
-            r"Latest message from .*?:\n(.+)\s*$",
-            content,
-            re.DOTALL,
-        )
-        return match.group(1).strip() if match else content.strip()
+        # Only the typed request may supply a subject, never metadata or earlier quotes.
+        if content.startswith("Selected quote") or "Native Telegram reply:" in content:
+            return None
+        match = re.fullmatch(r"Latest message from [^\n]+:\n(.+)", content, re.DOTALL)
+        body = match[1].strip() if match else content.strip()
+        if acknowledgement(body):
+            continue
+        body = re.sub(r"^(?:no[, ]+)?i meant\s+", "", request_body(body), flags=re.I)
+        if (len(body) > 140 or "\n" in body or skip_lookup(body)
+                or re.search(r"[@:/\\]|(?:\d[ -]?){8}|\b(?:i|my|mine|we|our|me|password|token|secret)\b", body, re.I)):
+            return None
+        return body
     return None
 
 
@@ -193,54 +205,70 @@ def _subject_from_prior(text):
     return subject.strip(" \t\r\n.,!?;:")
 
 
-def build_search_request(text, prior_messages=None):
-    if not isinstance(text, str) or not text.strip():
+def _followup_query(text, prior_messages):
+    prior = _latest_prior_request(prior_messages)
+    if not prior:
         return None
-
-    explicit_query = _extract_explicit_query(text)
-    if explicit_query:
-        return _make_request(explicit_query)
-
-    has_lookup_intent = bool(
-        _AUTOMATIC_SEARCH.search(text)
-        or _NEWS_CATEGORY.search(text)
+    prior = _extract_explicit_query(prior) or prior
+    subject = _subject_from_prior(prior)
+    subject = re.sub(r"^(?:the |(?:current |latest )?(?:price|cost|weather|score) )+", "", subject, flags=re.I)
+    if (not subject or len(subject.split()) > 8 or _CONTEXTUAL_PRONOUN.search(subject)
+            or not (_query_terms(subject) - _INTENT_WORDS)):
+        return None
+    if _CARRY.fullmatch(text):
+        return _make_request(subject)
+    query = re.sub(
+        r"^(?:when|what|where|who)(?:'s| is| are)\s+", "", text, flags=re.I,
     )
-    if not has_lookup_intent:
-        if (
-            not _CONTEXTUAL_PRONOUN.search(text)
-            or not _FOLLOW_UP_LOOKUP.search(text)
-        ):
-            return None
-        prior = _latest_prior_request(prior_messages)
-        subject = _subject_from_prior(prior) if prior else None
-        if not subject:
-            return None
-        query = _CONTEXTUAL_PRONOUN.sub(subject, text)
-        query = re.sub(
-            r"(?i)^(?:please\s+)?(?:when(?:['’]s| is)|"
-            r"what(?:['’]s| is)|where(?:['’]s| is)|"
-            r"who(?:['’]s| is))\s+",
-            "",
-            query,
-        )
-        query = re.sub(
-            r"(?i)\b(?:their|its|his|her|they|it)\b",
-            subject,
-            query,
-        )
-        query = re.sub(
-            r"(?i)^(?:please\s+)?(?:"
-            r"look(?:\s+for)?|find|search(?:\s+for)?|"
-            r"check(?:\s+for)?|browse"
-            r")\s+",
-            "",
-            query,
-        )
-        query = re.sub(r"(?i)\s+up$", "", query)
-        return _make_request(query)
-
-    query = text.strip(" \t\r\n.,!?;:")
+    query = _CONTEXTUAL_PRONOUN.sub(lambda _: subject, query, count=1)
     return _make_request(query)
+
+
+def build_search_request(text, prior_messages=None):
+    if not isinstance(text, str) or not text.strip() or skip_lookup(text):
+        return None
+    # An explicit request can intentionally give its search terms in quotes.
+    body = request_body(text)
+    secondary = re.search(
+        r"[,.!?;:]\s+(?:(?:(?:and|then|but|also|actually)\s*,?\s+))?"
+        r"(?:please )?(?:(?:can|could|would) you )?"
+        r"(?:search(?: the web)?(?: for)?|look up|browse|google|find sources? for)\s+(.+)$",
+        body, re.I,
+    )
+    if secondary:
+        return _make_request(secondary[1].strip('"“”'))
+    if re.match(r"^(?:search|look up|browse|google|check the web|find sources)\b", body, re.I) and not _CARRY.fullmatch(body):
+        explicit = _extract_explicit_query(body)
+        if explicit and not _CONTEXTUAL_PRONOUN.search(explicit) and explicit.lower() not in {"that", "this"}:
+            return _make_request(explicit.strip('"“”'))
+    # Quoted examples, pasted code and blockquotes are data, not lookup commands.
+    text = re.sub(r'(?ms)^[ \t]*>[^\n]*|~~~.*?~~~|\x60{3}.*?\x60{3}|\x60[^\x60\n]*\x60|'
+                  r'"[^"\n]*"|“[^”\n]*”', " ", text)
+    text = request_body(re.sub(r"\s+", " ", text))
+    if not text:
+        return None
+    if _CARRY.fullmatch(text):
+        return _followup_query(text, prior_messages)
+    if re.search(r"\b(?:check|find) (?:my|our|this|these|your)\b", text, re.I):
+        return None
+    explicit_query = _extract_explicit_query(text)
+    if explicit_query and not _LOCAL_MEANING.search(text):
+        if _CONTEXTUAL_PRONOUN.search(explicit_query) and _FOLLOW_UP_LOOKUP.search(explicit_query):
+            return _followup_query(explicit_query, prior_messages)
+        return _make_request(explicit_query)
+    if _LOCAL_MEANING.search(text) or re.match(
+        r"^(?:thanks?[,. ]+)?(?:i'll|i will|i can|i need to|i'm trying to|let me) "
+        r"(?:check|look|find|search|google)\b", text, re.I
+    ):
+        return None
+    if (_CONTEXTUAL_PRONOUN.search(text) and _FOLLOW_UP_LOOKUP.search(text)
+            and not re.search(r"\b(?:news about|compare|versus)\b", text, re.I)):
+        return _followup_query(text, prior_messages)
+    if re.search(r"\b(?:my|our|your) (?:current|latest|score|sources?|news)\b", text, re.I):
+        return None
+    if _AUTOMATIC_SEARCH.search(text) or _NEWS_CATEGORY.search(text):
+        return _make_request(text.strip(" \t\r\n.,!?;:"))
+    return None
 
 
 def _make_request(query):
@@ -250,6 +278,12 @@ def _make_request(query):
         " \t\r\n.,!?;:"
     )
     if not query or not _query_terms(query):
+        return None
+    subjects = _query_terms(query) - _INTENT_WORDS
+    broad_headlines = bool(
+        _NEWS_CATEGORY.search(query) and _TIME_SENSITIVE_NEWS.search(query)
+    )
+    if not subjects and not broad_headlines:
         return None
     categories = "news" if _NEWS_CATEGORY.search(query) else "general"
     time_range = (
@@ -310,7 +344,7 @@ _INTENT_WORDS = {
     "news", "next", "official", "price", "prices", "score", "scores",
     "source", "sources", "standings", "technical", "today", "version",
     "versions", "weather", "what", "when", "where", "which", "who",
-    "query",
+    "query", "summarize", "need", "information", "info", "details", "updates",
     "why", "work",
 }
 

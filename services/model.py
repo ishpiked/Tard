@@ -321,11 +321,13 @@ def _retry_after(error):
             return 0.0
 
 
-def _error_kind(error):
+def _error_kind(error, capability=None):
     if isinstance(error, EmptyStreamError):
         return "model", 0.0
     if isinstance(error, openai.APIStatusError):
         status = error.status_code
+        if capability == "image" and status in {400, 422}:
+            return "model", 0.0
         if status in {401, 403, 400, 422}:
             return "surface", 0.0
         if status == 429:
@@ -439,9 +441,22 @@ async def _run_attempts(
             )
         except Exception as error:
             last_error = error
-            kind, retry_after = _error_kind(error)
+            kind, retry_after = _error_kind(error, capability)
             if kind == "surface":
                 raise
+
+            if (
+                capability == "image"
+                and isinstance(error, openai.APIStatusError)
+                and error.status_code in {400, 422}
+            ):
+                logger.warning(
+                    "Image model rejected the image request "
+                    "(provider=%s, model=%s, status=%s); trying fallback.",
+                    provider,
+                    model,
+                    error.status_code,
+                )
 
             next_attempt = index + 1 < len(attempts)
             if provider == "nvidia":

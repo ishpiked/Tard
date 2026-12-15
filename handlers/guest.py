@@ -17,7 +17,6 @@ from config.settings import (
 )
 from services.conversation import (
     latest_request_text,
-    message_text,
     reply_context,
 )
 from services.images import ImageUnavailable, attach_image, explicit_lookup, request_image
@@ -62,28 +61,14 @@ def _prepare_guest_answer(text):
     return html, fallback, is_valid_rich_html(html)
 
 
-def guest_request_text(message, bot_username=None):
+def guest_request_text(message):
     text = (
         getattr(message, "text", None)
         or getattr(message, "caption", None)
         or ""
     )
-    if latest_request_text(text, bot_username) != (
-        "(The latest message only mentions the bot.)"
-    ):
-        return text
-
-    if getattr(message, "quote", None) is not None or request_image(message):
-        # The selection is the subject, never a command or lookup query.
-        return text
-
-    replied = (
-        getattr(message, "reply_to_message", None)
-        or getattr(message, "external_reply", None)
-    )
-    if replied is not None:
-        return message_text(replied)
-    return ""
+    # A bare mention identifies a reply subject, never a command from its author.
+    return text
 
 
 async def answer_guest_query(
@@ -361,14 +346,11 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "handlers, features, or how the bot works."
         )
     else:
-        request_text = guest_request_text(
-            guest_message,
-            getattr(context.bot, "username", None),
-        )
+        request_text = guest_request_text(guest_message)
 
     if not request_text.strip() and request_image(guest_message):
         request_text = "(The latest message only mentions the bot.)"
-    if not request_text.strip() and not reply_context(guest_message)["selected_quote"]:
+    if not request_text.strip() and not any(reply_context(guest_message).values()):
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
@@ -419,12 +401,12 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
     media = request_image(guest)
-    photo_needed = not media and profile_photo_requested(
-        getattr(guest, "text", None) or getattr(guest, "caption", None)
-    )
+    typed = latest_request_text(guest_request_text(guest), getattr(context.bot, "username", None))
+    intent_text = "" if typed == "(The latest message only mentions the bot.)" else typed
+    photo_needed = not media and profile_photo_requested(intent_text)
     search_request = None
-    if not photo_needed and (not media or explicit_lookup(request_text)):
-        search_request = build_search_request(request_text)
+    if not photo_needed and (not media or explicit_lookup(intent_text)):
+        search_request = build_search_request(intent_text)
     search_outcome = None
     if search_client is not None and search_request is not None:
         try:

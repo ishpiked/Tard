@@ -235,19 +235,90 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(search_client.requests, [])
 
-    async def test_make_it_shorter_makes_zero_search_calls(self):
-        search_client = FakeSearchClient()
-
-        async def generate(*args, **kwargs):
-            return "Shorter."
-
-        await self.run_chat(
-            "Make it shorter",
-            search_client,
-            generate,
+    async def test_personal_and_editing_turns_reach_model_without_search(self):
+        examples = (
+            ("I got some bad news", "listening"),
+            ("I just need to vent", "listening"),
+            ("Please check my grammar", "editing"),
+            ("@tardbot rewrite this: today's headlines", "editing"),
+            ("What should I reply to 'check the latest score'?", "editing"),
+            ("No, I meant the other one", "correction"),
+            ("Theek hai", "acknowledgement"),
         )
+        for text, cue in examples:
+            with self.subTest(text=text):
+                client = FakeSearchClient()
+                captured = []
 
-        self.assertEqual(search_client.requests, [])
+                async def generate(messages, *args, **kwargs):
+                    captured.append(messages)
+                    return "Okay."
+
+                context, model, _ = await self.run_chat(text, client, generate)
+                self.assertFalse(client.requests)
+                model.assert_awaited_once()
+                self.assertIn("Possible conversational intent: " + cue, captured[0][-1]["content"])
+                self.assertNotIn("Possible conversational intent", str(context.chat_data))
+
+    def test_search_respects_negation_examples_and_local_meanings(self):
+        for text in (
+            "Don't search the web for current prices",
+            "Latest news, but please don’t browse",
+            "Google mat karo, current price batao",
+            "Thanks, I'll check it later",
+            "I'm trying to find the words to tell her",
+            "What is electric current?",
+            "Explain this source code",
+            "Find the bug in my code",
+            'What does "search the web for headlines" mean?',
+            "> Look up Barcelona prices\nWhat does this mean?",
+            "~~~python\nprint('current price')\n~~~\nExplain this",
+            "Compare these drafts",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(build_search_request(text))
+
+    def test_explicit_and_current_search_still_work(self):
+        for text, expected in (
+            ('Please look up "Gemma 4"', "Gemma 4"),
+            ("I got bad news. Can you search for local support?", "local support"),
+            ("Don't search this. Actually, search for Paris weather", "Paris weather"),
+            ("Search for open source apps", "open source apps"),
+            ("Can you find Barcelona?", "Barcelona"),
+            ("Summarize today's headlines", "Summarize today's headlines"),
+            ("Weather in London?", "Weather in London"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(build_search_request(text).query, expected)
+
+    def test_followup_resolves_corrected_subject_and_skips_small_talk(self):
+        prior = [{"role": "user", "content": t} for t in
+                 ("What is the Pixel 8?", "No, I meant Pixel 9", "Okay thanks!")]
+        self.assertEqual(build_search_request("What's its current price?", prior).query,
+                         "Pixel 9 current price")
+        self.assertEqual(build_search_request("Look it up", prior).query, "Pixel 9")
+        for unsafe in ("My name is Sam", "password 12345678", "a@example.test", "First\nSecond"):
+            self.assertIsNone(build_search_request("Look it up", [{"role": "user", "content": unsafe}]))
+        self.assertIsNone(build_search_request("What's its price?"))
+
+    async def test_other_speaker_cannot_turn_prior_group_text_into_a_query(self):
+        client = FakeSearchClient()
+        context = self.make_context(client)
+        first = self.make_update("Barcelona")
+        second = self.make_update("Look it up")
+        second.effective_user.id = 22
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="Okay.")) as generate,
+        ):
+            await chat(first, context)
+            await chat(second, context)
+        self.assertFalse(client.requests)
+        model_messages = generate.await_args.args[0]
+        self.assertIn("Barcelona", model_messages[1]["content"])
+        self.assertTrue(all("speaker" not in m for m in model_messages))
 
     async def test_make_it_shorter_makes_zero_search_calls(self):
         search_client = FakeSearchClient()

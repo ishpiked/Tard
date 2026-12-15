@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -380,6 +381,45 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Meet at eight", history_request(update, self.context, "When?")["content"])
         with patch("services.conversation.time", monotonic=lambda: 10**12):
             self.assertNotIn("Meet at eight", group_context(update, self.context))
+
+    async def test_search_followup_can_use_direct_parent_but_not_selected_quote(self):
+        from services.conversation import lookup_history
+        from services.search import build_search_request
+        parent = FakeMessage("What is the Pixel 9?")
+        message = FakeMessage("Look it up")
+        message.reply_to_message = parent
+        update = SimpleNamespace(effective_message=message,
+                                 effective_user=SimpleNamespace(id=18),
+                                 effective_chat=SimpleNamespace(id=-20, type="supergroup"))
+        history = lookup_history([], update, self.context)
+        self.assertEqual(build_search_request("Look it up", history).query, "Pixel 9")
+        message.quote = SimpleNamespace(text="current price")
+        self.assertIsNone(build_search_request(
+            "Look it up", lookup_history([], update, self.context)
+        ))
+
+    async def test_intervening_group_message_invalidates_search_carryover(self):
+        from services.conversation import lookup_history
+        from services.search import build_search_request
+        message = FakeMessage("Look it up")
+        update = SimpleNamespace(effective_message=message,
+                                 effective_user=self.user,
+                                 effective_chat=SimpleNamespace(id=-8, type="supergroup"))
+        history = []
+        record_turn(history, {"role": "user", "content": "Latest message from Alex:\nBarcelona"},
+                    "Barcelona answer", speaker=self.user.id)
+        self.assertEqual(
+            build_search_request("Look it up", lookup_history(history, update, self.context)).query,
+            "Barcelona",
+        )
+        self.context.chat_data["group_recent"] = [
+            (time.monotonic() + 1, (-8, 12), 7, "Sam", "New topic")
+        ]
+        context = self.context
+        with patch("services.conversation.time.monotonic", return_value=history[-1]["at"] + 2):
+            prior = lookup_history(history, update, context)
+        self.assertEqual(prior, [])
+        self.assertIsNone(build_search_request("Look it up", prior))
 
     async def test_bio_is_scoped_and_not_archived(self):
         from services.user import history_request

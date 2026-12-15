@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 
 from services.conversation import group_context, latest_request_text, reply_context, selected_quote
+from services.intent import conversation_cue
 from services.profile import relevant_bio
 
 
@@ -35,6 +36,9 @@ async def user_message(update, context, text, include_reply=True):
         "Current date and time at the bot host, including UTC offset: "
         f"{datetime.now().astimezone().isoformat(timespec='seconds')}.",
     ]
+    cue = conversation_cue(request)
+    if cue:
+        parts.append(f"Possible conversational intent: {cue}.")
     if user is not None:
         parts.append(
             "Current speaker identity for context only: "

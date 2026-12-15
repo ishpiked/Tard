@@ -314,7 +314,7 @@ def retry_seconds(error):
 
 
 class RichMessageDraft:
-    THINKING_DELAY_SECONDS = 1.0
+    THINKING_DELAY_SECONDS = 0.05
     UPDATE_INTERVAL_SECONDS = 0.35
     STATUS_DELAY_SECONDS = 0.35
 

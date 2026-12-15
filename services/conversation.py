@@ -220,7 +220,35 @@ def history_messages(history):
     return messages
 
 
-def record_turn(history, user_message, answer):
+def lookup_history(history, update, context):
+    """Never turn someone else's group conversation into an outbound query."""
+    message = update.effective_message
+    if getattr(message, "quote", None):
+        return []
+    parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+    if parent is not None:
+        text = message_text(parent)
+        if text and len(text) <= 140 and "\n" not in text:
+            return [{"role": "user", "content": f"Latest message from conversation:\n{text}"}]
+        return []
+    speaker = getattr(update.effective_user, "id", None)
+    if speaker is None:
+        return []
+    recent = []
+    last = history[-1] if history else None
+    if last and last.get("at") is not None:
+        unaddressed = context.chat_data.get("group_recent", [])
+        if any(scope == scope_key(update) and timestamp > last["at"]
+               for timestamp, scope, *_ in unaddressed):
+            return []
+    for turn in reversed(history):
+        if turn.get("speaker") != speaker:
+            break
+        recent.append(turn["user"])
+    return list(reversed(recent))
+
+
+def record_turn(history, user_message, answer, *, speaker=None):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -237,6 +265,8 @@ def record_turn(history, user_message, answer):
             + answer[-half:]
         )
     history.append({
+        "at": time.monotonic(),
+        "speaker": speaker,
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},
     })

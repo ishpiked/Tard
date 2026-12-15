@@ -6,13 +6,16 @@ import re
 
 from telegram.error import TelegramError
 
+from services.intent import conversation_cue
+
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _MIME = {"image/jpeg", "image/png", "image/webp"}
 _PENDING_SECONDS = 120
 _VISUAL_FOLLOWUP = re.compile(
-    r"\b(?:this|that|these|those|it|here|image|pic|photo|screenshot|"
-    r"solve|fix|error|answer|translate|read|click|reply|thoughts)\b|^\s*(?:why|how come|how)\W*$",
+    r"\b(?:this|that|these|those|here|image|pic|photo|screenshot|"
+    r"solve|fix|error|answer|translate|read|click|reply|thoughts)\b|"
+    r"^\s*(?:why|how come|how|what is it|explain it|is it real|what do you think)\W*$",
     re.I,
 )
 
@@ -57,6 +60,7 @@ def pending_image(update, context, key, request):
         pending[key] = (current, timer)
     elif (previous and not current and not getattr(message, "reply_to_message", None)
           and not getattr(message, "external_reply", None) and not getattr(message, "quote", None)
+          and conversation_cue(request) not in {"listening", "acknowledgement"}
           and _VISUAL_FOLLOWUP.search(request)):
         return previous[0]
     return None

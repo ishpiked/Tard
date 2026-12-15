@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import unittest
@@ -401,6 +402,41 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(munito.payloads), 1)
         self.assertEqual(nvidia.payloads[0]["model"], "nvidia-model")
 
+    async def test_unsupported_munito_image_model_falls_back_to_nvidia(self):
+        munito = FakeClient([status_error(400)])
+        nvidia = FakeClient([text_events("I can read the image.")])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this image?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,dGVzdA=="}},
+            ],
+        }]
+
+        with (
+            patch("services.model.MUNITO_IMAGE_MODELS", ["text-only-model"]),
+            patch("services.model.NVIDIA_MODEL", "nvidia-vision-model"),
+            patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+        ):
+            answer = await generate_answer(messages, clients)
+
+        self.assertEqual(answer, "I can read the image.")
+        self.assertEqual([payload["model"] for payload in munito.payloads], ["text-only-model"])
+        self.assertEqual([payload["model"] for payload in nvidia.payloads], ["nvidia-vision-model"])
+        self.assertIsInstance(nvidia.payloads[0]["messages"][0]["content"], list)
+
+    async def test_bad_text_request_does_not_fall_back_to_nvidia(self):
+        munito = FakeClient([status_error(400)])
+        nvidia = FakeClient([])
+        clients = ModelClients(munito=munito, nvidia=nvidia)
+
+        with patch("services.model.MUNITO_MODELS", ["munito-text-model"]):
+            with self.assertRaises(openai.APIStatusError):
+                await generate_answer([{"role": "user", "content": "hello"}], clients)
+
+        self.assertEqual(len(nvidia.payloads), 0)
+
     async def test_both_providers_unavailable_raise_one_error(self):
         munito = FakeClient([status_error(503)])
         nvidia = FakeClient([status_error(503)])
@@ -595,6 +631,38 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
                 },
             ),
         )
+
+    async def test_slow_typing_request_does_not_block_final_answer(self):
+        context = self.make_context(ModelClients(munito=FakeClient([])))
+        action_started = asyncio.Event()
+        action_cancelled = asyncio.Event()
+
+        async def slow_chat_action(**kwargs):
+            action_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                action_cancelled.set()
+
+        context.bot.send_chat_action = slow_chat_action
+        update = self.make_update("hello")
+        sent = AsyncMock()
+
+        async def respond(*args, **kwargs):
+            await action_started.wait()
+            await asyncio.sleep(0.01)
+            return "Fast answer."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat.generate_answer", side_effect=respond),
+            patch("handlers.chat.send_answer", sent),
+        ):
+            await asyncio.wait_for(chat(update, context), timeout=0.25)
+
+        sent.assert_awaited_once()
+        await asyncio.wait_for(action_cancelled.wait(), timeout=0.05)
+        self.assertTrue(action_cancelled.is_set())
 
     async def test_ordinary_chat_uses_text_chain_cooldown_and_empty_retry(self):
         munito = FakeClient([

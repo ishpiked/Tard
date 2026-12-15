@@ -7,6 +7,7 @@ import re
 from telegram.error import TelegramError
 
 from config.settings import MAX_PROFILE_PHOTO_BYTES
+from services.intent import conversation_cue
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ PROFILE_PHOTO_TOOL = {
 
 
 def profile_photo_requested(text):
-    if not isinstance(text, str) or re.search(
+    if not isinstance(text, str) or conversation_cue(text) == "editing" or re.search(
         r"\b(?:how (?:can|do) i (?:change|set|remove|hide)|(?:don't|do not|never) (?:access|use|read|check|look))\b",
         text, re.I,
     ):
