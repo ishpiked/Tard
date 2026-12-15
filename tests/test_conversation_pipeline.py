@@ -16,6 +16,7 @@ from telegram.ext import CommandHandler
 from bot import (
     COMMANDS,
     _initialize,
+    _running_build_sha,
     build_application,
     command_menu,
 )
@@ -213,7 +214,7 @@ class FormattingTests(unittest.TestCase):
             SYSTEM_PROMPT,
         )
         self.assertIn(
-            "sharpen the observation instead of just adding profanity",
+            "sharpen the specific observation instead of just adding profanity",
             SYSTEM_PROMPT,
         )
         self.assertIn("roast the request itself", SYSTEM_PROMPT)
@@ -250,6 +251,16 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("one fix in at most three sentences", SYSTEM_PROMPT)
         self.assertIn("don't speculate about anyone's feelings", SYSTEM_PROMPT)
         self.assertIn("offer one short phrase and stop", SYSTEM_PROMPT)
+        self.assertIn(
+            "In comparisons, state the conditions that affect the answer",
+            SYSTEM_PROMPT,
+        )
+        self.assertNotIn("For list versus tuple explanations", SYSTEM_PROMPT)
+        self.assertNotIn(
+            "When someone says they’re having a rough day",
+            SYSTEM_PROMPT,
+        )
+        self.assertNotIn("if you gave the cup match", SYSTEM_PROMPT)
         self.assertIn(
             "name the specific mistake before correcting it",
             SYSTEM_PROMPT,
@@ -333,6 +344,14 @@ class FormattingTests(unittest.TestCase):
         )
         self.assertIn("A timestamp with UTC offset may be supplied", SYSTEM_PROMPT)
 
+    def test_running_build_sha_prefers_host_commit_identity(self):
+        expected = "a" * 40
+        with patch.dict(os.environ, {"RENDER_GIT_COMMIT": expected}):
+            self.assertEqual(
+                _running_build_sha(),
+                (expected, "RENDER_GIT_COMMIT"),
+            )
+
     def test_code_tags_are_escaped_and_malformed_markup_stays_readable(self):
         code = format_answer('```html\n<div>& "text"</div>\n```')
         self.assertIn("&lt;div&gt;&amp; &quot;text&quot;&lt;/div&gt;", code)
@@ -351,6 +370,36 @@ class FormattingTests(unittest.TestCase):
         self.assertTrue(is_valid_rich_html(comparison))
         self.assertIn("Option | Cost", plain_text(comparison))
         self.assertEqual(steps, "<ol><li>First</li><li>Second</li></ol>")
+
+    def test_indented_bullets_stay_under_the_step_and_keep_numbering(self):
+        rendered = render_answer(
+            "1. Download the package\n"
+            "2. Open the installer\n"
+            "3. Choose the operating system:\n"
+            "   - Windows\n"
+            "   - Linux\n"
+            "4. Verify the installation"
+        )
+
+        self.assertIn(
+            "<li>Choose the operating system:"
+            "<ul><li>Windows</li><li>Linux</li></ul></li>"
+            "<li>Verify the installation</li>",
+            rendered.rich,
+        )
+        self.assertEqual(
+            rendered.plain,
+            "1. Download the package\n"
+            "2. Open the installer\n"
+            "3. Choose the operating system:\n"
+            "  - Windows\n"
+            "  - Linux\n"
+            "4. Verify the installation",
+        )
+        self.assertTrue(is_valid_rich_html(rendered.rich))
+
+        continued = render_answer("3. Restart\n4. Verify")
+        self.assertEqual(continued.plain, "3. Restart\n4. Verify")
 
     def test_request_intent_guides_structure_without_inventing_content(self):
         self.assertIsNone(intent_for_request("yo"))
@@ -1661,6 +1710,45 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         )
         fallback.assert_not_called()
 
+    async def test_table_request_uses_native_or_labeled_rich_delivery(self):
+        intent = intent_for_request("put that in a table")
+        compact = (
+            "| Criterion | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Mutable | Yes | No |\n"
+            "| Hashable | No | Conditional |"
+        )
+        wide = (
+            "| | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Hashability | Not applicable for mutable lists | "
+            "Only when every element is hashable |"
+        )
+        with self.assertLogs("services.messaging", level="INFO") as logs:
+            await send_answer(FakeMessage("put that in a table"), compact, self.bot, intent=intent)
+            await send_answer(FakeMessage("put that in a table"), wide, self.bot, intent=intent)
+
+        log_text = "\n".join(logs.output)
+        self.assertIn("layout=table", log_text)
+        self.assertIn("layout=labeled_rows", log_text)
+        self.assertEqual(log_text.count("final_delivery_mode=sendRichMessage"), 2)
+        rich_calls = [
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessage")
+        ]
+        self.assertEqual(len(rich_calls), 2)
+        compact_html = json.loads(
+            rich_calls[0]["parameters"]["rich_message"]
+        )["html"]
+        wide_html = json.loads(
+            rich_calls[1]["parameters"]["rich_message"]
+        )["html"]
+        self.assertIn("<table>", compact_html)
+        self.assertNotIn("<table>", wide_html)
+        self.assertIn("<b>Hashability</b>", wide_html)
+        self.assertIn("<b>Tuple:</b>", wide_html)
+        self.assertNotIn("<b>:</b>", wide_html)
+
     async def test_guest_update_flows_through_context_model_and_rich_payload(self):
         client = ModelTests.StreamClient([
             {"choices": [{"delta": {"content": "The answer is 42."}}]},
@@ -1855,9 +1943,14 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("bot.create_client", return_value=object()),
             patch("bot.create_search_client", return_value=object()),
+            patch(
+                "bot._running_build_sha",
+                return_value=("a" * 40, "RENDER_GIT_COMMIT"),
+            ),
         ):
             await _initialize(application)
 
+        self.assertEqual(application.bot_data["build_sha"], "a" * 40)
         bot.delete_my_commands.assert_awaited_once()
         delete_kwargs = bot.delete_my_commands.await_args.kwargs
         self.assertEqual(delete_kwargs["language_code"], "")
@@ -2076,6 +2169,33 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compact_comparison.layout, "table")
         empty_table = render_answer("| Option | Cost |\n| --- | --- |")
         self.assertNotIn("<table>", empty_table.rich)
+
+        requested_intent = intent_for_request("put that in a table")
+        compact_table = render_answer(
+            "| Criterion | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Mutable | Yes | No |\n"
+            "| Hashable | No | Conditional |",
+            intent=requested_intent,
+        )
+        self.assertEqual(compact_table.layout, "table")
+        self.assertIn("<table>", compact_table.rich)
+
+        labeled_table = render_answer(
+            "| | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Hashability | Not applicable for mutable lists | "
+            "Only when every element is hashable |",
+            intent=requested_intent,
+        )
+        self.assertEqual(labeled_table.layout, "labeled_rows")
+        self.assertNotIn("<table>", labeled_table.rich)
+        self.assertIn("<b>Hashability</b>", labeled_table.rich)
+        self.assertIn("<b>List:</b>", labeled_table.rich)
+        self.assertIn("<b>Tuple:</b>", labeled_table.rich)
+        self.assertNotIn("<b>:</b>", labeled_table.rich)
+        self.assertIn("List | Tuple", labeled_table.plain)
+        self.assertIn("Only when every element is hashable", labeled_table.plain)
 
         broken_table = render_answer(
             "| Name | Cost |\n| --- | --- |\n| A | 1 | extra |"

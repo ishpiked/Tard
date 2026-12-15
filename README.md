@@ -150,6 +150,106 @@ python -B bot.py --reload
 
 Stop the bot with `Ctrl+C`.
 
+## Render deployment
+
+The root [`render.yaml`](render.yaml) defines one free Python web service.
+Render installs `requirements.txt` with:
+
+```sh
+pip install -r requirements.txt
+```
+
+It starts the existing bot entry point with:
+
+```sh
+python -B bot.py
+```
+
+Render supplies `PORT`; Tard binds the health listener to `0.0.0.0:$PORT` in
+the same process and event loop as the Telegram poller. `/healthz` returns
+`503` until the application and updater are running, returns `503` after
+polling stops, and returns only a short status body with
+`Cache-Control: no-store`. The listener makes no upstream requests. PTB handles
+`SIGTERM`, stops polling, and runs the existing shutdown hooks before the
+listener closes.
+Reload mode is rejected in a Render environment.
+
+The Blueprint pins Python `3.12.10` and binds these exact environment names
+from `.env.example`: `BOT_TOKEN`, `MUNITO_API_KEY`, optional `NVIDIA_API_KEY`,
+`TARDXNG_BASE_URL`, and `SEARXNG_API_KEY`. Render prompts for the `sync: false`
+values; enter secrets in the Render environment settings, not in this
+repository. Leave `NVIDIA_API_KEY` blank to keep Munito as the only provider.
+TardXNG remains the configured search service. The Telegram token is never
+stored in Cloudflare.
+
+The bot logs `RENDER_GIT_COMMIT` at startup when Render provides it. Render's
+filesystem is ephemeral: local files do not survive restart, spin-down, or
+redeploy. The bot currently has no local-file database; conversation history
+is held in memory and is lost on restart. No durable storage is required for
+the current behavior. Use an external database only if history must survive
+restarts.
+
+### Single-owner polling cutover
+
+Telegram long polling must have one owner per bot token. Render normally uses
+zero-downtime deploys: the new instance starts before Render sends `SIGTERM`
+to the old one, which can be about 60 seconds later. `numInstances: 1` does
+not prevent this overlap. The Blueprint disables automatic deploys, but that
+does not change Render's manual deployment strategy.
+
+For the initial cutover, stop the existing poller and confirm it has exited
+before deploying or starting this service. For every later release or
+restart, stop or suspend the running Render service first and confirm its
+poller has exited; only then trigger a manual deploy and start the new
+instance. Do not use an active zero-downtime deploy, restart, rollback, or a
+second service with the same token. If Render cannot keep the service stopped
+before the new instance starts, do not deploy through that workflow. A single
+authenticated webhook transport could be designed as a separate change if a
+stop-before-start rollout is unacceptable; this deployment keeps polling.
+
+### Free-plan availability
+
+Render free web services can spin down after 15 minutes without inbound
+traffic, take about a minute to wake, and may restart at any time. The
+Cloudflare check below is best-effort warm-up and monitoring, not an uptime
+guarantee. It can also keep the service active for much of the month and use
+nearly all of the shared 750 free instance hours. Sleep, restarts, trigger
+delays, and the workspace-wide free-hours quota still apply. Use a paid Render
+web service or an existing always-on host if continuous availability is
+required. A paid plan does not remove the single-poller cutover requirement.
+
+## Cloudflare health monitor
+
+The root [`wrangler.toml`](wrangler.toml) configures the cron-only
+[`cloudflare/worker.mjs`](cloudflare/worker.mjs) Worker to run every ten
+minutes in UTC. It makes one bounded, uncached `GET` to the configured Render
+origin's `/healthz`, does not follow redirects, logs status and elapsed time,
+and fails the scheduled invocation on a non-2xx response or timeout. It has
+no `fetch` handler or public proxy. The origin is a non-secret Wrangler
+variable; update it to the actual Render service origin before deploying the
+Worker.
+
+Run the mock-based Worker tests locally with:
+
+```sh
+node --test tests/test_worker.mjs
+```
+
+To exercise Wrangler's local scheduled-event route after configuring a
+staging Render origin, run:
+
+```sh
+npx wrangler dev
+curl.exe "http://127.0.0.1:8787/cdn-cgi/local/scheduled?cron=*/10+*+*+*+*"
+```
+
+The test suite covers mocked `200`, `503`, and timeout outcomes without
+calling Render. After an authorized staging deployment, use
+`npx wrangler tail tard-render-health` or the Cloudflare dashboard's Worker
+logs. In the Worker dashboard, **Settings > Trigger Events > View events**
+shows recent Cron invocations. Verify those events and the
+`render_health_check` status and elapsed-time records in Worker logs.
+
 ## Commands and chat behavior
 
 | Command or context | Behavior |
@@ -183,7 +283,8 @@ The sender validates rich HTML before calling Telegram. Unsupported tags and
 unsafe attributes are rejected; buttons and media embeds are not generated.
 When one formatted block is malformed, that block is reduced to readable text
 while valid blocks are retained. Telegram rejections fall back to plain text,
-and long answers are split at complete block boundaries. The bot intentionally
+and long answers are split at complete block boundaries. Compact comparisons
+use native tables; wide comparisons become labeled rows. The bot intentionally
 does not use italic formatting. Markdown conversion covers common structures
 and is not a full Markdown implementation.
 
@@ -226,6 +327,12 @@ services/user.py       Speaker, reply, quote, and time context
   `chat_data`, isolated by chat and topic. It is not stored in a database and
   is lost when the application stops.
 - Operational errors are logged without logging message contents or API keys.
+- Startup and each delivered answer log the running commit SHA when the host
+  provides one or the Git worktree is clean. Dirty or unavailable builds are
+  identified as unknown rather than being attributed to an outdated commit.
+- Search logs include redacted engine health and result counts at publication
+  date, relevance, and requested-fact filtering stages; they do not log result
+  snippets or conversation text.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
   and that `BOT_TOKEN` and `MUNITO_API_KEY` are set.
 - If Guest Mode updates are not received, enable Guest Mode in BotFather.

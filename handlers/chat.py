@@ -261,7 +261,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 intent=format_intent,
             )
             logger.info(
-                "Telegram answer delivery (duration_ms=%.1f).",
+                "Telegram answer delivery (build_sha=%s, duration_ms=%.1f).",
+                context.application.bot_data.get("build_sha", "unknown"),
                 (time.perf_counter() - delivery_started) * 1000,
             )
             logger.info(

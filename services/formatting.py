@@ -506,15 +506,49 @@ def _render_list(lines, index, sources=None, cited_urls=None):
     ordered = _ordered_marker(first.group(1))
     tag = "ol" if ordered else "ul"
     items = []
+    plain_items = []
+    base_indent = len(lines[index]) - len(lines[index].lstrip(" \t"))
     while index < len(lines):
         match = _LIST_PATTERN.match(lines[index])
-        if not match or _ordered_marker(match.group(1)) != ordered:
+        if not match:
             break
+        indent = len(lines[index]) - len(lines[index].lstrip(" \t"))
+        if indent < base_indent:
+            break
+        if indent > base_indent:
+            if not items:
+                break
+            nested, index, nested_plain = _render_list(
+                lines,
+                index,
+                sources,
+                cited_urls,
+            )
+            items[-1] += nested
+            plain_items[-1] += "\n" + nested_plain
+            continue
+        if _ordered_marker(match.group(1)) != ordered:
+            break
+        inline = _inline(match.group(2), sources, cited_urls)
         items.append(
-            f"<li>{_inline(match.group(2), sources, cited_urls)}</li>"
+            f"<li>{inline}"
+        )
+        marker_number = re.search(r"\d+", match.group(1))
+        marker = (
+            f"{marker_number.group(0)}. "
+            if ordered and marker_number
+            else "- "
+        )
+        indentation = "  " * max(0, indent // 2)
+        plain_items.append(
+            f"{indentation}{marker}{plain_text(inline)}"
         )
         index += 1
-    return f"<{tag}>{''.join(items)}</{tag}>", index
+    return (
+        f"<{tag}>{''.join(item + '</li>' for item in items)}</{tag}>",
+        index,
+        "\n".join(plain_items),
+    )
 
 
 def _ordered_marker(marker):
@@ -668,7 +702,7 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
             continue
 
         if _LIST_PATTERN.match(line):
-            list_block, index = _render_list(
+            list_block, index, list_plain = _render_list(
                 lines,
                 index,
                 sources,
@@ -679,7 +713,7 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
                 if list_block.startswith("<ol>")
                 else "bullets"
             )
-            blocks.append((kind, list_block, ()))
+            blocks.append((kind, list_block, (), list_plain))
             continue
 
         paragraph = [line]
@@ -966,11 +1000,12 @@ class _PlainTextExtractor(HTMLParser):
             self.parts.append("\n")
         if tag == "li" and self.lists:
             current = self.lists[-1]
+            indentation = "  " * (len(self.lists) - 1)
             if current[0] == "ol":
                 current[1] += 1
-                self.parts.append(f"{current[1]}. ")
+                self.parts.append(f"{indentation}{current[1]}. ")
             else:
-                self.parts.append("- ")
+                self.parts.append(f"{indentation}- ")
 
     def handle_startendtag(self, tag, attrs):
         if tag in self.BLOCK_TAGS:
@@ -985,7 +1020,13 @@ class _PlainTextExtractor(HTMLParser):
             self.code_depth = max(0, self.code_depth - 1)
         if tag in {"ol", "ul"} and self.lists:
             self.lists.pop()
-        if tag in self.BLOCK_TAGS:
+        if tag in self.BLOCK_TAGS and not (
+            tag in {"ol", "ul"} and self.lists
+        ) and not (
+            tag == "li"
+            and self.parts
+            and self.parts[-1].endswith("\n")
+        ):
             self.parts.append("\n")
 
     def handle_data(self, data):
@@ -1036,9 +1077,26 @@ def labeled_table_html(table):
         values = re.findall(r"<td>(.*?)</td>", row)
         if len(values) != len(headers):
             return table.rich
+        first_header = re.sub(r"<[^>]+>", "", headers[0]).strip().lower()
+        if not first_header or first_header in {
+            "criterion", "feature", "property", "aspect",
+        }:
+            fields = [
+                f"<b>{header}:</b> {value}"
+                for header, value in zip(headers[1:], values[1:])
+                if re.sub(r"<[^>]+>", "", header).strip()
+            ]
+            label = f"<b>{values[0]}</b>"
+            output.append(
+                f"<p>{label}"
+                + (f"<br/>{'<br/>'.join(fields)}" if fields else "")
+                + "</p>"
+            )
+            continue
         fields = [
             f"<b>{header}:</b> {value}"
             for header, value in zip(headers, values)
+            if re.sub(r"<[^>]+>", "", header).strip()
         ]
         output.append(f"<p>{'<br/>'.join(fields)}</p>")
     return "".join(output)

@@ -186,7 +186,13 @@ async def answer_guest_query(
         delivery_succeeded = True
     finally:
         logger.info(
-            "Telegram guest delivery (duration_ms=%.1f, success=%s).",
+            "Telegram guest delivery (build_sha=%s, duration_ms=%.1f, "
+            "success=%s).",
+            getattr(
+                getattr(context, "application", None),
+                "bot_data",
+                {},
+            ).get("build_sha", "unknown"),
             (time.perf_counter() - delivery_started) * 1000,
             delivery_succeeded,
         )

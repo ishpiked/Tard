@@ -2,6 +2,9 @@ import argparse
 import asyncio
 import logging
 import os
+import re
+import signal
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -20,6 +23,7 @@ from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.reset import reset
 from handlers.start import start
+from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.model import create_client
 from services.search import create_search_client
@@ -33,6 +37,62 @@ COMMANDS = (
 )
 
 
+def _is_render_environment():
+    return (
+        os.environ.get("RENDER", "").strip().lower() == "true"
+        or bool(os.environ.get("RENDER_SERVICE_ID"))
+    )
+
+
+def _port_from_environment():
+    value = os.environ.get("PORT")
+    if value is None:
+        return None
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise ValueError("PORT must be an integer.") from error
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be between 1 and 65535.")
+    return port
+
+
+def _running_build_sha():
+    for variable in ("RENDER_GIT_COMMIT", "GIT_COMMIT"):
+        candidate = os.environ.get(variable, "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{7,64}", candidate):
+            return candidate.lower(), variable
+
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", "unavailable"
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", "unavailable"
+    if status.stdout.strip():
+        return "unknown", "worktree_dirty"
+    candidate = result.stdout.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{7,64}", candidate):
+        return candidate.lower(), "git"
+    return "unknown", "unavailable"
+
+
 def command_menu():
     return [
         (command, description)
@@ -41,6 +101,13 @@ def command_menu():
 
 
 async def _initialize(application):
+    build_sha, build_source = _running_build_sha()
+    application.bot_data["build_sha"] = build_sha
+    logger.info(
+        "Bot startup (build_sha=%s, source=%s).",
+        build_sha,
+        build_source,
+    )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
     default_scope = BotCommandScopeDefault()
@@ -132,10 +199,14 @@ def main():
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
+    if args.reload and _is_render_environment():
+        parser.error("Reload mode is disabled on Render.")
+
     try:
         bot_token = required_env("BOT_TOKEN")
         required_env("MUNITO_API_KEY")
         required_env("SEARXNG_API_KEY")
+        port = _port_from_environment()
     except ValueError as error:
         parser.error(str(error))
 
@@ -144,8 +215,18 @@ def main():
         return
 
     app = build_application(bot_token)
-    logger.info("Bot is running.")
-    app.run_polling(allowed_updates=["message", "guest_message"])
+    logger.info("Starting bot.")
+    if port is None:
+        app.run_polling(
+            allowed_updates=["message", "guest_message"],
+            stop_signals=(signal.SIGINT, signal.SIGTERM),
+        )
+    else:
+        run_polling_with_health(
+            app,
+            port,
+            allowed_updates=["message", "guest_message"],
+        )
 
 
 if __name__ == "__main__":

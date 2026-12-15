@@ -4,7 +4,7 @@ import os
 import re
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -395,6 +395,164 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         request = build_search_request("Find Barcelona")
         self.assertEqual(request.query, "Barcelona")
 
+    async def test_incidental_search_word_does_not_trigger_lookup(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "You revised the search four times, then asked for a roast."
+
+        context = self.make_context(search_client)
+        seed = self.make_update("barcelona last league match")
+        history = conversation_history(context, seed)
+        record_turn(
+            history,
+            {"role": "user", "content": "barcelona last league match"},
+            "The match result.",
+        )
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update(
+                    "i rewrote search four times and rolled it back. roast me"
+                ),
+                context,
+            )
+
+        self.assertEqual(search_client.requests, [])
+
+    async def test_reformatting_and_comparison_requests_do_not_search(self):
+        requests = (
+            "put that in a table",
+            "make it shorter",
+            "list vs tuple",
+        )
+        for text in requests:
+            with self.subTest(text=text):
+                search_client = FakeSearchClient()
+
+                async def generate(*args, **kwargs):
+                    return "Here is the revised answer."
+
+                context = self.make_context(search_client)
+                seed = self.make_update("Barcelona")
+                history = conversation_history(context, seed)
+                record_turn(
+                    history,
+                    {"role": "user", "content": "Barcelona"},
+                    "Barcelona’s last league match was against Sevilla.",
+                )
+                with (
+                    patch(
+                        "handlers.chat.is_addressed",
+                        AsyncMock(return_value=True),
+                    ),
+                    patch("handlers.chat._show_typing", AsyncMock()),
+                    patch("handlers.chat.send_answer", AsyncMock()),
+                    patch(
+                        "handlers.chat.generate_answer",
+                        AsyncMock(side_effect=generate),
+                    ),
+                ):
+                    await chat(self.make_update(text), context)
+
+                self.assertEqual(search_client.requests, [])
+
+    async def test_search_command_preserves_exact_outbound_query(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "SQLite FTS5 uses BM25 ranking."
+
+        await self.run_chat(
+            "search sqlite fts5 bm25",
+            search_client,
+            generate,
+        )
+
+        self.assertEqual(
+            [request.query for request in search_client.requests],
+            ["sqlite fts5 bm25"],
+        )
+
+    async def test_contextual_fixture_replaces_completed_match_intent(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "I couldn’t verify the fixture."
+
+        context = self.make_context(search_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(self.make_update("barcelona last league match"), context)
+            await chat(self.make_update("their next fixture?"), context)
+
+        self.assertEqual(
+            [request.query for request in search_client.requests],
+            [
+                "barcelona last league match",
+                "barcelona next league fixture",
+            ],
+        )
+        next_request = search_client.requests[-1]
+        self.assertEqual(next_request.competition, "league")
+        self.assertEqual(next_request.match_phase, "upcoming")
+
+    async def test_non_barcelona_follow_up_keeps_named_league_scope(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "I couldn’t verify the fixture."
+
+        context = self.make_context(search_client)
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update("Arsenal last Premier League match"),
+                context,
+            )
+            await chat(self.make_update("their next fixture?"), context)
+
+        self.assertEqual(
+            [request.query for request in search_client.requests],
+            [
+                "Arsenal last Premier League match",
+                "Arsenal next Premier League fixture",
+            ],
+        )
+        next_request = search_client.requests[-1]
+        self.assertEqual(next_request.competition, "Premier League")
+        self.assertEqual(next_request.match_phase, "upcoming")
+
     async def test_normal_chat_makes_zero_search_calls(self):
         search_client = FakeSearchClient()
 
@@ -404,6 +562,48 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         await self.run_chat("Hello there", search_client, generate)
 
         self.assertEqual(search_client.requests, [])
+
+    async def test_historical_fixture_mention_does_not_search(self):
+        search_client = FakeSearchClient()
+
+        async def generate(*args, **kwargs):
+            return "Got it."
+
+        context = self.make_context(search_client)
+        seed = self.make_update("Barcelona last league match")
+        history = conversation_history(context, seed)
+        record_turn(
+            history,
+            {"role": "user", "content": "Barcelona last league match"},
+            "Barcelona beat Sevilla in La Liga.",
+        )
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update("their old fixture report from last week "
+                                 "was confusing"),
+                context,
+            )
+
+        self.assertEqual(search_client.requests, [])
+        self.assertIsNone(
+            build_search_request(
+                "That old fixture schedule from last week was wrong."
+            )
+        )
+        self.assertIsNone(
+            build_search_request("That news story about the old match was wrong.")
+        )
 
     async def test_make_it_shorter_keeps_qualifiers_without_search(self):
         search_client = FakeSearchClient()
@@ -484,18 +684,17 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             )
             generate_mock.assert_not_awaited()
             answer = send_answer.await_args.args[1]
-            self.assertIn("couldn’t verify", answer)
-            self.assertTrue(
-                any(
-                    word in answer
-                    for word in {
-                        "auth": "authentication",
-                        "timeout": "timed out",
-                        "empty": "available search evidence",
-                        "invalid_json": "invalid",
-                    }[status].split()
+            expected = (
+                "I couldn’t verify the requested information from the "
+                "available results."
+                if status == "empty"
+                else (
+                    "I couldn’t verify the requested information because "
+                    "current results weren’t available."
                 )
             )
+            self.assertEqual(answer, expected)
+            self.assertNotIn("test", answer)
 
     async def test_snippet_instructions_remain_untrusted_evidence(self):
         outcome = SearchOutcome(
@@ -898,7 +1097,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.fact_kind, "python_release")
         self.assertIn("Python", request.fallback_query)
 
-    def test_barcelona_fixture_requires_upcoming_all_competitions_evidence(self):
+    def test_fixture_filter_requires_upcoming_match_facts(self):
         request = build_search_request("Barcelona next match")
         ranked = rank_search_results(
             {
@@ -936,13 +1135,111 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [result.url for result in ranked],
             [
+                "https://www.laliga.com/fixture",
                 "https://www.fcbarcelona.com/en/football/"
                 "first-team/schedule",
             ],
         )
         self.assertEqual(request.fact_kind, "fixture")
         self.assertIn("Barcelona", request.fallback_query)
-        self.assertIn("all competitions", request.fallback_query)
+
+    def test_barcelona_completed_league_match_rejects_other_facts(self):
+        request = build_search_request("barcelona last league match")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Barcelona next La Liga match",
+                        "url": "https://www.laliga.com/fixture",
+                        "content": (
+                            "Barcelona will play Sevilla in La Liga on "
+                            "2026-03-22."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona beat Sevilla in Copa del Rey",
+                        "url": "https://www.fcbarcelona.com/en/football/news",
+                        "content": (
+                            "Barcelona beat Sevilla in the Copa del Rey on "
+                            "2026-03-20."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona fixtures",
+                        "url": (
+                            "https://www.fcbarcelona.com/en/football/"
+                            "first-team/schedule"
+                        ),
+                        "content": (
+                            "The first-team fixture list and schedule."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona beat Sevilla 2-1 in La Liga",
+                        "url": "https://www.laliga.com/match/barcelona-sevilla",
+                        "content": (
+                            "Barcelona beat Sevilla 2-1 in La Liga on "
+                            "2026-03-20."
+                        ),
+                    },
+                ],
+            },
+            request,
+        )
+
+        self.assertEqual(request.query, "barcelona last league match")
+        self.assertEqual(request.competition, "league")
+        self.assertEqual(request.match_phase, "completed")
+        self.assertEqual(
+            [result.url for result in ranked],
+            ["https://www.laliga.com/match/barcelona-sevilla"],
+        )
+
+    def test_named_league_fixture_rejects_cup_and_generic_schedule_pages(self):
+        request = build_search_request("Arsenal next Premier League fixture")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Arsenal next Premier League fixture",
+                        "url": "https://www.premierleague.com/match/arsenal",
+                        "content": (
+                            "Arsenal will play Chelsea in the Premier League "
+                            "on September 12, 2026."
+                        ),
+                    },
+                    {
+                        "title": "Arsenal FA Cup fixture",
+                        "url": "https://www.thefa.com/arsenal",
+                        "content": (
+                            "Arsenal will play Chelsea in the FA Cup on "
+                            "September 12, 2026."
+                        ),
+                    },
+                    {
+                        "title": "Arsenal fixtures",
+                        "url": "https://www.premierleague.com/arsenal",
+                        "content": "The Arsenal fixture schedule.",
+                    },
+                    {
+                        "title": "Arsenal 2-1 Chelsea",
+                        "url": "https://www.premierleague.com/match/result",
+                        "content": (
+                            "Arsenal beat Chelsea in the Premier League on "
+                            "September 10, 2026."
+                        ),
+                    },
+                ],
+            },
+            request,
+        )
+
+        self.assertEqual(request.competition, "Premier League")
+        self.assertEqual(request.match_phase, "upcoming")
+        self.assertEqual(
+            [result.url for result in ranked],
+            ["https://www.premierleague.com/match/arsenal"],
+        )
 
     def test_freshness_words_do_not_create_news_topic_or_ranking(self):
         barcelona = build_search_request("latest Barcelona match")
@@ -997,10 +1294,14 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         timezone_less = _parse_published_at({
             "publishedDate": "2026-12-14T18:30:00",
         })
+        date_only = _parse_published_at({
+            "publishedDate": "2026-12-14",
+        })
 
         self.assertIsNone(missing)
         self.assertIsNone(malformed)
         self.assertIsNone(timezone_less)
+        self.assertIsNone(date_only)
 
     def test_future_metadata_is_rejected_by_day_filter(self):
         request = build_search_request("news today")
@@ -1328,13 +1629,18 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.query, request.query)
         self.assertEqual(
             search_failure_message(outcome),
-            "I couldn’t verify “latest Python version” from the "
-            "available search evidence.",
+            "I couldn’t verify the requested information from the "
+            "available results.",
         )
 
     async def test_news_today_logs_undated_and_retained_results(self):
         request = build_search_request("news today")
-        published = datetime.now(timezone.utc).isoformat()
+        local_now = datetime.now().astimezone()
+        published = datetime.combine(
+            request.requested_date,
+            datetime_time(12),
+            tzinfo=local_now.tzinfo,
+        ).isoformat()
 
         async def handler(http_request):
             return httpx.Response(
@@ -1350,6 +1656,16 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
                             "title": "Dated headline",
                             "url": "https://news.example.test/dated",
                             "publishedDate": published,
+                            "content": "Another current news headline.",
+                        },
+                        {
+                            "title": "Previous local date headline",
+                            "url": "https://news.example.test/previous",
+                            "publishedDate": datetime.combine(
+                                request.requested_date - timedelta(days=1),
+                                datetime_time(23, 59),
+                                tzinfo=local_now.tzinfo,
+                            ).isoformat(),
                             "content": "Another current news headline.",
                         },
                     ],
@@ -1372,9 +1688,14 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
 
         log_text = "\n".join(logs.output)
-        self.assertIn("count=2", log_text)
-        self.assertIn("unknown", log_text)
+        self.assertIn("state=healthy", log_text)
+        self.assertIn("http_status=200", log_text)
+        self.assertIn("count=3", log_text)
+        self.assertIn("dated_results=2", log_text)
         self.assertIn("missing_publication_date=1", log_text)
+        self.assertIn("outside_requested_date=1", log_text)
+        self.assertIn("after_relevance=1", log_text)
+        self.assertIn("after_fact_filtering=1", log_text)
         self.assertIn("retained=1", log_text)
         self.assertEqual(len(outcome.results), 1)
         self.assertEqual(
@@ -1382,6 +1703,88 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             "https://news.example.test/dated",
         )
         self.assertIsNotNone(outcome.results[0].published_at)
+
+    async def test_barcelona_last_match_logs_filter_stages_and_retries_once(self):
+        request = build_search_request("barcelona last league match")
+        queries = []
+        publication_time = datetime.now(timezone.utc).isoformat()
+
+        async def handler(http_request):
+            query = http_request.url.params["q"]
+            queries.append(query)
+            if len(queries) == 1:
+                results = [
+                    {
+                        "title": "Barcelona next La Liga match",
+                        "url": "https://www.laliga.com/fixture",
+                        "publishedDate": publication_time,
+                        "content": (
+                            "Barcelona will play Sevilla in La Liga on "
+                            "2026-03-22."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona beat Sevilla in Copa del Rey",
+                        "url": "https://www.fcbarcelona.com/en/football/news",
+                        "publishedDate": publication_time,
+                        "content": (
+                            "Barcelona beat Sevilla in the Copa del Rey on "
+                            "2026-03-20."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona fixtures",
+                        "url": (
+                            "https://www.fcbarcelona.com/en/football/"
+                            "first-team/schedule"
+                        ),
+                        "publishedDate": publication_time,
+                        "content": "The first-team fixture list and schedule.",
+                    },
+                ]
+            else:
+                results = [{
+                    "title": "Barcelona beat Sevilla 2-1 in La Liga",
+                    "url": "https://www.laliga.com/match/barcelona-sevilla",
+                    "publishedDate": publication_time,
+                    "content": (
+                        "Barcelona beat Sevilla 2-1 in La Liga on "
+                        "2026-03-20."
+                    ),
+                }]
+            return httpx.Response(200, json={"results": results})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            with self.assertLogs("services.search", level="INFO") as logs:
+                outcome = await client.search(request)
+        finally:
+            await client.close()
+
+        log_text = "\n".join(logs.output)
+        self.assertEqual(
+            queries,
+            [request.query, request.fallback_query],
+        )
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(len(outcome.results), 1)
+        self.assertEqual(log_text.count("state=healthy"), 2)
+        self.assertIn("http_status=200", log_text)
+        self.assertIn("count=3", log_text)
+        self.assertIn("after_relevance=3", log_text)
+        self.assertIn("after_fact_filtering=0", log_text)
+        self.assertIn("unsupported_fact=3", log_text)
+        self.assertIn("count=1", log_text)
+        self.assertIn("after_fact_filtering=1", log_text)
+        self.assertNotIn("secret", log_text)
 
     async def test_provider_error_is_logged_without_credentials(self):
         async def handler(http_request):
