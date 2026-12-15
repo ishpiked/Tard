@@ -27,9 +27,14 @@ from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
 from services.model import create_client
+from services.queue import UserRequestQueue
 from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
+
+MAX_CONCURRENT_UPDATES = 64
+MAX_CONCURRENT_REQUESTS = 16
+USER_REQUEST_INTERVAL_SECONDS = 5.0
 
 
 COMMANDS = (
@@ -109,6 +114,10 @@ async def _initialize(application):
         build_sha,
         build_source,
     )
+    application.bot_data["user_request_queue"] = UserRequestQueue(
+        interval_seconds=USER_REQUEST_INTERVAL_SECONDS,
+        max_concurrent=MAX_CONCURRENT_REQUESTS,
+    )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
     default_scope = BotCommandScopeDefault()
@@ -154,6 +163,9 @@ async def _initialize(application):
 
 
 async def _shutdown(application):
+    request_queue = application.bot_data.pop("user_request_queue", None)
+    if request_queue is not None:
+        await request_queue.close()
     client = application.bot_data.pop("model_client", None)
     search_client = application.bot_data.pop("search_client", None)
     await asyncio.gather(*[
@@ -163,11 +175,19 @@ async def _shutdown(application):
     ])
 
 
+async def _stop_request_queue(application):
+    request_queue = application.bot_data.get("user_request_queue")
+    if request_queue is not None:
+        await request_queue.close()
+
+
 def build_application(bot_token):
     app = (
         Application.builder()
         .token(bot_token)
+        .concurrent_updates(MAX_CONCURRENT_UPDATES)
         .post_init(_initialize)
+        .post_stop(_stop_request_queue)
         .post_shutdown(_shutdown)
         .build()
     )

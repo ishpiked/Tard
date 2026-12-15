@@ -190,12 +190,25 @@ def conversation_history(context, update):
     return histories.setdefault(scope_key(update), [])
 
 
-def conversation_lock(context, update):
+def conversation_lock(context, update, *, per_user=False):
     locks = context.application.bot_data.setdefault(
         "conversation_locks",
         {},
     )
-    return locks.setdefault(scope_key(update), asyncio.Lock())
+    if per_user:
+        user_id = getattr(getattr(update, "effective_user", None), "id", None)
+        if user_id is not None:
+            key = ("user", user_id)
+        else:
+            key = scope_key(update)
+    else:
+        key = scope_key(update)
+    return locks.setdefault(key, asyncio.Lock())
+
+
+def conversation_version(context, update):
+    versions = context.chat_data.setdefault("conversation_versions", {})
+    return versions.get(scope_key(update), 0)
 
 
 def history_messages(history):
@@ -248,7 +261,7 @@ def lookup_history(history, update, context):
     return list(reversed(recent))
 
 
-def record_turn(history, user_message, answer, *, speaker=None):
+def record_turn(history, user_message, answer, *, speaker=None, at=None):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -265,17 +278,20 @@ def record_turn(history, user_message, answer, *, speaker=None):
             + answer[-half:]
         )
     history.append({
-        "at": time.monotonic(),
+        "at": time.monotonic() if at is None else at,
         "speaker": speaker,
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},
     })
+    history.sort(key=lambda turn: turn.get("at") or 0)
     del history[:-MAX_HISTORY_TURNS]
 
 
 def reset_conversation(context, update):
     histories = context.chat_data.get("conversation_histories", {})
     key = scope_key(update)
+    versions = context.chat_data.setdefault("conversation_versions", {})
+    versions[key] = versions.get(key, 0) + 1
     histories.pop(key, None)
     pending = context.chat_data.get("pending_images", {}).pop(key, None)
     if pending:

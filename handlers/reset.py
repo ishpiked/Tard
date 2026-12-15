@@ -40,6 +40,6 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    async with conversation_lock(context, update):
+    async with conversation_lock(context, update, per_user=True):
         reset_conversation(context, update)
     await update.message.reply_text("Conversation cleared.")

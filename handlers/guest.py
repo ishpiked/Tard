@@ -389,12 +389,30 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             edit_stream = GuestEditStream(context.bot, inline_id)
             edit_task = asyncio.create_task(edit_stream.run())
 
-    try:
-        await _generate_guest(update, context, request_text, edit_stream, edit_task)
-    finally:
+    async def stop_edit_stream():
         if edit_task and not edit_task.done():
             edit_task.cancel()
             await asyncio.gather(edit_task, return_exceptions=True)
+
+    async def run_generation():
+        try:
+            await _generate_guest(update, context, request_text, edit_stream, edit_task)
+        finally:
+            await stop_edit_stream()
+
+    # Guest queries must be acknowledged before they wait in the per-user queue.
+    # Without an editable placeholder, answer the still-open query immediately.
+    request_queue = context.application.bot_data.get("user_request_queue")
+    user_id = getattr(getattr(update, "effective_user", None), "id", None)
+    if edit_stream is not None and request_queue is not None and user_id is not None:
+        if await request_queue.submit(
+            user_id,
+            run_generation,
+            on_cancel=stop_edit_stream,
+        ):
+            return
+
+    await run_generation()
 
 
 async def _generate_guest(update, context, request_text, edit_stream, edit_task):

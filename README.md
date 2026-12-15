@@ -16,6 +16,10 @@ context when available, and Telegram rich messages.
 - Keeps bounded conversation history separately for each chat and forum topic.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
+- Processes independent users concurrently, with at most 16 active request
+  jobs. Requests from the same user are kept in order and start at least five
+  seconds apart; extra requests wait silently instead of receiving a limit
+  warning.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.

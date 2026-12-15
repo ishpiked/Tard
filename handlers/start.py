@@ -11,9 +11,18 @@ from services.model import generate_answer, log_generation_error
 from services.user import user_message
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_addressed(update, context):
-        return
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=False):
+    if not _queued:
+        if not await is_addressed(update, context):
+            return
+        request_queue = context.application.bot_data.get("user_request_queue")
+        user_id = getattr(getattr(update, "effective_user", None), "id", None)
+        if request_queue is not None and user_id is not None:
+            await request_queue.submit(
+                user_id,
+                lambda: start(update, context, _queued=True),
+            )
+            return
 
     try:
         _, message_context = await asyncio.gather(

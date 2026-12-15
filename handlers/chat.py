@@ -10,6 +10,7 @@ from telegram.ext import ContextTypes
 from config.settings import SYSTEM_PROMPT
 from services.addressing import is_addressed
 from services.conversation import (
+    conversation_version,
     conversation_history,
     conversation_lock,
     history_messages,
@@ -88,16 +89,44 @@ async def _keep_typing(context, chat_id, answer_started):
             pass
 
 
-async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def chat(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    _queued=False,
+    _received_at=None,
+    _received_monotonic=None,
+):
+    if _received_at is None:
+        _received_at = time.perf_counter()
+    if _received_monotonic is None:
+        _received_monotonic = time.monotonic()
+
     if update.guest_message is not None:
         return
-    if not await is_addressed(update, context):
-        remember_group_message(update, context)
-        return
+
+    if not _queued:
+        if not await is_addressed(update, context):
+            remember_group_message(update, context)
+            return
+        request_queue = context.application.bot_data.get("user_request_queue")
+        user_id = getattr(getattr(update, "effective_user", None), "id", None)
+        if request_queue is not None and user_id is not None:
+            await request_queue.submit(
+                user_id,
+                lambda: chat(
+                    update,
+                    context,
+                    _queued=True,
+                    _received_at=_received_at,
+                    _received_monotonic=_received_monotonic,
+                ),
+            )
+            return
 
     current_text = update.effective_message.text or update.effective_message.caption or ""
-    chat_started = time.perf_counter()
-    lock = conversation_lock(context, update)
+    chat_started = _received_at
+    lock = conversation_lock(context, update, per_user=True)
     async with lock:
         previous = pending_image(update, context, scope_key(update), current_text)
         if not current_text.strip():
@@ -114,6 +143,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if media:
                 message_context = await attach_image(message_context, context.bot, media)
             history = conversation_history(context, update)
+            history_version = conversation_version(context, update)
             prior_messages = history_messages(history)
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -326,7 +356,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        record_turn(
-            history, history_request(update, context, current_text), answer,
-            speaker=getattr(update.effective_user, "id", None),
-        )
+        if history_version == conversation_version(context, update):
+            record_turn(
+                history,
+                history_request(update, context, current_text),
+                answer,
+                speaker=getattr(update.effective_user, "id", None),
+                at=_received_monotonic,
+            )
