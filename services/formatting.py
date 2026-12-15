@@ -30,7 +30,7 @@ _HTML_BLOCK_PATTERN = re.compile(
 )
 _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
-_LIST_PATTERN = re.compile(r"^\s*([-+*]|\d+[.)])\s+(.+?)\s*$")
+_LIST_PATTERN = re.compile(r"^\s*([-+*•▪◦]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
@@ -247,6 +247,10 @@ def _render_table(lines, index, streaming=False):
             index,
         )
 
+    return _table_html(headers, rows), index
+
+
+def _table_html(headers, rows):
     output = ["<table><tr>"]
     output.extend(f"<th>{_inline(cell)}</th>" for cell in headers)
     output.append("</tr>")
@@ -255,7 +259,7 @@ def _render_table(lines, index, streaming=False):
         output.extend(f"<td>{_inline(cell)}</td>" for cell in row)
         output.append("</tr>")
     output.append("</table>")
-    return "".join(output), index
+    return "".join(output)
 
 
 def _render_list(lines, index):
@@ -270,6 +274,60 @@ def _render_list(lines, index):
         items.append(f"<li>{_inline(match.group(2))}</li>")
         index += 1
     return f"<{tag}>{''.join(items)}</{tag}>", index
+
+
+_STEP = re.compile(r"^Step\s+([1-9]\d?)\s*[:.)]\s+(.+)$", re.I)
+_LABEL = re.compile(r"^([^\W\d_][\w /]{0,26}):[ \t]+(\S.*)$")
+_SECTION = re.compile(r"^([^\W\d_][\w /]{1,46}):$")
+_COLUMN = re.compile(r" +\| +|\t+")
+
+
+def _inferred_block(lines, index):
+    """Only infer a structure when adjacent lines agree."""
+    line = lines[index]
+    if _STEP.match(line):
+        items = []
+        end = index
+        while end < len(lines):
+            match = _STEP.match(lines[end])
+            if not match or int(match[1]) != len(items) + 1:
+                break
+            items.append(f"<li>{_inline(match[2])}</li>")
+            end += 1
+        if len(items) >= 2:
+            return "<ol>" + "".join(items) + "</ol>", end
+    if _LABEL.match(line):
+        fields = []
+        end = index
+        while end < len(lines) and len(fields) <= 10:
+            match = _LABEL.match(lines[end])
+            if not match or len(match[1].split()) > 4:
+                break
+            fields.append((match[1], match[2]))
+            end += 1
+        if 2 <= len(fields) <= 10 and len({key for key, _ in fields}) == len(fields):
+            return "<p>" + "<br/>".join(
+                f"<b>{escape(key)}:</b> {_inline(value)}" for key, value in fields
+            ) + "</p>", end
+    if _SECTION.match(line) and index + 1 < len(lines):
+        if _LIST_PATTERN.match(lines[index + 1]) or _STEP.match(lines[index + 1]):
+            return f"<p><b>{escape(line)}</b></p>", index + 1
+    if index + 2 < len(lines) and _COLUMN.search(line) and not line.startswith(("|", " ", "\t")):
+        headers = _COLUMN.split(line)
+        if 2 <= len(headers) <= 4 and all(re.fullmatch(r"[^\W\d_][\w /%]{0,18}", h) for h in headers):
+            rows = []
+            end = index + 1
+            while end < len(lines) and _COLUMN.search(lines[end]):
+                cells = _COLUMN.split(lines[end])
+                if len(cells) != len(headers) or any(
+                    not cell or len(cell) > 64 or re.search(r"[|\x60<>]|^[-:]+$", cell) for cell in cells
+                ):
+                    return None
+                rows.append(cells)
+                end += 1
+            if len(rows) >= 2:
+                return _table_html(headers, rows), end
+    return None
 
 
 def _render_markdown(text, streaming=False, *, allow_details=True):
@@ -371,6 +429,12 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
             blocks.append(list_block)
             continue
 
+        inferred = _inferred_block(lines, index)
+        if inferred:
+            block, index = inferred
+            blocks.append(block)
+            continue
+
         paragraph = [line]
         index += 1
         while (
@@ -378,6 +442,9 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
             and lines[index].strip()
             and not lines[index].startswith(":::details ")
             and not _is_block_start(lines, index)
+            and not _STEP.match(lines[index])
+            and not (_LABEL.match(lines[index]) and index + 1 < len(lines) and _LABEL.match(lines[index + 1]))
+            and not (_COLUMN.search(lines[index]) and index + 1 < len(lines) and _COLUMN.search(lines[index + 1]))
         ):
             paragraph.append(lines[index])
             index += 1
@@ -385,7 +452,12 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
         if _HTML_BLOCK_PATTERN.search(rendered_paragraph):
             blocks.append(rendered_paragraph)
         else:
-            blocks.append(f"<p>{rendered_paragraph}</p>")
+            block = f"<p>{rendered_paragraph}</p>"
+            # Suppress consecutive duplicated prose. Preserve quotations and code.
+            if (blocks and blocks[-1] == block and len(rendered_paragraph) >= 120
+                    and "<" not in rendered_paragraph):
+                continue
+            blocks.append(block)
 
     return "".join(blocks)
 

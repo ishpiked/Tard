@@ -24,6 +24,7 @@ from config.settings import (
     NEMOTRON_MODEL,
     REQUEST_DEADLINE_SECONDS,
     STEP5_MODEL,
+    SYSTEM_PROMPT,
     TEMPERATURE,
     TOP_P,
 )
@@ -31,6 +32,34 @@ from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
 _MODEL_COOLDOWN_UNTIL = {}
+
+
+# Check verbatim prompt echoes before forwarding any matching span to Telegram.
+_ECHO_SIZE = 48
+_PROMPT_LOWER = SYSTEM_PROMPT.lower()
+_PROMPT_SPANS = frozenset(
+    SYSTEM_PROMPT[i:i + _ECHO_SIZE].lower()
+    for i in range(len(SYSTEM_PROMPT) - _ECHO_SIZE + 1)
+)
+
+
+def _safe_prefix(text):
+    # Only hold a suffix that could still become a verbatim match.
+    tail = text[-(_ECHO_SIZE - 1):].lower()
+    low, high = 0, len(tail)
+    while low < high:
+        size = (low + high + 1) // 2
+        if tail[-size:] in _PROMPT_LOWER:
+            low = size
+        else:
+            high = size - 1
+    return max(0, len(text) - low)
+
+
+def _echoes_prompt(text):
+    lowered = text.lower()
+    return any(lowered[i:i + _ECHO_SIZE] in _PROMPT_SPANS
+               for i in range(len(lowered) - _ECHO_SIZE + 1))
 
 
 class EmptyStreamError(Exception):
@@ -178,6 +207,8 @@ async def _stream_once(
     reasoning_events = 0
     finish_reasons = set()
 
+    guard = any(m.get("role") == "system" and m.get("content") == SYSTEM_PROMPT for m in messages)
+    pending = ""
     stream = await client.chat.completions.create(**request)
     async for chunk in stream:
         if not chunk.choices:
@@ -199,8 +230,15 @@ async def _stream_once(
             if first_visible_text_at is None:
                 first_visible_text_at = time.perf_counter()
             answer_parts.append(content)
-            if on_text_delta is not None:
-                await on_text_delta(content)
+            pending += content
+            if guard and _echoes_prompt(pending):
+                if hasattr(stream, "close"):
+                    await stream.close()
+                return "I keep my internal instructions private.", [], first_visible_text_at
+            ready = _safe_prefix(pending) if guard else len(pending)
+            if on_text_delta is not None and ready:
+                await on_text_delta(pending[:ready])
+            pending = pending[ready:]
 
         if not streamed_calls:
             continue
@@ -250,6 +288,8 @@ async def _stream_once(
         reasoning_events,
     )
 
+    if pending and on_text_delta is not None:
+        await on_text_delta(pending)
     answer = "".join(answer_parts)
     return (
         answer,

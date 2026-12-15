@@ -176,6 +176,31 @@ quiet unless addressed. Guest Mode has no access to general chat history; it
 uses only context Telegram supplies with the guest update, such as a reply or
 quote.
 
+## Conversation and privacy
+
+For native Reply With Quote, Tard sends the current request, Telegram's
+selected excerpt and the available parent text as separate fields. The
+selection is the default subject unless the user asks about the whole
+message. A missing parent stays unknown. Typed blockquotes do not count
+as selections. Quote metadata alone cannot trigger a web lookup.
+
+For an addressed group request, up to eight recent human text snippets
+from the same topic can accompany the request to the model provider.
+Each snippet is limited to 320 characters. The in-memory buffer holds at
+most 64 entries per chat for ten minutes. It skips commands, protected
+messages and bot senders. Inform group members before enabling wider
+message access. Telegram [Privacy Mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
+determines which messages are available. Tard cannot fetch prior group
+history. An authorized /reset also clears the active topic's snippets.
+
+In private chats, relevant requests about a user's own bio or personal
+recommendations can include up to 512 characters of Telegram bio with
+the model request. Raw bio and ambient group context are excluded from
+stored request history. Generated answers and explicitly selected quotes
+may still contain information from the conversation. Bio retrieval is
+disabled in groups and Guest Mode. Profile photo lookups use the largest
+available size within the configured limit.
+
 ## Rich formatting
 
 The assistant chooses formatting from the response structure rather than
@@ -185,6 +210,10 @@ answers can use headings, and useful comparisons can use compact tables.
 Optional details may be collapsed. Code, concise quotations, meaningful
 equations, known links, and exact timestamps use their corresponding rich
 formats.
+
+The renderer can also infer sequential Step labels, bullet lists, short
+field labels and consistently separated comparison rows from plain text.
+These rules apply to previews and final answers. Fenced code is preserved.
 
 The sender validates rich HTML before calling Telegram. Unsupported tags and
 unsafe attributes are rejected; buttons and media embeds are not generated.

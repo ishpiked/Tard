@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 _PROFILE_PHOTO_TARGET = (
     r"(?:"
-    r"profile\s*(?:photo|picture|avatar)"
+    r"pfp|(?:my|their|his|her) dp|display picture|profile\s*(?:photo|picture|avatar)"
     r"|(?:my|our|his|her|their|your|replied[- ]to)"
     r"\s+(?:profile\s*)?(?:photo|picture|avatar)"
     r"|(?:photo|picture|avatar)\s+(?:of|for)\s+"
@@ -23,7 +23,7 @@ _PROFILE_PHOTO_ACTION = (
     r"(?:"
     r"what|who|which|where|how|why|describe|analyze|inspect|look|see|"
     r"check|tell|identify|explain|read|compare|show|open|view|find|"
-    r"retrieve|fetch|download|use|can|could|would|please"
+    r"retrieve|fetch|download|use|rate|review|critique|roast|caption|match|improve|suggest|can|could|would|please"
     r")"
 )
 _PROFILE_PHOTO_REQUEST = re.compile(
@@ -33,7 +33,7 @@ _PROFILE_PHOTO_REQUEST = re.compile(
     rf"\b{_PROFILE_PHOTO_TARGET}\b[^.!?]*"
     rf"\b(?:what|who|which|where|describe|analyze|inspect|look|see|"
     rf"check|tell|identify|explain|read|compare|show|open|view|find|"
-    rf"retrieve|fetch|download|use|please)\b",
+    rf"retrieve|fetch|download|use|rate|review|critique|roast|caption|match|improve|suggest|please)\b",
     re.IGNORECASE,
 )
 
@@ -62,9 +62,44 @@ PROFILE_PHOTO_TOOL = {
 
 
 def profile_photo_requested(text):
-    return isinstance(text, str) and bool(
-        _PROFILE_PHOTO_REQUEST.search(text)
-    )
+    if not isinstance(text, str) or re.search(
+        r"\b(?:how (?:can|do) i (?:change|set|remove|hide)|(?:don't|do not|never) (?:access|use|read|check|look))\b",
+        text, re.I,
+    ):
+        return False
+    return bool(_PROFILE_PHOTO_REQUEST.search(text) or re.fullmatch(
+        r"\s*(?:my |their |his |her )?(?:pfp|dp|avatar|profile picture)\s*\?+\s*", text, re.I
+    ))
+
+
+def photo_followup(request, prior_messages):
+    if not prior_messages or not re.search(
+        r"\b(?:crop|framing|background|lighting|contrast|colou?rs?|expression|outfit|"
+        r"what (?:else|is|do you see) in (?:it|that)|zoom in)\b", request, re.I
+    ) or re.search(r"\b(?:don't|do not|never|without)\b", request, re.I):
+        return False
+    previous = next((m["content"] for m in reversed(prior_messages) if m["role"] == "user"), "")
+    return profile_photo_requested(previous.split(":\n")[-1])
+
+
+async def relevant_bio(update, context, request):
+    chat = getattr(update, "effective_chat", None)
+    user = update.effective_user
+    if (update.guest_message is not None or getattr(chat, "type", None) != "private"
+            or user is None or chat.id != user.id or not hasattr(context.bot, "get_chat")):
+        return None
+    if not re.search(
+        r"\b(?:my (?:telegram )?(?:bio|profile(?! (?:photo|picture|image|avatar))|interests|background)|about me|"
+        r"based on (?:me|what you know)|personalize (?:it|this)|tailor (?:it|this) to me)\b",
+        request, re.I,
+    ) or re.search(r"\b(?:don't|do not|ignore|without|never)\b", request, re.I):
+        return None
+    try:
+        details = await asyncio.wait_for(context.bot.get_chat(chat_id=chat.id), 1.5)
+    except (TelegramError, asyncio.TimeoutError):
+        return None
+    bio = getattr(details, "bio", None)
+    return bio.strip()[:512] if isinstance(bio, str) else None
 
 
 async def _profile_image_part(user_id, context):
@@ -76,11 +111,13 @@ async def _profile_image_part(user_id, context):
         if not photos.photos or not photos.photos[0]:
             return None
 
-        photo = photos.photos[0][0]
-        if photo.file_size and photo.file_size > MAX_PROFILE_PHOTO_BYTES:
+        candidates = [photo for photo in photos.photos[0]
+                      if (getattr(photo, "file_size", None) or 0) <= MAX_PROFILE_PHOTO_BYTES]
+        if not candidates:
             logger.warning("Telegram profile image exceeds the size limit.")
             return None
 
+        photo = max(candidates, key=lambda item: getattr(item, "width", 0) * getattr(item, "height", 0))
         file = await context.bot.get_file(photo.file_id)
         image_bytes = await file.download_as_bytearray()
     except TelegramError as error:
@@ -90,7 +127,7 @@ async def _profile_image_part(user_id, context):
         )
         return None
 
-    if len(image_bytes) > MAX_PROFILE_PHOTO_BYTES:
+    if not image_bytes or len(image_bytes) > MAX_PROFILE_PHOTO_BYTES:
         logger.warning("Telegram profile image exceeds the size limit.")
         return None
 
@@ -112,8 +149,8 @@ def _profile_target(target, update, context):
     user = getattr(replied, "from_user", None)
     if user is None:
         external = getattr(message, "external_reply", None)
-        user = getattr(external, "sender_user", None)
-    if user is None or user.id in {
+        user = getattr(external, "sender_user", None) or getattr(getattr(external, "origin", None), "sender_user", None)
+    if user is None or getattr(user, "is_bot", False) or user.id in {
         getattr(update.effective_user, "id", None),
         getattr(context.bot, "id", None),
     }:
@@ -141,6 +178,16 @@ async def execute_profile_photo_tool(tool_call, update, context):
             "content": "The requested profile photo could not be identified.",
         }
 
+    message = update.effective_message or update.guest_message
+    request = getattr(message, "text", None) or getattr(message, "caption", "") or ""
+    if target == "requester" and re.search(r"\b(?:their|his|her) (?:pfp|dp|avatar|photo|picture|profile)\b", request, re.I) and not re.search(
+        r"\b(?:my|mine|both)\b", request, re.I
+    ):
+        return {"content": "The request concerns the replied-to person's photo only."}
+    if target == "replied_to" and not re.search(
+        r"\b(?:their|his|her|them|him|this person|replied[ -]to|both)\b", request, re.I
+    ):
+        return {"content": "No request to access the other person's photo."}
     user, label = _profile_target(target, update, context)
     if user is None:
         return {

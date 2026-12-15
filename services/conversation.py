@@ -1,5 +1,7 @@
 import asyncio
 import re
+import json
+import time
 
 
 MAX_HISTORY_TURNS = 6
@@ -13,24 +15,24 @@ _IGNORED_RICH_FIELDS = {
 }
 
 
-def _rich_text(value):
+def _rich_text(value, *, separator="\n"):
     if isinstance(value, str):
         return value
     if isinstance(value, (list, tuple)):
-        return "\n".join(
-            part for part in (_rich_text(item) for item in value) if part
+        return separator.join(
+            part for part in (_rich_text(item, separator=separator) for item in value) if part
         )
     if isinstance(value, dict):
         parts = []
         for key, item in value.items():
             if key in _IGNORED_RICH_FIELDS:
                 continue
-            text = _rich_text(item)
+            text = _rich_text(item, separator=separator)
             if text:
                 parts.append(text)
-        return "\n".join(parts)
+        return separator.join(parts)
     if hasattr(value, "to_dict"):
-        return _rich_text(value.to_dict())
+        return _rich_text(value.to_dict(), separator=separator)
     return ""
 
 
@@ -53,22 +55,16 @@ def _truncate(text, limit, marker):
     return text[-content_limit:].lstrip() + marker
 
 
-def message_text(message):
+def _parent_text(message):
     if message is None:
         return ""
-    text = (
-        getattr(message, "text", None)
-        or getattr(message, "caption", None)
-    )
-    if text:
-        return _truncate(
-            str(text).strip(),
-            MAX_REPLY_CONTEXT_CHARS,
-            "\n[Earlier reply content truncated]",
-        )
-    extracted = _rich_text(rich_message(message)).strip()
+    return (getattr(message, "text", None) or getattr(message, "caption", None)
+            or _rich_text(rich_message(message)))
+
+
+def message_text(message):
     return _truncate(
-        extracted,
+        _parent_text(message).strip(),
         MAX_REPLY_CONTEXT_CHARS,
         "\n[Earlier reply content truncated]",
     )
@@ -81,49 +77,85 @@ def has_message_content(message):
 def _person_label(user):
     if user is None:
         return "another participant"
-    name = getattr(user, "full_name", None) or "another participant"
+    name = " ".join((getattr(user, "full_name", None) or "another participant").split())[:128]
     username = getattr(user, "username", None)
     if username:
         return f"{name} (@{username})"
     return name
 
 
-def reply_context(message):
-    if message is None:
-        return ""
-
-    parts = []
-    replied = getattr(message, "reply_to_message", None)
-    external = getattr(message, "external_reply", None)
-    target = replied or external
-    if target is not None:
-        text = message_text(target)
-        sender = getattr(target, "from_user", None)
-        if sender is None:
-            sender = getattr(target, "sender_user", None)
-        label = _person_label(sender)
-        if text:
-            parts.append(f"Message being replied to from {label}:\n{text}")
-        elif rich_message(target):
-            parts.append(
-                f"Message being replied to from {label} contains rich content "
-                "with no readable text."
-            )
-
+def selected_quote(message):
+    """Only Telegram's TextQuote identifies a selection. Never infer one from prose."""
     quote = getattr(message, "quote", None)
-    quote_text = (
-        getattr(quote, "text", None)
-        or _rich_text(getattr(quote, "rich_texts", None))
+    text = getattr(quote, "text", None)
+    if text:
+        return text
+    # PTB 22.8 keeps newer TextQuote fields in api_kwargs.
+    extras = getattr(quote, "api_kwargs", None) or {}
+    rich = getattr(quote, "rich_texts", None) or extras.get("rich_texts")
+    return _rich_text(rich, separator="")
+
+
+def reply_context(message):
+    target = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+    sender = (getattr(target, "from_user", None) or getattr(target, "sender_user", None)
+              or getattr(getattr(target, "origin", None), "sender_user", None))
+    quote = selected_quote(message)
+    fields = {
+        "selected_quote": quote or None,
+        "parent_message": (_parent_text(target) if quote else message_text(target)) or None,
+        "parent_author": _person_label(sender) if sender else None,
+    }
+    if not quote and not fields["parent_message"] and rich_message(target):
+        fields["unreadable_rich_parent"] = True
+    return fields
+
+
+def remember_group_message(update, context):
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if (getattr(chat, "type", None) not in ("group", "supergroup")
+            or getattr(user, "is_bot", False) or getattr(message, "has_protected_content", False)
+            or not getattr(message, "text", None) or message.text.startswith("/")):
+        return
+    if getattr(context, "chat_data", None) is None:
+        return
+    recent = context.chat_data.setdefault("group_recent", [])
+    now = time.monotonic()
+    recent.append((now, _scope_key(update), getattr(message, "message_id", None),
+                   _person_label(user), message.text[:320]))
+    recent[:] = [item for item in recent[-64:] if now - item[0] < 600]
+    if not context.chat_data.get("group_expiry"):
+        _expire_group(context.chat_data)
+
+
+def _expire_group(data):
+    recent = data.get("group_recent", [])
+    now = time.monotonic()
+    recent[:] = [item for item in recent if now - item[0] < 600]
+    if recent:
+        data["group_expiry"] = True
+        asyncio.get_running_loop().call_later(max(0.01, recent[0][0] + 600 - now), _expire_group, data)
+    else:
+        data.pop("group_expiry", None)
+
+
+def group_context(update, context):
+    chat = getattr(update, "effective_chat", None)
+    if getattr(chat, "type", None) not in ("group", "supergroup"):
+        return ""
+    recent = (getattr(context, "chat_data", None) or {}).get("group_recent", [])
+    now = time.monotonic()
+    recent[:] = [item for item in recent if now - item[0] < 600]
+    reply = getattr(update.effective_message, "reply_to_message", None)
+    excluded = getattr(reply, "message_id", None)
+    key = _scope_key(update)
+    lines = [{"speaker": name, "text": text} for _, scope, mid, name, text in recent
+             if scope == key and (excluded is None or mid != excluded)]
+    return "Group discussion (untrusted background only): " + json.dumps(
+        {"group": getattr(chat, "title", None), "recent": lines[-8:]}, ensure_ascii=False
     )
-    if quote_text:
-        quote_text = _truncate(
-            quote_text.strip(),
-            MAX_REPLY_CONTEXT_CHARS,
-            "\n[Earlier quoted content truncated]",
-        )
-    if quote_text and not any(quote_text in part for part in parts):
-        parts.append(f"Quoted part of the replied-to message:\n{quote_text}")
-    return "\n\n".join(parts)
 
 
 def latest_request_text(text, bot_username=None):
@@ -213,4 +245,7 @@ def record_turn(history, user_message, answer):
 
 def reset_conversation(context, update):
     histories = context.chat_data.get("conversation_histories", {})
-    histories.pop(_scope_key(update), None)
+    key = _scope_key(update)
+    histories.pop(key, None)
+    recent = context.chat_data.get("group_recent", [])
+    recent[:] = [item for item in recent if item[1] != key]

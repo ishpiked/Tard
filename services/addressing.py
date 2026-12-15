@@ -2,9 +2,14 @@ import re
 
 from telegram import Update
 from telegram.constants import ChatType
-from telegram.ext import ContextTypes
+from telegram.ext import ContextTypes, filters
 
 from services.conversation import has_message_content
+
+
+class QuotedCaption(filters.MessageFilter):
+    def filter(self, message):
+        return bool(message.caption and message.quote)
 
 
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -28,18 +33,19 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_username = context.bot.username
     if not bot_username:
         bot_username = (await context.bot.get_me()).username
-    if not bot_username or not message.text:
+    current = message.text or getattr(message, "caption", None)
+    if not bot_username or not current:
         return False
 
     username = re.escape(bot_username)
     mention = re.search(
         rf"(?<![\w@])@{username}(?!\w)",
-        message.text,
+        current,
         re.IGNORECASE,
     )
     command_mention = re.search(
         rf"(?<!\w)/[A-Za-z0-9_]+@{username}(?!\w)",
-        message.text,
+        current,
         re.IGNORECASE,
     )
     return mention is not None or command_mention is not None

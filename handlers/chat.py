@@ -14,6 +14,7 @@ from services.conversation import (
     conversation_lock,
     history_messages,
     record_turn,
+    remember_group_message,
 )
 from services.messaging import (
     RichMessageDraft,
@@ -23,6 +24,7 @@ from services.messaging import (
 from services.model import generate_answer, log_generation_error
 from services.profile import (
     execute_profile_photo_tool,
+    photo_followup,
     profile_photo_requested,
 )
 from services.search import (
@@ -32,7 +34,7 @@ from services.search import (
     resolve_search_citations,
     search_failure_message,
 )
-from services.user import user_message
+from services.user import history_request, user_message
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +65,10 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.guest_message is not None:
         return
     if not await is_addressed(update, context):
+        remember_group_message(update, context)
         return
 
+    current_text = update.message.text or update.message.caption or ""
     chat_started = time.perf_counter()
     lock = conversation_lock(context, update)
     async with lock:
@@ -74,7 +78,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message_context = await user_message(
                 update,
                 context,
-                update.message.text,
+                current_text,
             )
             history = conversation_history(context, update)
             prior_messages = history_messages(history)
@@ -118,8 +122,12 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             search_client = context.application.bot_data.get(
                 "search_client"
             )
-            search_request = build_search_request(
-                update.message.text,
+            photo_needed = profile_photo_requested(current_text) or (
+                update.effective_chat.type == ChatType.PRIVATE
+                and photo_followup(current_text, prior_messages)
+            )
+            search_request = None if photo_needed else build_search_request(
+                current_text,
                 prior_messages,
             )
             search_outcome = None
@@ -196,7 +204,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             try:
                 tool_handler = None
-                if profile_photo_requested(update.message.text):
+                if photo_needed:
                     tool_handler = lambda call: execute_profile_photo_tool(
                         call,
                         update,
@@ -279,4 +287,4 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        record_turn(history, message_context, answer)
+        record_turn(history, history_request(update, context, current_text), answer)

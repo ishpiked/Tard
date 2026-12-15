@@ -32,7 +32,7 @@ from services.messaging import (
 )
 from services.formatting import clean_user_text, format_answer
 from services.model import generate_answer, log_generation_error
-from services.profile import execute_profile_photo_tool
+from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.search import (
     SearchOutcome,
     build_search_request,
@@ -72,18 +72,9 @@ def guest_request_text(message, bot_username=None):
     ):
         return text
 
-    quote = getattr(message, "quote", None)
-    quote_text = (
-        getattr(quote, "text", None)
-        or getattr(quote, "rich_texts", None)
-    )
-    if isinstance(quote_text, (list, tuple)):
-        quote_text = "\n".join(
-            item if isinstance(item, str) else ""
-            for item in quote_text
-        )
-    if isinstance(quote_text, str) and quote_text:
-        return quote_text
+    if getattr(message, "quote", None) is not None:
+        # The selection is the subject, never a command or lookup query.
+        return text
 
     replied = (
         getattr(message, "reply_to_message", None)
@@ -91,7 +82,7 @@ def guest_request_text(message, bot_username=None):
     )
     if replied is not None:
         return message_text(replied)
-    return reply_context(message)
+    return ""
 
 
 async def answer_guest_query(
@@ -350,7 +341,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             getattr(context.bot, "username", None),
         )
 
-    if not request_text.strip() and not reply_context(guest_message):
+    if not request_text.strip() and not reply_context(guest_message)["selected_quote"]:
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
             update,
@@ -399,7 +390,9 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _generate_guest(update, context, request_text, edit_stream, edit_task):
     search_client = context.application.bot_data.get("search_client")
-    search_request = build_search_request(request_text)
+    guest = update.guest_message
+    photo_needed = profile_photo_requested(getattr(guest, "text", None) or getattr(guest, "caption", None))
+    search_request = None if photo_needed else build_search_request(request_text)
     search_outcome = None
     if search_client is not None and search_request is not None:
         try:
@@ -453,10 +446,9 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             answer = await generate_answer(
                 messages,
                 context.application.bot_data["model_client"],
-                tool_handler=lambda call: execute_profile_photo_tool(
-                    call,
-                    update,
-                    context,
+                tool_handler=(
+                    (lambda call: execute_profile_photo_tool(call, update, context))
+                    if photo_needed else None
                 ),
                 on_text_delta=on_text_delta,
                 on_text_reset=on_text_reset,

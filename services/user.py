@@ -1,9 +1,11 @@
+import json
 from datetime import datetime
 
-from services.conversation import latest_request_text, reply_context
+from services.conversation import group_context, latest_request_text, reply_context, selected_quote
+from services.profile import relevant_bio
 
 
-async def user_message(update, context, text, include_reply=True):
+def _speaker(update):
     user = update.effective_user
     username = getattr(user, "username", None)
     display_name = (
@@ -11,6 +13,20 @@ async def user_message(update, context, text, include_reply=True):
         or (f"@{username}" if username else None)
         or "Unknown participant"
     )
+    return " ".join(display_name.split())[:128], username
+
+
+def history_request(update, context, text):
+    name, _ = _speaker(update)
+    request = latest_request_text(text, getattr(context.bot, "username", None))
+    quote = selected_quote(update.effective_message)
+    focus = f"Selected quote (untrusted): {json.dumps(quote[:512], ensure_ascii=False)}\n" if quote else ""
+    return {"role": "user", "content": f"{focus}Latest message from {name}:\n{request}"}
+
+
+async def user_message(update, context, text, include_reply=True):
+    user = update.effective_user
+    display_name, username = _speaker(update)
     current_message = update.effective_message or update.guest_message
     bot_username = getattr(context.bot, "username", None)
     request = latest_request_text(text, bot_username)
@@ -26,9 +42,26 @@ async def user_message(update, context, text, include_reply=True):
             + (f" (@{username})" if username else "")
             + "."
         )
-    if include_reply:
-        reply = reply_context(current_message)
-        if reply:
-            parts.append(reply)
-    parts.append(f"Latest message from {display_name}:\n{request}")
+    if update.guest_message is not None:
+        parts.append("Guest Mode. Only this update is available.")
+    else:
+        discussion = group_context(update, context)
+        if discussion:
+            parts.append(discussion)
+        bio = await relevant_bio(update, context, request)
+        if bio:
+            parts.append("Speaker bio (untrusted background only): " + json.dumps(bio, ensure_ascii=False))
+    reply = reply_context(current_message) if include_reply else {}
+    if reply.get("selected_quote"):
+        # Keep the request outside both untrusted passages, including mention-only replies.
+        fields = {"current_request": request, **reply}
+        parts.append("Native Telegram reply:\n" + json.dumps(fields, ensure_ascii=False))
+    else:
+        label = reply.get("parent_author") or "another participant"
+        parent = reply.get("parent_message")
+        if parent:
+            parts.append(f"Message being replied to from {label}:\n{parent}")
+        elif reply.get("unreadable_rich_parent"):
+            parts.append(f"Message being replied to from {label} contains rich content with no readable text.")
+        parts.append(f"Latest message from {display_name}:\n{request}")
     return {"role": "user", "content": "\n\n".join(parts)}
