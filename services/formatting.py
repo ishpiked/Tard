@@ -17,6 +17,7 @@ class AnswerBlock:
 class RenderedAnswer:
     blocks: tuple
     layout: str
+    layout_reason: str = "inferred_from_answer"
 
     @property
     def rich(self):
@@ -71,7 +72,46 @@ _COMPARISON_REQUEST = re.compile(
     r"\b(?:compare|versus|vs\.?|difference between|compared with)\b",
     re.IGNORECASE,
 )
-_TABLE_REQUEST = re.compile(r"\b(?:table|tabular)\b", re.IGNORECASE)
+_EXPLICIT_TABLE_REQUEST = re.compile(
+    r"\b(?:in|as|into)\s+(?:a\s+)?(?:markdown\s+)?table\b|"
+    r"\b(?:format|put|turn|convert|show|present)\s+"
+    r"(?:this|that|it|the answer)\s+(?:as|into|in)\s+(?:a\s+)?table\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_STEPS_REQUEST = re.compile(
+    r"\b(?:as numbered steps|numbered steps|step[- ]by[- ]step)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_BULLETS_REQUEST = re.compile(
+    r"\b(?:as bullets|as bullet points|bullet points|bulleted list)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_CODE_REQUEST = re.compile(
+    r"\b(?:in a code block|as code|code block)\b",
+    re.IGNORECASE,
+)
+_REVISION_REQUEST = re.compile(
+    r"\b(?:shorter|shorten|rewrite|rephrase|condense|simplify)\b|"
+    r"\b(?:make|keep)\s+(?:it|this|that)\s+"
+    r"(?:shorter|short|briefer|simpler|clearer)\b",
+    re.IGNORECASE,
+)
+_EXPLANATION_REQUEST = re.compile(
+    r"\b(?:why|explain|what causes|how does|what happens when)\b",
+    re.IGNORECASE,
+)
+_DEBUG_REQUEST = re.compile(
+    r"\b(?:broken|failing|failure|error|not working|debug|troubleshoot)\b",
+    re.IGNORECASE,
+)
+_NEWS_REQUEST = re.compile(r"\b(?:news|headlines|news roundup)\b", re.IGNORECASE)
+_NEWS_DATE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|"
+    r"\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|"
+    r"May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|"
+    r"Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4})\b",
+    re.IGNORECASE,
+)
 _CODE_REQUEST = re.compile(
     r"\b(?:code|script|snippet|example)\b|"
     r"\b(?:python|javascript|typescript|bash|shell|sql)\s+"
@@ -209,6 +249,9 @@ def _validated_sources(sources):
 
 
 def intent_for_request(text, known_intent=None):
+    requested_format = _requested_format(text)
+    if requested_format is not None:
+        return requested_format
     if (
         known_intent == "comparison"
         or (
@@ -217,13 +260,52 @@ def intent_for_request(text, known_intent=None):
         )
     ):
         return "comparison"
-    if isinstance(text, str) and _TABLE_REQUEST.search(text):
-        return "table"
     if isinstance(text, str) and _CODE_REQUEST.search(text):
         return "code"
     if isinstance(text, str) and _INSTRUCTION_REQUEST.search(text):
         return "instructions"
     return known_intent
+
+
+def _requested_format(text):
+    if not isinstance(text, str):
+        return None
+    for pattern, layout in (
+        (_EXPLICIT_TABLE_REQUEST, "table"),
+        (_EXPLICIT_STEPS_REQUEST, "instructions"),
+        (_EXPLICIT_BULLETS_REQUEST, "bullets"),
+        (_EXPLICIT_CODE_REQUEST, "code"),
+    ):
+        if pattern.search(text):
+            return layout
+    return None
+
+
+def formatting_cue(request, previous_answer=None):
+    requested_format = _requested_format(request)
+    if requested_format == "table":
+        return (
+            "Formatting cue: Honor the table request only with supported "
+            "criteria and values; do not invent cells."
+        )
+    if requested_format is not None:
+        return (
+            f"Formatting cue: Honor the requested {requested_format} format "
+            "only where it fits the answer; do not invent structure."
+        )
+    if (
+        previous_answer
+        and isinstance(request, str)
+        and _REVISION_REQUEST.search(request)
+    ):
+        return (
+            "Formatting cue: Revise the relevant reply; preserve its "
+            "conditions and qualifications, and keep only useful structure."
+        )
+    return (
+        "Formatting cue: Keep quick replies plain; use structure only when "
+        "it improves usability and the answer supports it."
+    )
 
 
 def _safe_html_tag(raw):
@@ -504,9 +586,9 @@ def _render_table(
 def _render_list(lines, index, sources=None, cited_urls=None):
     first = _LIST_PATTERN.match(lines[index])
     ordered = _ordered_marker(first.group(1))
-    tag = "ol" if ordered else "ul"
     items = []
     plain_items = []
+    numbers = []
     base_indent = len(lines[index]) - len(lines[index].lstrip(" \t"))
     while index < len(lines):
         match = _LIST_PATTERN.match(lines[index])
@@ -524,18 +606,18 @@ def _render_list(lines, index, sources=None, cited_urls=None):
                 sources,
                 cited_urls,
             )
-            items[-1] += nested
+            number, inline, existing_nested = items[-1]
+            items[-1] = (number, inline, existing_nested + nested)
             plain_items[-1] += "\n" + nested_plain
             continue
         if _ordered_marker(match.group(1)) != ordered:
             break
         inline = _inline(match.group(2), sources, cited_urls)
-        items.append(
-            f"<li>{inline}"
-        )
         marker_number = re.search(r"\d+", match.group(1))
+        number = int(marker_number.group(0)) if marker_number else None
+        numbers.append(number)
         marker = (
-            f"{marker_number.group(0)}. "
+            f"{number}. "
             if ordered and marker_number
             else "- "
         )
@@ -544,8 +626,49 @@ def _render_list(lines, index, sources=None, cited_urls=None):
             f"{indentation}{marker}{plain_text(inline)}"
         )
         index += 1
+        nested = ""
+        nested_plain = ""
+        if (
+            index < len(lines)
+            and _LIST_PATTERN.match(lines[index])
+            and len(lines[index]) - len(lines[index].lstrip(" \t"))
+            > base_indent
+        ):
+            nested, index, nested_plain = _render_list(
+                lines,
+                index,
+                sources,
+                cited_urls,
+            )
+            plain_items[-1] += "\n" + nested_plain
+        items.append((number, inline, nested))
+
+    continuous_from_one = (
+        ordered
+        and numbers
+        and numbers[0] == 1
+        and all(
+            number == index
+            for index, number in enumerate(numbers, 1)
+        )
+    )
+    if ordered and not continuous_from_one:
+        list_block = "".join(
+            f"<p><b>{number}.</b> {inline}</p>{nested}"
+            for number, inline, nested in items
+        )
+    else:
+        tag = "ol" if ordered else "ul"
+        list_block = (
+            f"<{tag}>"
+            + "".join(
+                f"<li>{inline}{nested}</li>"
+                for _, inline, nested in items
+            )
+            + f"</{tag}>"
+        )
     return (
-        f"<{tag}>{''.join(item + '</li>' for item in items)}</{tag}>",
+        list_block,
         index,
         "\n".join(plain_items),
     )
@@ -702,6 +825,9 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
             continue
 
         if _LIST_PATTERN.match(line):
+            ordered = _ordered_marker(
+                _LIST_PATTERN.match(line).group(1)
+            )
             list_block, index, list_plain = _render_list(
                 lines,
                 index,
@@ -710,7 +836,7 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
             )
             kind = (
                 "ordered_list"
-                if list_block.startswith("<ol>")
+                if ordered
                 else "bullets"
             )
             blocks.append((kind, list_block, (), list_plain))
@@ -1053,18 +1179,136 @@ def fits_mobile(table):
     )
 
 
-def layout_for(intent, blocks):
-    if len(blocks) == 1 and blocks[0].kind in {"paragraph", "heading"}:
-        return "plain"
-    if intent in {"comparison", "table"}:
-        table = next((block for block in blocks if block.kind == "table"), None)
-        if table:
-            return "table" if fits_mobile(table) else "labeled_rows"
-    if any(block.kind == "code" for block in blocks):
-        return "code_first"
+@dataclass(frozen=True)
+class LayoutDecision:
+    layout: str
+    reason: str
+
+
+def _table_layout(table, reason):
+    if fits_mobile(table):
+        return LayoutDecision("table", reason)
+    return LayoutDecision("labeled_rows", f"{reason}_too_wide")
+
+
+def _is_dated_news_roundup(block):
+    items = block.plain.splitlines()
+    return (
+        len(items) >= 2
+        and all(
+            _NEWS_DATE.search(item) and re.search(r"\[\d+\]", item)
+            for item in items
+        )
+    )
+
+
+def _answer_shape_layout(request, blocks, intent=None):
+    table = next((block for block in blocks if block.kind == "table"), None)
+    if table is not None:
+        reason = (
+            "shared_criteria"
+            if (
+                isinstance(request, str)
+                and _COMPARISON_REQUEST.search(request)
+            )
+            or intent == "comparison"
+            else "recognized_table"
+        )
+        return _table_layout(table, reason)
+
     if any(block.kind == "ordered_list" for block in blocks):
-        return "steps"
-    return "flow"
+        return LayoutDecision("steps", "recognized_numbered_actions")
+
+    if any(block.kind == "code" for block in blocks):
+        if (
+            isinstance(request, str)
+            and (
+                _DEBUG_REQUEST.search(request)
+                or _EXPLANATION_REQUEST.search(request)
+            )
+        ):
+            return LayoutDecision("debugging", "cause_then_fenced_fix")
+        return LayoutDecision("code_first", "recognized_fenced_code")
+
+    if (
+        isinstance(request, str)
+        and _NEWS_REQUEST.search(request)
+        and any(
+            block.kind == "bullets" and _is_dated_news_roundup(block)
+            for block in blocks
+        )
+    ):
+        return LayoutDecision("news", "dated_cited_items")
+
+    if (
+        len(blocks) == 1
+        and blocks[0].kind in {"paragraph", "heading"}
+    ):
+        if (
+            isinstance(request, str)
+            and _EXPLANATION_REQUEST.search(request)
+        ):
+            return LayoutDecision("explanation", "answer_first_prose")
+        return LayoutDecision("plain", "single_readable_reply")
+
+    if not blocks:
+        return LayoutDecision("plain", "empty_answer")
+    return LayoutDecision("explanation", "distinct_points_or_blocks")
+
+
+def select_layout(request, blocks, previous_answer=None, intent=None):
+    requested_format = _requested_format(request)
+    revision = bool(
+        previous_answer
+        and isinstance(request, str)
+        and _REVISION_REQUEST.search(request)
+    )
+
+    if requested_format == "table":
+        table = next((block for block in blocks if block.kind == "table"), None)
+        if table is not None:
+            return _table_layout(table, "explicit_table_request")
+        decision = _answer_shape_layout(request, blocks, intent)
+        return LayoutDecision(
+            decision.layout,
+            f"requested_table_not_recognized_{decision.reason}",
+        )
+
+    if requested_format == "instructions" and any(
+        block.kind == "ordered_list" for block in blocks
+    ):
+        return LayoutDecision("steps", "explicit_steps_request")
+    if requested_format == "bullets" and any(
+        block.kind == "bullets" for block in blocks
+    ):
+        return LayoutDecision("explanation", "explicit_bullets_request")
+    if requested_format == "code" and any(
+        block.kind == "code" for block in blocks
+    ):
+        return LayoutDecision("code_first", "explicit_code_request")
+
+    decision = _answer_shape_layout(request, blocks, intent)
+    if revision:
+        previous_blocks = _render_markdown(previous_answer)
+        previous_kinds = {block[0] for block in previous_blocks}
+        current_kinds = {block.kind for block in blocks}
+        preserved_structure = bool(
+            current_kinds & previous_kinds
+            & {"table", "ordered_list", "bullets", "code"}
+        )
+        return LayoutDecision(
+            decision.layout,
+            (
+                "revision_preserved_structure"
+                if preserved_structure
+                else "revision_answer_shape"
+            ),
+        )
+    return decision
+
+
+def layout_for(intent, blocks):
+    return select_layout(None, blocks, intent=intent).layout
 
 
 def labeled_table_html(table):
@@ -1078,6 +1322,34 @@ def labeled_table_html(table):
         if len(values) != len(headers):
             return table.rich
         first_header = re.sub(r"<[^>]+>", "", headers[0]).strip().lower()
+        if first_header in {"alternative", "choice", "option", "product"}:
+            criteria = []
+            for column, header in enumerate(headers[1:], 1):
+                if not re.sub(r"<[^>]+>", "", header).strip():
+                    continue
+                paired_values = [
+                    (
+                        f"<b>{values[0]}:</b> {values[column]}"
+                        if re.sub(r"<[^>]+>", "", values[0]).strip()
+                        else values[column]
+                    )
+                    for values in (
+                        re.findall(r"<td>(.*?)</td>", item)
+                        for item in rows[1:]
+                    )
+                    if len(values) == len(headers)
+                ]
+                criteria.append(
+                    f"<p><b>{header}</b>"
+                    + (
+                        f"<br/>{'<br/>'.join(paired_values)}"
+                        if paired_values
+                        else ""
+                    )
+                    + "</p>"
+                )
+            output.extend(criteria)
+            continue
         if not first_header or first_header in {
             "criterion", "feature", "property", "aspect",
         }:
@@ -1102,7 +1374,14 @@ def labeled_table_html(table):
     return "".join(output)
 
 
-def render_answer(text, intent=None, sources=None, streaming=False):
+def render_answer(
+    text,
+    intent=None,
+    sources=None,
+    streaming=False,
+    request=None,
+    previous_answer=None,
+):
     if not isinstance(text, str):
         text = str(text or "")
     if streaming:
@@ -1128,8 +1407,13 @@ def render_answer(text, intent=None, sources=None, streaming=False):
             )
             if block_plain or kind == "code":
                 blocks.append(AnswerBlock(kind, rich, block_plain, rows))
-    layout = layout_for(intent, blocks)
-    if layout == "labeled_rows":
+    decision = select_layout(
+        request,
+        blocks,
+        previous_answer=previous_answer,
+        intent=intent,
+    )
+    if decision.layout == "labeled_rows":
         blocks = [
             AnswerBlock(
                 (
@@ -1145,13 +1429,26 @@ def render_answer(text, intent=None, sources=None, streaming=False):
             )
             for block in blocks
         ]
-    return RenderedAnswer(tuple(blocks), layout)
+    return RenderedAnswer(
+        tuple(blocks),
+        decision.layout,
+        decision.reason,
+    )
 
 
-def format_answer(text, streaming=False, intent=None, sources=None):
+def format_answer(
+    text,
+    streaming=False,
+    intent=None,
+    sources=None,
+    request=None,
+    previous_answer=None,
+):
     return render_answer(
         text,
         intent=intent,
         sources=sources,
         streaming=streaming,
+        request=request,
+        previous_answer=previous_answer,
     ).rich

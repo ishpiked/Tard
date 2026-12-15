@@ -7,9 +7,9 @@ from telegram.constants import ChatAction, ChatType
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
-from config.settings import SYSTEM_PROMPT
+from config.settings import REQUEST_DEADLINE_SECONDS, SYSTEM_PROMPT
 from services.addressing import is_addressed
-from services.formatting import intent_for_request
+from services.formatting import formatting_cue
 from services.conversation import (
     conversation_history,
     conversation_lock,
@@ -87,8 +87,29 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 else []
             )
+            previous_answer = next(
+                (
+                    item["content"]
+                    for item in reversed(prior_messages)
+                    if (
+                        item.get("role") == "assistant"
+                        and isinstance(item.get("content"), str)
+                    )
+                ),
+                None,
+            )
             messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": (
+                        SYSTEM_PROMPT
+                        + "\n\n"
+                        + formatting_cue(
+                            update.message.text,
+                            previous_answer,
+                        )
+                    ),
+                },
                 *prior_messages,
                 message_context,
             ]
@@ -104,14 +125,6 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message.text,
                 prior_messages,
             )
-            format_intent = intent_for_request(
-                update.message.text,
-                (
-                    search_request.intent
-                    if search_request is not None
-                    else None
-                ),
-            )
             preview = None
             if (
                 update.guest_message is None
@@ -122,7 +135,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     message,
                     context.bot,
                     generation_started_at,
-                    intent=format_intent,
+                    request=update.message.text,
+                    previous_answer=previous_answer,
                 )
             preview_task = (
                 asyncio.create_task(preview.run())
@@ -149,9 +163,13 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             if status:
                                 await preview.set_status(status)
 
+                    loop = asyncio.get_running_loop()
                     search_outcome = await search_client.search(
                         search_request,
                         on_event=on_search_event,
+                        overall_deadline=(
+                            loop.time() + REQUEST_DEADLINE_SECONDS
+                        ),
                     )
                 except Exception as error:
                     logger.warning(
@@ -258,7 +276,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 answer,
                 context.bot,
                 sources=search_sources(search_outcome),
-                intent=format_intent,
+                request=update.message.text,
+                previous_answer=previous_answer,
             )
             logger.info(
                 "Telegram answer delivery (build_sha=%s, duration_ms=%.1f).",

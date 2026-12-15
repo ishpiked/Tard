@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -9,7 +10,7 @@ import httpx
 from openai import AsyncOpenAI
 from telegram import Bot, Message, Update
 from telegram.constants import ChatType
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 from telegram.request import BaseRequest
 from telegram.ext import CommandHandler
 
@@ -21,7 +22,7 @@ from bot import (
     command_menu,
 )
 from handlers.chat import chat
-from handlers.guest import answer_guest_query, guest_chat
+from handlers.guest import GuestEditStream, answer_guest_query, guest_chat
 from handlers.reset import reset
 from services.addressing import is_addressed
 from services.conversation import (
@@ -31,6 +32,7 @@ from services.conversation import (
 )
 from services.formatting import (
     format_answer,
+    formatting_cue,
     intent_for_request,
     render_answer,
 )
@@ -52,6 +54,7 @@ from services.model import (
     generate_answer,
 )
 from services.user import user_message
+from services.search import SearchOutcome, SearchProgress
 
 
 def objectify(value):
@@ -99,6 +102,8 @@ class CaptureRequest(BaseRequest):
         })
         if "answerGuestQuery" in url:
             result = {"inline_message_id": "guest-inline-id"}
+        elif "editMessageText" in url:
+            result = True
         else:
             result = {
                 "message_id": 41,
@@ -400,6 +405,9 @@ class FormattingTests(unittest.TestCase):
 
         continued = render_answer("3. Restart\n4. Verify")
         self.assertEqual(continued.plain, "3. Restart\n4. Verify")
+        self.assertIn("<b>3.</b>", continued.rich)
+        self.assertIn("<b>4.</b>", continued.rich)
+        self.assertNotIn("<ol>", continued.rich)
 
     def test_request_intent_guides_structure_without_inventing_content(self):
         self.assertIsNone(intent_for_request("yo"))
@@ -443,6 +451,178 @@ class FormattingTests(unittest.TestCase):
         self.assertNotIn("<pre><code", prose_code.rich)
         self.assertIn("mutable", prose_table.plain)
         self.assertIn("csv module", prose_code.plain)
+
+    def test_response_layout_uses_request_answer_and_revision_context(self):
+        table = (
+            "| Criterion | MongoDB | Supabase |\n"
+            "| --- | --- | --- |\n"
+            "| Data model | Document database | PostgreSQL and APIs |\n"
+            "| Hosting | Self-managed or hosted | Managed service |"
+        )
+        sources = {
+            "1": {
+                "url": "https://news.example.test/one",
+                "title": "First report",
+            },
+            "2": {
+                "url": "https://news.example.test/two",
+                "title": "Second report",
+            },
+        }
+        cases = (
+            ("yo", "Yo.", None, None, "plain", "single_readable_reply"),
+            ("17 * 23", "391", None, None, "plain", "single_readable_reply"),
+            (
+                "roast me",
+                "You asked for a roast with the urgency of a software patch.",
+                None,
+                None,
+                "plain",
+                "single_readable_reply",
+            ),
+            (
+                "why is my venv broken",
+                "The environment may use a different Python executable.\n\n"
+                "```bash\npython -m venv .venv\n```",
+                None,
+                None,
+                "debugging",
+                "cause_then_fenced_fix",
+            ),
+            (
+                "how do i set it up",
+                "1. Create the environment.\n2. Activate it.",
+                None,
+                None,
+                "steps",
+                "recognized_numbered_actions",
+            ),
+            (
+                "mongodb vs supabase",
+                table,
+                None,
+                None,
+                "table",
+                "shared_criteria",
+            ),
+            (
+                "mongodb vs supabase",
+                "MongoDB is document-oriented. Supabase provides a managed "
+                "PostgreSQL platform.",
+                None,
+                None,
+                "plain",
+                "single_readable_reply",
+            ),
+            (
+                "put that in a table",
+                table,
+                None,
+                None,
+                "table",
+                "explicit_table_request",
+            ),
+            (
+                "put that in a table",
+                "MongoDB stores documents, while Supabase provides hosted "
+                "PostgreSQL.",
+                None,
+                None,
+                "plain",
+                "requested_table_not_recognized_single_readable_reply",
+            ),
+            (
+                "make it shorter",
+                "Use `python -m venv .venv`.",
+                "1. Install Python.\n2. Create an environment.\n"
+                "3. Activate it.",
+                None,
+                "plain",
+                "revision_answer_shape",
+            ),
+            (
+                "news today",
+                "- **Transit service resumed**, 2026-12-15 [1]\n"
+                "- **A vote was delayed**, 2026-12-14 [2]",
+                None,
+                sources,
+                "news",
+                "dated_cited_items",
+            ),
+            (
+                "i'm having a rough day",
+                "I'm sorry. Want to tell me what happened?",
+                None,
+                None,
+                "plain",
+                "single_readable_reply",
+            ),
+        )
+
+        for request, answer, previous, answer_sources, layout, reason in cases:
+            with self.subTest(request=request, layout=layout):
+                rendered = render_answer(
+                    answer,
+                    request=request,
+                    previous_answer=previous,
+                    sources=answer_sources,
+                )
+                self.assertEqual(rendered.layout, layout)
+                self.assertEqual(rendered.layout_reason, reason)
+                self.assertTrue(is_valid_rich_html(rendered.rich))
+
+        debugging = render_answer(
+            cases[3][1],
+            request=cases[3][0],
+        )
+        self.assertLess(
+            debugging.rich.index("<p>"),
+            debugging.rich.index("<pre><code"),
+        )
+
+        table_request_prose = render_answer(
+            "The first option is flexible. The second is managed.",
+            request="put that in a table",
+        )
+        self.assertNotIn("<table>", table_request_prose.rich)
+        self.assertEqual(intent_for_request("what is a table?"), None)
+        self.assertEqual(
+            intent_for_request("compare MongoDB vs Supabase in a table"),
+            "table",
+        )
+        self.assertIn("Honor the table request", formatting_cue("put that in a table"))
+        self.assertIn(
+            "Revise the relevant reply",
+            formatting_cue("make it shorter", "A longer prior answer."),
+        )
+        self.assertIn(
+            "Keep quick replies plain",
+            formatting_cue("17 * 23"),
+        )
+
+    def test_messy_and_incomplete_output_is_not_promoted_to_structure(self):
+        messy = render_answer(
+            "Option A is cheaper. Option B is easier to manage.",
+            request="put that in a table",
+        )
+        self.assertEqual(messy.layout, "plain")
+        self.assertNotIn("<table>", messy.rich)
+
+        incomplete_table = render_answer(
+            "| Option | Cost |\n| --- | --- |\n| A | 10 |",
+            request="put that in a table",
+            streaming=True,
+        )
+        self.assertEqual(incomplete_table.layout, "plain")
+        self.assertNotIn("<table>", incomplete_table.rich)
+
+        incomplete_code = render_answer(
+            "The path may be wrong.\n\n```bash\npython -m venv .venv",
+            request="why is my venv broken",
+            streaming=True,
+        )
+        self.assertEqual(incomplete_code.layout, "explanation")
+        self.assertNotIn("<pre><code", incomplete_code.rich)
 
     def test_headings_are_bold_labels_only_in_structured_answers(self):
         structured = render_answer(
@@ -907,6 +1087,82 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         failed_history = failed_context.chat_data["conversation_histories"][(7, 12)]
         self.assertEqual(failed_history, [])
+
+    async def test_revision_cue_uses_relevant_reply_without_extra_generation(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        update = self.make_update("make it shorter")
+        previous_answer = (
+            "1. Install Python.\n"
+            "2. Create the environment.\n"
+            "3. Activate it."
+        )
+        record_turn(
+            conversation_history(context, update),
+            {"role": "user", "content": "How do I set it up?"},
+            previous_answer,
+        )
+        observed_messages = []
+
+        async def generate(messages, client, **kwargs):
+            observed_messages.extend(messages)
+            return "Run `python -m venv .venv`."
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(side_effect=generate)) as model,
+        ):
+            await chat(update, context)
+
+        self.assertEqual(model.await_count, 1)
+        self.assertIn(
+            "Formatting cue: Revise the relevant reply",
+            observed_messages[0]["content"],
+        )
+        self.assertIn(
+            previous_answer,
+            "\n".join(item["content"] for item in observed_messages),
+        )
+        self.assertEqual(
+            bot.rich_payloads[0]["parameters"]["rich_message"]["html"],
+            "<p>Run <code>python -m venv .venv</code>.</p>",
+        )
+
+    async def test_explicit_table_cue_reaches_one_model_call_and_renderer(self):
+        bot = self.SendingBot()
+        context = self.make_context(bot)
+        search_client = SimpleNamespace(search=AsyncMock())
+        context.application.bot_data["search_client"] = search_client
+        update = self.make_update("put that in a table")
+        observed_messages = []
+        answer = (
+            "| Criterion | A | B |\n"
+            "| --- | --- | --- |\n"
+            "| Cost | 10 | 20 |"
+        )
+
+        async def generate(messages, client, **kwargs):
+            observed_messages.extend(messages)
+            return answer
+
+        with (
+            patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", AsyncMock(side_effect=generate)) as model,
+        ):
+            await chat(update, context)
+
+        self.assertEqual(model.await_count, 1)
+        search_client.search.assert_not_awaited()
+        self.assertIn(
+            "Formatting cue: Honor the table request",
+            observed_messages[0]["content"],
+        )
+        self.assertIn(
+            "<table>",
+            bot.rich_payloads[0]["parameters"]["rich_message"]["html"],
+        )
 
     async def test_same_scope_requests_are_serialized(self):
         bot = self.SendingBot()
@@ -1558,6 +1814,443 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(client.payloads), 1)
 
 
+class GuestStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
+    class Transport:
+        username = "tardbot"
+
+        def __init__(
+            self,
+            answer_errors=None,
+            edit_errors=None,
+            missing_inline_id=False,
+            reject_rich=False,
+        ):
+            self.answer_errors = list(answer_errors or ())
+            self.edit_errors = list(edit_errors or ())
+            self.missing_inline_id = missing_inline_id
+            self.reject_rich = reject_rich
+            self.calls = []
+            self.visible = {}
+            self.next_id = 1
+
+        async def answer_guest_query(self, query_id, result, **kwargs):
+            article = kwargs.get("api_kwargs", {}).get("result", result)
+            content = article["input_message_content"] if isinstance(
+                article,
+                dict,
+            ) else article.input_message_content.to_dict()
+            text = content.get("message_text", "")
+            rich = content.get("rich_message", {}).get("html")
+            self.calls.append({
+                "method": "answerGuestQuery",
+                "at": time.monotonic(),
+                "query_id": query_id,
+                "text": text,
+                "rich": rich,
+                "timeouts": kwargs,
+            })
+            if self.answer_errors:
+                error = self.answer_errors.pop(0)
+                if error is not None:
+                    raise error
+            if self.missing_inline_id:
+                self.visible[f"uneditable-{self.next_id}"] = rich or text
+                self.next_id += 1
+                return SimpleNamespace(inline_message_id=None)
+            inline_id = f"guest-inline-{self.next_id}"
+            self.next_id += 1
+            self.visible[inline_id] = rich or text
+            return SimpleNamespace(inline_message_id=inline_id)
+
+        async def edit_message_text(
+            self,
+            text,
+            inline_message_id,
+            api_kwargs=None,
+            **timeouts,
+        ):
+            rich = (api_kwargs or {}).get("rich_message", {}).get("html")
+            self.calls.append({
+                "method": "editMessageText",
+                "at": time.monotonic(),
+                "inline_message_id": inline_message_id,
+                "text": text,
+                "rich": rich,
+                "timeouts": timeouts,
+            })
+            if self.edit_errors:
+                error = self.edit_errors.pop(0)
+                if error is not None:
+                    raise error
+            if rich and self.reject_rich:
+                self.reject_rich = False
+                raise BadRequest("rich edit rejected")
+            self.visible[inline_message_id] = rich or text
+            return True
+
+    def make_update_context(self, text, transport, search_client=None):
+        guest_message = SimpleNamespace(
+            text=text,
+            caption=None,
+            guest_query_id="guest-query",
+            reply_to_message=None,
+            external_reply=None,
+            quote=None,
+        )
+        update = SimpleNamespace(
+            update_id=1,
+            guest_message=guest_message,
+            effective_message=None,
+            effective_user=SimpleNamespace(
+                id=18,
+                username="alex",
+                full_name="Alex Example",
+            ),
+        )
+        bot_data = {"model_client": object()}
+        if search_client is not None:
+            bot_data["search_client"] = search_client
+        context = SimpleNamespace(
+            bot=transport,
+            chat_data={},
+            application=SimpleNamespace(bot_data=bot_data),
+        )
+        return update, context
+
+    async def run_guest(
+        self,
+        text,
+        transport,
+        generate,
+        search_client=None,
+        enabled=True,
+    ):
+        update, context = self.make_update_context(text, transport, search_client)
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", enabled),
+            patch.object(GuestEditStream, "UPDATE_INTERVAL_SECONDS", 0.001),
+            patch("handlers.guest.generate_answer", side_effect=generate),
+        ):
+            self.assertEqual(GuestEditStream.UPDATE_INTERVAL_SECONDS, 0.001)
+            await guest_chat(update, context)
+
+    async def delayed_search(self, request, on_event):
+        await on_event(SearchProgress("searching"))
+        await asyncio.sleep(0.4)
+        await on_event(SearchProgress(
+            "reviewing",
+            result_count=1,
+            domains=("sqlite.org",),
+        ))
+        await on_event(SearchProgress(
+            "reviewing",
+            result_count=1,
+            domains=("sqlite.org",),
+        ))
+        await asyncio.sleep(0.4)
+        return SearchOutcome("ok", (), request.query)
+
+    async def test_default_and_fast_streaming_are_final_only(self):
+        async def generate(*args, **kwargs):
+            return "391"
+
+        for enabled in (False, True):
+            with self.subTest(stream_enabled=enabled):
+                transport = self.Transport()
+                await self.run_guest(
+                    "17 * 23",
+                    transport,
+                    generate,
+                    enabled=enabled,
+                )
+                self.assertEqual(
+                    [call["method"] for call in transport.calls],
+                    ["answerGuestQuery"],
+                )
+                self.assertEqual(len(transport.visible), 1)
+                self.assertIn("391", next(iter(transport.visible.values())))
+
+    async def test_delayed_search_and_chunks_update_one_bubble(self):
+        async def generate(*args, **kwargs):
+            await kwargs["on_text_delta"]("A sourced ")
+            await asyncio.sleep(0.05)
+            await kwargs["on_text_delta"]("answer.")
+            return "A sourced answer."
+
+        transport = self.Transport()
+        search_calls = []
+
+        async def review_search(request, on_event):
+            search_calls.append(request.query)
+            await asyncio.sleep(0.4)
+            event = SearchProgress(
+                "reviewing",
+                result_count=1,
+                domains=("sqlite.org",),
+            )
+            await on_event(event)
+            await asyncio.sleep(0.4)
+            return SearchOutcome("ok", (), request.query)
+
+        status_updates = []
+        original_set_status = GuestEditStream.set_status
+
+        async def record_status(stream, status):
+            status_updates.append(status)
+            await original_set_status(stream, status)
+
+        with patch.object(GuestEditStream, "set_status", record_status):
+            await self.run_guest(
+                "latest Python version",
+                transport,
+                generate,
+                search_client=SimpleNamespace(search=review_search),
+            )
+        self.assertEqual(search_calls, ["latest Python version"])
+        self.assertEqual(
+            status_updates,
+            ["Reviewing results from sqlite.org."],
+        )
+        self.assertEqual(
+            [call["method"] for call in transport.calls],
+            [
+                "answerGuestQuery",
+                "editMessageText",
+                "editMessageText",
+            ],
+            transport.calls,
+        )
+        self.assertEqual(len(transport.visible), 1)
+        self.assertEqual(
+            next(iter(transport.visible.values())),
+            "<p>A sourced answer.</p>",
+        )
+        self.assertIn(
+            "Reviewing results from sqlite.org.",
+            [call["text"] for call in transport.calls],
+        )
+        edited_texts = [
+            call["text"]
+            for call in transport.calls
+            if call["method"] == "editMessageText"
+        ]
+        self.assertIn("A sourced", edited_texts)
+        self.assertEqual(edited_texts[-1], "A sourced answer.")
+        self.assertTrue(all(
+            call["timeouts"].get("read_timeout") == 5.0
+            for call in transport.calls
+        ))
+        self.assertEqual(
+            len({
+                call.get("inline_message_id")
+                or next(iter(transport.visible))
+                for call in transport.calls
+            }),
+            1,
+        )
+
+    async def test_reset_discards_old_text_and_duplicate_status_is_coalesced(self):
+        async def generate(*args, **kwargs):
+            await kwargs["on_text_delta"]("Stale answer")
+            await asyncio.sleep(0.01)
+            await kwargs["on_text_reset"]()
+            await kwargs["on_text_delta"]("Fresh answer")
+            await kwargs["on_text_delta"]("")
+            return "Fresh answer"
+
+        transport = self.Transport()
+        search_client = SimpleNamespace(search=self.delayed_search)
+        await self.run_guest(
+            "latest Python version",
+            transport,
+            generate,
+            search_client=search_client,
+        )
+        final = next(iter(transport.visible.values()))
+        self.assertIn("Fresh answer", final)
+        self.assertNotIn("Stale answer", final)
+        self.assertEqual(len(transport.visible), 1)
+        self.assertEqual(
+            sum(
+                call["text"] == "Reviewing results from sqlite.org."
+                for call in transport.calls
+            ),
+            1,
+        )
+
+    async def test_missing_id_and_ambiguous_initial_send_never_duplicate(self):
+        async def generate(*args, **kwargs):
+            return "Final answer."
+
+        for transport, error_fragment in (
+            (
+                self.Transport(missing_inline_id=True),
+                "without a usable inline message ID",
+            ),
+            (
+                self.Transport(answer_errors=[TimeoutError()]),
+                "outcome unknown",
+            ),
+        ):
+            with self.subTest(missing_id=transport.missing_inline_id):
+                with self.assertLogs(
+                    "handlers.guest",
+                    level="ERROR",
+                ) as logs:
+                    await self.run_guest(
+                        "latest Python version",
+                        transport,
+                        generate,
+                        search_client=SimpleNamespace(
+                            search=self.delayed_search
+                        ),
+                    )
+                self.assertEqual(
+                    sum(
+                        call["method"] == "answerGuestQuery"
+                        for call in transport.calls
+                    ),
+                    1,
+                )
+                self.assertTrue(any(
+                    error_fragment in line
+                    for line in logs.output
+                ))
+
+    async def test_rejected_initial_send_gets_one_final_only_reply(self):
+        async def generate(*args, **kwargs):
+            return "Final answer."
+
+        transport = self.Transport(answer_errors=[BadRequest("rejected")])
+        await self.run_guest(
+            "latest Python version",
+            transport,
+            generate,
+            search_client=SimpleNamespace(search=self.delayed_search),
+        )
+        self.assertEqual(
+            [call["method"] for call in transport.calls],
+            ["answerGuestQuery", "answerGuestQuery"],
+        )
+        self.assertEqual(len(transport.visible), 1)
+        self.assertIn("Final answer.", next(iter(transport.visible.values())))
+
+    async def test_retry_after_rich_rejection_and_final_failure(self):
+        async def generate(*args, **kwargs):
+            return "Final answer."
+
+        retried = self.Transport(answer_errors=[RetryAfter(0.01), None])
+        await self.run_guest(
+            "latest Python version",
+            retried,
+            generate,
+            search_client=SimpleNamespace(search=self.delayed_search),
+        )
+        self.assertEqual(
+            sum(
+                call["method"] == "answerGuestQuery"
+                for call in retried.calls
+            ),
+            2,
+        )
+        answer_calls = [
+            call for call in retried.calls
+            if call["method"] == "answerGuestQuery"
+        ]
+        self.assertGreaterEqual(
+            answer_calls[1]["at"] - answer_calls[0]["at"],
+            0.009,
+        )
+        self.assertEqual(len(retried.visible), 1)
+
+        rich_rejected = self.Transport(reject_rich=True)
+        await self.run_guest(
+            "latest Python version",
+            rich_rejected,
+            generate,
+            search_client=SimpleNamespace(search=self.delayed_search),
+        )
+        final_edits = [
+            call for call in rich_rejected.calls
+            if call["method"] == "editMessageText"
+        ][-2:]
+        self.assertIsNotNone(final_edits[0]["rich"])
+        self.assertIsNone(final_edits[1]["rich"])
+        self.assertEqual(
+            final_edits[0]["inline_message_id"],
+            final_edits[1]["inline_message_id"],
+        )
+        self.assertEqual(len(rich_rejected.visible), 1)
+
+        failing = self.Transport(edit_errors=[
+            BadRequest("preview rejected"),
+            BadRequest("rich final rejected"),
+            BadRequest("plain final rejected"),
+        ])
+        with self.assertLogs("handlers.guest", level="ERROR") as logs:
+            await self.run_guest(
+                "latest Python version",
+                failing,
+                generate,
+                search_client=SimpleNamespace(search=self.delayed_search),
+            )
+        self.assertTrue(any(
+            "final edit rejected" in line.lower()
+            for line in logs.output
+        ), (failing.calls, len(failing.edit_errors), logs.output))
+        self.assertEqual(len(failing.visible), 1)
+
+    async def test_incomplete_markup_is_buffered_and_final_wins(self):
+        stream = GuestEditStream(self.Transport(), request="Compare")
+        for fragment in (
+            "```python\nprint(1)",
+            "[a link](https://example.test",
+            "Read https://example.test/path",
+            "| A | B |\n| --- | --- |\n| 1 |",
+        ):
+            stream._text = fragment
+            self.assertEqual(stream._preview_text(), "")
+
+        transport = self.Transport()
+        stream = GuestEditStream(transport, "guest-inline-id")
+        stream.UPDATE_INTERVAL_SECONDS = 0.001
+        task = asyncio.create_task(stream.run())
+        await stream.set_status("Searching…")
+        await asyncio.sleep(0.01)
+        await stream.finish("Final answer.")
+        await stream.add_text("Late preview")
+        await stream.set_status("Late status")
+        self.assertTrue(await task)
+        self.assertEqual(
+            transport.calls[-1]["text"],
+            "Final answer.",
+        )
+        self.assertNotIn("Late preview", str(transport.visible))
+
+        citation_transport = self.Transport()
+        citation_stream = GuestEditStream(
+            citation_transport,
+            "guest-inline-id",
+        )
+        await citation_stream.finish(
+            "The release is current [1].",
+            sources={
+                "1": {
+                    "url": "https://docs.example.test/releases",
+                    "title": "Official release notes",
+                },
+            },
+        )
+        self.assertTrue(await citation_stream._edit_final())
+        self.assertEqual(
+            citation_transport.calls[-1]["rich"],
+            (
+                '<p>The release is current <a '
+                'href="https://docs.example.test/releases">[1]</a>.</p>'
+            ),
+        )
+
+
 class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.request = CaptureRequest()
@@ -1565,6 +2258,24 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             "99:TEST_TOKEN",
             request=self.request,
             get_updates_request=self.request,
+        )
+
+    async def test_inline_rich_edit_serializes_text_and_rich_message(self):
+        await self.bot.edit_message_text(
+            text="Final answer.",
+            inline_message_id="guest-inline-id",
+            api_kwargs={
+                "rich_message": {
+                    "html": "<p>Final answer.</p>",
+                },
+            },
+        )
+        parameters = self.request.calls[-1]["parameters"]
+        self.assertEqual(parameters["inline_message_id"], "guest-inline-id")
+        self.assertEqual(parameters["text"], "Final answer.")
+        self.assertEqual(
+            json.loads(parameters["rich_message"]),
+            {"html": "<p>Final answer.</p>"},
         )
 
     async def test_dm_and_rich_group_reply_flow_to_model_and_telegram(self):
@@ -1782,6 +2493,99 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<table>", delivered_html)
         self.assertNotIn("<b>:</b>", delivered_html)
 
+    async def test_nested_steps_keep_parent_numbering_in_rich_and_fallback(self):
+        answer = (
+            "1. Download the package\n"
+            "2. Open the installer\n"
+            "3. Choose the operating system:\n"
+            "   - Windows\n"
+            "   - Linux\n"
+            "4. Verify the installation"
+        )
+        native_message = FakeMessage("How do I set it up?")
+        with self.assertLogs("services.messaging", level="INFO") as native_logs:
+            await send_answer(
+                native_message,
+                answer,
+                self.bot,
+                request="how do i set it up",
+            )
+        native_call = next(
+            call for call in self.request.calls
+            if call["url"].endswith("/sendRichMessage")
+        )
+        native_html = json.loads(
+            native_call["parameters"]["rich_message"]
+        )["html"]
+        native_text = plain_text(native_html)
+        self.assertIn("<ul><li>Windows</li><li>Linux</li></ul>", native_html)
+        self.assertIn("4. Verify the installation", native_text)
+        self.assertIn("layout=steps", "\n".join(native_logs.output))
+        self.assertIn(
+            "final_delivery_mode=sendRichMessage",
+            "\n".join(native_logs.output),
+        )
+
+        class RejectingBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest(
+                    "Bad Request: can't parse entities: unsupported rich tag"
+                )
+
+        fallback_message = FakeMessage("How do I set it up?")
+        with self.assertLogs("services.messaging", level="INFO") as fallback_logs:
+            await send_answer(
+                fallback_message,
+                answer,
+                RejectingBot(),
+                request="how do i set it up",
+            )
+        fallback_html = fallback_message.replies[0]
+        fallback_text = plain_text(fallback_html)
+        self.assertIn("3. Choose the operating system:", fallback_text)
+        self.assertIn("\u00a0\u00a0• Windows", fallback_text)
+        self.assertIn("\u00a0\u00a0• Linux", fallback_text)
+        self.assertIn("4. Verify the installation", fallback_text)
+        self.assertIn(
+            "final_delivery_mode=sendMessage_html",
+            "\n".join(fallback_logs.output),
+        )
+
+    async def test_wide_comparison_fallback_pairs_values_by_criterion(self):
+        class RejectingBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest(
+                    "Bad Request: can't parse entities: unsupported rich tag"
+                )
+
+        answer = (
+            "| Option | Initial cost | Annual support | Availability |\n"
+            "| --- | --- | --- | --- |\n"
+            "| A | 10 | 100 | Worldwide |\n"
+            "| B | 20 | 200 | Selected regions |"
+        )
+        message = FakeMessage("Compare A and B.")
+        with self.assertLogs("services.messaging", level="INFO") as logs:
+            await send_answer(
+                message,
+                answer,
+                RejectingBot(),
+                request="compare A and B",
+            )
+
+        delivered = plain_text(message.replies[0])
+        self.assertIn("Initial cost", delivered)
+        self.assertIn("A: 10", delivered)
+        self.assertIn("B: 20", delivered)
+        self.assertIn("Annual support", delivered)
+        self.assertIn("A: 100", delivered)
+        self.assertIn("B: 200", delivered)
+        self.assertIn("Availability", delivered)
+        self.assertIn(
+            "final_delivery_mode=sendMessage_html",
+            "\n".join(logs.output),
+        )
+
     async def test_guest_update_flows_through_context_model_and_rich_payload(self):
         client = ModelTests.StreamClient([
             {"choices": [{"delta": {"content": "The answer is 42."}}]},
@@ -1825,6 +2629,10 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}):
             await guest_chat(update, context)
 
+        self.assertIn(
+            "Formatting cue: Keep quick replies plain",
+            client.payloads[0]["messages"][0]["content"],
+        )
         self.assertIn(
             "What is 6 times 7?",
             client.payloads[0]["messages"][1]["content"],
@@ -2191,8 +2999,18 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(comparison.layout, "labeled_rows")
         self.assertNotIn("<table>", comparison.rich)
-        for value in ("Option:", "Initial cost:", "Annual support cost:", "Worldwide", "Selected regions"):
-            self.assertIn(value, plain_text(comparison.rich))
+        for value in (
+            "<b>Initial cost</b>",
+            "<b>A:</b> 10",
+            "<b>B:</b> 20",
+            "<b>Annual support cost</b>",
+            "<b>A:</b> 100",
+            "<b>B:</b> 200",
+            "<b>Availability</b>",
+            "Selected regions",
+        ):
+            self.assertIn(value, comparison.rich)
+        self.assertNotIn("<b>Option:</b>", comparison.rich)
         self.assertIn("10", comparison.plain)
         self.assertIn("200", comparison.plain)
         compact_comparison = render_answer(
@@ -2565,6 +3383,53 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("api_kwargs", guest_bot.calls[0])
         self.assertIsNone(guest_bot.calls[1]["api_kwargs"])
+
+    async def test_guest_table_fallback_keeps_labeled_facts(self):
+        class GuestFallbackBot:
+            def __init__(self):
+                self.calls = []
+
+            async def answer_guest_query(
+                self,
+                guest_query_id,
+                result,
+                api_kwargs=None,
+            ):
+                self.calls.append({
+                    "result": result.to_dict(),
+                    "api_kwargs": api_kwargs,
+                })
+                if api_kwargs:
+                    raise BadRequest("rejected")
+
+        guest_bot = GuestFallbackBot()
+        answer = (
+            "| | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Hashability | Never hashable | "
+            "Only when every element is hashable |"
+        )
+        await answer_guest_query(
+            SimpleNamespace(
+                guest_message=SimpleNamespace(guest_query_id="query-id"),
+                update_id=52,
+            ),
+            SimpleNamespace(bot=guest_bot),
+            answer,
+            request="put that in a table",
+        )
+
+        self.assertEqual(len(guest_bot.calls), 2)
+        rich_html = guest_bot.calls[0]["api_kwargs"]["result"][
+            "input_message_content"
+        ]["rich_message"]["html"]
+        plain = guest_bot.calls[1]["result"]["input_message_content"][
+            "message_text"
+        ]
+        self.assertIn("<b>Hashability</b>", rich_html)
+        self.assertIn("<b>Tuple:</b>", rich_html)
+        self.assertIn("Never hashable", plain)
+        self.assertIn("Only when every element is hashable", plain)
 
     async def test_rejected_rich_answer_falls_back_once(self):
         message = FakeMessage("long answer")

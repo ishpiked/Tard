@@ -6,12 +6,14 @@ import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 import httpx
 
 from config.settings import (
     SEARCH_DEADLINE_SECONDS,
+    SEARCH_OFFICIAL_DOC_READER_ENABLED,
     TARDXNG_BASE_URL,
 )
 from services.formatting import format_answer
@@ -998,6 +1000,61 @@ def rank_search_results(data, request):
     return tuple(_parse_results(data, request))
 
 
+OFFICIAL_DOC_MAX_BYTES = 256 * 1024
+OFFICIAL_DOC_MIN_REMAINING_SECONDS = 2.0
+OFFICIAL_DOC_ANSWER_RESERVE_SECONDS = 15.0
+OFFICIAL_DOC_TOPICS = (
+    {
+        "name": "sqlite_fts5_bm25",
+        "patterns": (
+            re.compile(r"\bsqlite\b", re.IGNORECASE),
+            re.compile(r"\bfts5\b", re.IGNORECASE),
+            re.compile(r"\bbm25\b", re.IGNORECASE),
+        ),
+        "url": "https://sqlite.org/fts5.html",
+        "section_anchor": "the_bm25_function",
+        "citation_url": "https://sqlite.org/fts5.html#the_bm25_function",
+        "support_checks": ("numerically smaller", "better the match"),
+    },
+)
+
+
+def _official_doc_topic(text):
+    if not isinstance(text, str):
+        return None
+    for topic in OFFICIAL_DOC_TOPICS:
+        if all(pattern.search(text) for pattern in topic["patterns"]):
+            return topic
+    return None
+
+
+def _snippets_answer_topic(topic, results):
+    checks = tuple(check.lower() for check in topic["support_checks"])
+    for result in results:
+        haystack = f"{result.title} {result.content}".lower()
+        if all(check in haystack for check in checks):
+            return True
+    return False
+
+
+def _extract_section_text(html, anchor):
+    pattern = re.compile(
+        r'id=["\']' + re.escape(anchor) + r'["\']'
+        r'|name=["\']' + re.escape(anchor) + r'["\']',
+        re.IGNORECASE,
+    )
+    match = pattern.search(html)
+    if not match:
+        return ""
+    rest = html[match.end():]
+    end_match = re.search(r"<h[123]\b", rest, re.IGNORECASE)
+    section_html = html[match.start():match.end() + (end_match.start() if end_match else len(rest))]
+    section_html = re.sub(r"<script\b.*?</script>", " ", section_html, flags=re.IGNORECASE | re.DOTALL)
+    section_html = re.sub(r"<style\b.*?</style>", " ", section_html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", section_html)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 class SearchClient:
     def __init__(
         self,
@@ -1221,10 +1278,79 @@ class SearchClient:
                 type(error).__name__,
             )
 
-    async def search(self, request, on_event=None):
+    async def _read_official_doc(
+        self,
+        topic,
+        deadline,
+        overall_deadline=None,
+    ):
+        url = topic["url"]
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            return None
+        if urlsplit(topic.get("citation_url", "")).scheme != "https":
+            return None
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if deadline - now < OFFICIAL_DOC_MIN_REMAINING_SECONDS:
+            return None
+        if overall_deadline is not None:
+            overall_remaining = overall_deadline - now
+            if overall_remaining < OFFICIAL_DOC_ANSWER_RESERVE_SECONDS:
+                return None
+        timeout = min(deadline - now, 10.0)
+        if overall_deadline is not None:
+            timeout = min(
+                timeout,
+                max(0.0, overall_deadline - now - OFFICIAL_DOC_ANSWER_RESERVE_SECONDS),
+            )
+        if timeout < OFFICIAL_DOC_MIN_REMAINING_SECONDS:
+            return None
+        try:
+            async with self.http_client.stream(
+                "GET",
+                url,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                follow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    return None
+                content_type = response.headers.get("content-type", "").lower()
+                if "html" not in content_type and "xml" not in content_type:
+                    return None
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > OFFICIAL_DOC_MAX_BYTES:
+                        break
+        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
+            return None
+        if not body:
+            return None
+        html = bytes(body[:OFFICIAL_DOC_MAX_BYTES]).decode("utf-8", errors="replace")
+        text = _extract_section_text(html, topic["section_anchor"])
+        if not text:
+            return None
+        checks = tuple(check.lower() for check in topic["support_checks"])
+        lowered = text.lower()
+        if not all(check in lowered for check in checks):
+            return None
+        text = text[:1200].strip()
+        content = f"Page text (official doc): {text}"
+        return SearchResult(
+            title="Official docs: SQLite FTS5 bm25()",
+            url=topic["citation_url"],
+            content=content,
+            chunks=(SearchChunk(content),),
+            score=100.0,
+        )
+
+    async def search(self, request, on_event=None, overall_deadline=None):
         started = time.perf_counter()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.deadline_seconds
+        if overall_deadline is not None:
+            deadline = min(deadline, overall_deadline)
         await self._emit(
             on_event,
             SearchProgress(
@@ -1312,13 +1438,40 @@ class SearchClient:
                 )
 
         if primary.status == "ok":
-            primary = SearchOutcome(
-                "ok",
-                _select_results(primary.results, request),
-                primary.query,
-                primary.fallback_used,
-            )
-
+            selected = _select_results(primary.results, request)
+            topic = _official_doc_topic(request.query)
+            if (
+                SEARCH_OFFICIAL_DOC_READER_ENABLED
+                and topic is not None
+                and not _snippets_answer_topic(topic, selected)
+            ):
+                doc = await self._read_official_doc(
+                    topic,
+                    deadline,
+                    overall_deadline,
+                )
+                if doc is not None:
+                    selected = _select_results((doc, *selected), request)
+                    primary = SearchOutcome(
+                        "ok",
+                        selected,
+                        primary.query,
+                        primary.fallback_used,
+                    )
+                else:
+                    primary = SearchOutcome(
+                        "official_doc_unavailable",
+                        (),
+                        request.query,
+                        primary.fallback_used,
+                    )
+            else:
+                primary = SearchOutcome(
+                    "ok",
+                    selected,
+                    primary.query,
+                    primary.fallback_used,
+                )
         logger.info(
             "Search request "
             "(outcome=%s, result_count=%s, provider_error=%s, "

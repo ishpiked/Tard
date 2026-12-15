@@ -293,11 +293,18 @@ def recover_rich_blocks(text):
     return "".join(recovered)
 
 
-def _preview_rich_message(text, intent=None):
+def _preview_rich_message(
+    text,
+    intent=None,
+    request=None,
+    previous_answer=None,
+):
     rendered = render_answer(
         text,
         intent=intent,
         streaming=True,
+        request=request,
+        previous_answer=previous_answer,
     )
     if rich_block_count(rendered.blocks) > MAX_RICH_BLOCKS:
         return None
@@ -363,6 +370,9 @@ class _SendMessageHTML(HTMLParser):
             self.lists.append([tag, 0])
         elif tag == "li":
             self._break()
+            depth = max(0, len(self.lists) - 1)
+            if depth:
+                self.parts.append("&#160;" * (2 * depth))
             if self.lists and self.lists[-1][0] == "ol":
                 self.lists[-1][1] += 1
                 self.parts.append(f"{self.lists[-1][1]}. ")
@@ -477,11 +487,21 @@ class RichMessageDraft:
     UPDATE_INTERVAL_SECONDS = 0.35
     STATUS_DELAY_SECONDS = 0.35
 
-    def __init__(self, message, bot, started_at, intent=None):
+    def __init__(
+        self,
+        message,
+        bot,
+        started_at,
+        intent=None,
+        request=None,
+        previous_answer=None,
+    ):
         self.message = message
         self.bot = bot
         self.started_at = started_at
         self.intent = intent
+        self.request = request
+        self.previous_answer = previous_answer
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
         self.first_preview_sent_ms = None
         self._text = ""
@@ -654,6 +674,8 @@ class RichMessageDraft:
             rich_message = _preview_rich_message(
                 source,
                 intent=self.intent,
+                request=self.request,
+                previous_answer=self.previous_answer,
             )
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
@@ -993,16 +1015,32 @@ async def reply_answer(
     return "sendRichMessage"
 
 
-async def send_answer(message, answer, bot, sources=None, intent=None):
-    rendered = render_answer(answer, sources=sources, intent=intent)
+async def send_answer(
+    message,
+    answer,
+    bot,
+    sources=None,
+    intent=None,
+    request=None,
+    previous_answer=None,
+):
+    rendered = render_answer(
+        answer,
+        sources=sources,
+        intent=intent,
+        request=request,
+        previous_answer=previous_answer,
+    )
     layout = (
         "paragraphs"
         if rendered.layout == "plain"
         else rendered.layout
     )
     logger.info(
-        "Answer rendered (layout=%s, block_types=%s, payload_bytes=%s).",
+        "Answer rendered (layout=%s, reason=%s, block_types=%s, "
+        "payload_bytes=%s).",
         layout,
+        rendered.layout_reason,
         _block_types(rendered.blocks),
         len(rendered.rich.encode("utf-8")),
     )
