@@ -22,6 +22,9 @@ context when available, and Telegram rich messages.
   warning.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages.
+- Notices when Tard joins or a person arrives. Arrival replies are generated
+  through the normal model and rich-message pipeline. Native user mentions are
+  used for new members, and short join bursts are grouped into one reply.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
   Replied-to text, rich content, and available quote context are included;
   guest requests do not read or write regular conversation history.
@@ -184,6 +187,15 @@ The bot polls regular messages and Guest Mode messages. In groups, it stays
 quiet unless addressed. Guest Mode has no access to general chat history; it
 uses only context Telegram supplies with the guest update, such as a reply or
 quote.
+
+Group arrival events use `my_chat_member` updates. New people are detected
+from Telegram's new-member service messages and membership transitions. The
+service message path works when Tard is not an administrator; Telegram only
+delivers `chat_member` status updates when the bot is an administrator and
+that update type is enabled. Duplicate join signals are suppressed, recent
+discussion from the same forum topic may be supplied as untrusted context,
+the last few arrival replies from that topic are kept briefly to reduce
+repetition, and event replies are paced per group to keep bursts manageable.
 
 ## Conversation and privacy
 

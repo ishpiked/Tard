@@ -1930,6 +1930,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set_kwargs["language_code"], "")
         self.assertEqual(set_kwargs["scope"].type, "default")
         bot.get_my_commands.assert_awaited_once()
+        await application.bot_data["group_event_queue"].close()
         await application.bot_data["user_request_queue"].close()
 
     async def test_initialize_keeps_starting_when_menu_publish_fails(self):

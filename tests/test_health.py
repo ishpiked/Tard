@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import runtime.health as health
+from bot import ALLOWED_UPDATES
 
 
 async def _request_health(port):
@@ -49,7 +50,7 @@ class HealthTests(unittest.TestCase):
             close_loop,
             stop_signals,
         ):
-            self.assertEqual(allowed_updates, ["message", "guest_message"])
+            self.assertEqual(allowed_updates, ALLOWED_UPDATES)
             self.assertFalse(close_loop)
             self.assertEqual(
                 stop_signals,
@@ -88,7 +89,7 @@ class HealthTests(unittest.TestCase):
             health.run_polling_with_health(
                 application,
                 0,
-                ["message", "guest_message"],
+                ALLOWED_UPDATES,
             )
 
         self.assertFalse(server_details["server"].is_serving())

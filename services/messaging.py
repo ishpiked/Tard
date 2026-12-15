@@ -6,7 +6,7 @@ import time
 from html import escape
 from html.parser import HTMLParser
 
-from telegram import ReplyParameters
+from telegram import MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import clean_user_text, format_answer
@@ -192,31 +192,131 @@ def is_valid_rich_html(text):
     return True
 
 
-async def reply_plain_answer(message, text, reply_to_original=True):
-    text = plain_text(text)
+async def reply_plain_answer(
+    message,
+    text,
+    reply_to_original=True,
+    *,
+    native_mentions=None,
+):
+    if native_mentions:
+        text, mention_spans = _plain_text_and_mentions(text, native_mentions)
+    else:
+        text = plain_text(text)
+        mention_spans = []
     if not text:
         text = "I could not format a readable response. Please try again."
-    is_first_chunk = True
-    while text:
-        if len(text) <= 4000:
-            chunk, text = text, ""
+    chunks = []
+    remaining = text
+    cursor = 0
+    while remaining:
+        if len(remaining) <= 4000:
+            chunk = remaining
+            remaining = ""
         else:
-            split_at = text.rfind("\n", 0, 4000)
+            split_at = remaining.rfind("\n", 0, 4000)
             if split_at < 2000:
-                split_at = text.rfind(" ", 0, 4000)
+                split_at = remaining.rfind(" ", 0, 4000)
             if split_at < 2000:
                 split_at = 4000
-            chunk, text = text[:split_at].rstrip(), text[split_at:].lstrip()
-        if is_first_chunk and reply_to_original:
+            original = remaining
+            chunk = original[:split_at].rstrip()
+            remaining = original[split_at:].lstrip()
+        chunk_start = cursor
+        chunk_end = chunk_start + len(chunk)
+        chunks.append((chunk, chunk_start, chunk_end))
+        cursor += len(original) - len(remaining) if remaining else len(chunk)
+
+    for index, (chunk, chunk_start, chunk_end) in enumerate(chunks):
+        entities = _mention_entities(
+            text,
+            mention_spans,
+            chunk_start,
+            chunk_end,
+        )
+        if index == 0 and reply_to_original:
             await message.reply_text(
                 chunk,
                 reply_parameters=ReplyParameters(
                     message_id=message.message_id,
                 ),
+                **({"entities": entities} if entities else {}),
             )
         else:
-            await message.reply_text(chunk, do_quote=False)
-        is_first_chunk = False
+            await message.reply_text(
+                chunk,
+                do_quote=False,
+                **({"entities": entities} if entities else {}),
+            )
+
+
+def _native_mention_anchor(user_id, name):
+    return (
+        f'<a href="tg://user?id={int(user_id)}">'
+        f'{escape(str(name), quote=True)}</a>'
+    )
+
+
+def _plain_text_and_mentions(text, native_mentions):
+    marked = text
+    markers = []
+    for index, (_token, details) in enumerate((native_mentions or {}).items()):
+        user_id, name = details
+        if not user_id:
+            continue
+        anchor = _native_mention_anchor(user_id, name)
+        if anchor not in marked:
+            continue
+        start = f"\ue000TARDMENTION{index}BEGIN\ue001"
+        end = f"\ue000TARDMENTION{index}END\ue001"
+        marked = marked.replace(anchor, start + escape(str(name), quote=True) + end, 1)
+        markers.append((start, end, int(user_id), str(name)))
+
+    marked = plain_text(marked)
+    output = []
+    spans = []
+    cursor = 0
+    output_length = 0
+    for start, end, user_id, name in markers:
+        marker_start = marked.find(start, cursor)
+        marker_end = marked.find(end, marker_start + len(start)) if marker_start >= 0 else -1
+        if marker_start < 0 or marker_end < 0:
+            continue
+        prefix = marked[cursor:marker_start]
+        output.append(prefix)
+        output_length += len(prefix)
+        label = marked[marker_start + len(start):marker_end]
+        label_start = output_length
+        output.append(label)
+        output_length += len(label)
+        spans.append((label_start, output_length, user_id, name))
+        cursor = marker_end + len(end)
+    output.append(marked[cursor:])
+    return "".join(output), spans
+
+
+def _mention_entities(text, spans, chunk_start, chunk_end):
+    entities = []
+    for start, end, user_id, name in spans:
+        if not chunk_start <= start < end <= chunk_end:
+            continue
+        first_name, _, last_name = name.partition(" ")
+        if not first_name:
+            first_name = "Member"
+        offset = len(text[chunk_start:start].encode("utf-16-le")) // 2
+        length = len(text[start:end].encode("utf-16-le")) // 2
+        entities.append(MessageEntity(
+            type="text_mention",
+            offset=offset,
+            length=length,
+            user=User(
+                id=user_id,
+                first_name=first_name[:64],
+                last_name=last_name[:64] or None,
+                is_bot=False,
+            ),
+        ))
+    return entities
 
 
 def _top_level_blocks(text):
@@ -507,12 +607,18 @@ async def reply_answer(
     text,
     bot,
     reply_to_original=True,
+    native_mentions=None,
 ):
     if not is_valid_rich_html(text):
         logger.warning(
             "Rich fallback (reason=local_validation); sending plain text."
         )
-        await reply_plain_answer(message, text, reply_to_original)
+        await reply_plain_answer(
+            message,
+            text,
+            reply_to_original,
+            native_mentions=native_mentions,
+        )
         return
 
     parameters = {
@@ -534,11 +640,31 @@ async def reply_answer(
         logger.warning(
             "Rich fallback (reason=telegram_rejected); sending plain text."
         )
-        await reply_plain_answer(message, text, reply_to_original)
+        await reply_plain_answer(
+            message,
+            text,
+            reply_to_original,
+            native_mentions=native_mentions,
+        )
 
 
-async def send_answer(message, answer, bot):
+async def send_answer(
+    message,
+    answer,
+    bot,
+    *,
+    reply_to_original=True,
+    native_mentions=None,
+):
     answer = format_answer(answer)
+    for token, details in (native_mentions or {}).items():
+        user_id, name = details
+        if not user_id:
+            answer = answer.replace(token, "")
+            continue
+        anchor = _native_mention_anchor(user_id, name)
+        answer = answer.replace(token, anchor, 1)
+        answer = answer.replace(token, "")
     if not is_valid_rich_html(answer):
         answer = recover_rich_blocks(answer)
     chunks = _split_rich_answer(answer)
@@ -546,7 +672,12 @@ async def send_answer(message, answer, bot):
         logger.warning(
             "Rich fallback (reason=single_block_limit); sending plain text."
         )
-        await reply_plain_answer(message, answer)
+        await reply_plain_answer(
+            message,
+            answer,
+            reply_to_original,
+            native_mentions=native_mentions,
+        )
         return
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
@@ -555,5 +686,6 @@ async def send_answer(message, answer, bot):
             message,
             chunk,
             bot,
-            reply_to_original=index == 0,
+            reply_to_original=reply_to_original and index == 0,
+            native_mentions=native_mentions,
         )

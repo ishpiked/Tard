@@ -12,6 +12,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from telegram.ext import (
     Application,
+    ChatMemberHandler,
     CommandHandler,
     MessageHandler,
     filters,
@@ -21,6 +22,7 @@ from telegram import BotCommandScopeDefault
 from config.settings import required_env
 from handlers.chat import chat
 from handlers.guest import guest_chat
+from handlers.group import bot_added, member_status_changed, new_members
 from handlers.reset import reset
 from handlers.start import start
 from runtime.health import run_polling_with_health
@@ -28,6 +30,7 @@ from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
 from services.model import create_client
 from services.queue import UserRequestQueue
+from services.events import GroupEventQueue
 from services.search import create_search_client
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,12 @@ logger = logging.getLogger(__name__)
 MAX_CONCURRENT_UPDATES = 64
 MAX_CONCURRENT_REQUESTS = 16
 USER_REQUEST_INTERVAL_SECONDS = 5.0
+ALLOWED_UPDATES = [
+    "message",
+    "guest_message",
+    "my_chat_member",
+    "chat_member",
+]
 
 
 COMMANDS = (
@@ -118,6 +127,9 @@ async def _initialize(application):
         interval_seconds=USER_REQUEST_INTERVAL_SECONDS,
         max_concurrent=MAX_CONCURRENT_REQUESTS,
     )
+    application.bot_data["group_event_queue"] = GroupEventQueue(
+        application.bot_data["user_request_queue"],
+    )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
     default_scope = BotCommandScopeDefault()
@@ -163,6 +175,9 @@ async def _initialize(application):
 
 
 async def _shutdown(application):
+    group_event_queue = application.bot_data.pop("group_event_queue", None)
+    if group_event_queue is not None:
+        await group_event_queue.close()
     request_queue = application.bot_data.pop("user_request_queue", None)
     if request_queue is not None:
         await request_queue.close()
@@ -176,6 +191,9 @@ async def _shutdown(application):
 
 
 async def _stop_request_queue(application):
+    group_event_queue = application.bot_data.get("group_event_queue")
+    if group_event_queue is not None:
+        await group_event_queue.close()
     request_queue = application.bot_data.get("user_request_queue")
     if request_queue is not None:
         await request_queue.close()
@@ -198,6 +216,18 @@ def build_application(bot_token):
             guest_chat,
         )
     )
+    app.add_handler(ChatMemberHandler(
+        bot_added,
+        chat_member_types=ChatMemberHandler.MY_CHAT_MEMBER,
+    ))
+    app.add_handler(ChatMemberHandler(
+        member_status_changed,
+        chat_member_types=ChatMemberHandler.CHAT_MEMBER,
+    ))
+    app.add_handler(MessageHandler(
+        filters.StatusUpdate.NEW_CHAT_MEMBERS,
+        new_members,
+    ))
     for command, handler, _ in COMMANDS:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(
@@ -239,14 +269,14 @@ def main():
     logger.info("Starting bot.")
     if port is None:
         app.run_polling(
-            allowed_updates=["message", "guest_message"],
+            allowed_updates=ALLOWED_UPDATES,
             stop_signals=(signal.SIGINT, signal.SIGTERM),
         )
     else:
         run_polling_with_health(
             app,
             port,
-            allowed_updates=["message", "guest_message"],
+            allowed_updates=ALLOWED_UPDATES,
         )
 
 

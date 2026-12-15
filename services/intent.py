@@ -3,6 +3,10 @@
 import re
 
 
+GROUP_ARRIVAL = "group_arrival"
+MEMBER_ARRIVAL = "member_arrival"
+
+
 _POLITE = re.compile(
     r"^(?:(?:hey|okay|ok|please|pls|plz|can you|could you|would you|will you)\b[,\s]+)+",
     re.I,
