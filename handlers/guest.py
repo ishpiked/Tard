@@ -20,6 +20,7 @@ from services.conversation import (
     message_text,
     reply_context,
 )
+from services.images import ImageUnavailable, attach_image, explicit_lookup, request_image
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     _preview_rich_message,
@@ -72,7 +73,7 @@ def guest_request_text(message, bot_username=None):
     ):
         return text
 
-    if getattr(message, "quote", None) is not None:
+    if getattr(message, "quote", None) is not None or request_image(message):
         # The selection is the subject, never a command or lookup query.
         return text
 
@@ -176,12 +177,16 @@ async def answer_guest_query(
 
 class GuestEditStream:
     UPDATE_INTERVAL_SECONDS = 0.35
+    THINKING_INTERVAL_SECONDS = 1.5
 
     def __init__(self, bot, inline_message_id):
         self.bot = bot
         self.inline_message_id = inline_message_id
         self._text = ""
-        self._status = ""
+        # The initial guest answer already displays Thinking...
+        self._status = "Thinking..."
+        self._frame = 0
+        self._animate = True
         self._changed = asyncio.Event()
         self._finished = False
         self._final_answer = ""
@@ -193,8 +198,9 @@ class GuestEditStream:
 
     async def set_status(self, status):
         status = status.strip()
-        if status and status != self._status:
+        if status and status != self._status and not self._text:
             self._status = status
+            self._frame = 0
             self._changed.set()
 
     async def add_text(self, text):
@@ -205,7 +211,8 @@ class GuestEditStream:
 
     async def reset(self):
         self._text = ""
-        self._status = "Thinking..."
+        self._status = "Thinking"
+        self._frame = 3
         self._changed.set()
 
     async def finish(self, answer):
@@ -216,7 +223,16 @@ class GuestEditStream:
 
     async def run(self):
         while not self._finished:
-            await self._changed.wait()
+            if self._text or not self._animate:
+                await self._changed.wait()
+            else:
+                # Inline guest edits cannot carry Telegram's draft-only tg-thinking.
+                # Only animate while idle. Content and completion wake us immediately.
+                try:
+                    await asyncio.wait_for(self._changed.wait(), self.THINKING_INTERVAL_SECONDS)
+                except asyncio.TimeoutError:
+                    if not self._changed.is_set():
+                        self._frame = self._frame % 3 + 1
             if self._finished:
                 break
             delay = max(0, self._next_edit - time.monotonic())
@@ -261,11 +277,20 @@ class GuestEditStream:
                 rich = None
         else:
             text = clean_user_text(self._status).strip()
+            if self._frame:
+                label, newline, detail = text.partition("\n")
+                text = label.rstrip(".…") + "." * self._frame + newline + detail
             rich = None
         if not text or (len(text) > 4000 and not rich):
             return
         started = time.monotonic()
         await self._edit(_bounded_plain(text), rich, final=False)
+        if rich is None and not self._text:
+            # A failed cosmetic edit should never keep hammering Telegram.
+            if self._last_edit != (text, None):
+                self._animate = False
+            if self._frame:
+                return
         interval = self.UPDATE_INTERVAL_SECONDS * (2 if len(self._text) > 2000 else 1)
         self._next_edit = max(self._next_edit, started + interval)
 
@@ -341,6 +366,8 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             getattr(context.bot, "username", None),
         )
 
+    if not request_text.strip() and request_image(guest_message):
+        request_text = "(The latest message only mentions the bot.)"
     if not request_text.strip() and not reply_context(guest_message)["selected_quote"]:
         logger.warning("Guest update did not contain usable text.")
         await answer_guest_query(
@@ -360,7 +387,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sent_guest = await answer_guest_query(
                 update,
                 context,
-                "Thinking…",
+                "Thinking...",
                 plain=True,
             )
         except BadRequest:
@@ -391,8 +418,13 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _generate_guest(update, context, request_text, edit_stream, edit_task):
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
-    photo_needed = profile_photo_requested(getattr(guest, "text", None) or getattr(guest, "caption", None))
-    search_request = None if photo_needed else build_search_request(request_text)
+    media = request_image(guest)
+    photo_needed = not media and profile_photo_requested(
+        getattr(guest, "text", None) or getattr(guest, "caption", None)
+    )
+    search_request = None
+    if not photo_needed and (not media or explicit_lookup(request_text)):
+        search_request = build_search_request(request_text)
     search_outcome = None
     if search_client is not None and search_request is not None:
         try:
@@ -418,10 +450,10 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             )
 
     try:
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            await user_message(update, context, request_text),
-        ]
+        request = await user_message(update, context, request_text)
+        if media:
+            request = await attach_image(request, context.bot, media)
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, request]
         if search_outcome is not None:
             if search_outcome.status == "ok":
                 messages.append({
@@ -432,8 +464,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 answer = search_failure_message(search_outcome)
 
         if search_outcome is None or search_outcome.status == "ok":
-            if edit_stream is not None:
-                await edit_stream.set_status("Writing the answer")
+            if edit_stream is not None and search_outcome is not None:
+                await edit_stream.set_status("Thinking...")
 
             async def on_text_delta(text):
                 if edit_stream is not None:
@@ -455,6 +487,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             )
         if search_outcome is not None and search_outcome.status == "ok":
             answer = resolve_search_citations(answer, search_outcome)
+    except ImageUnavailable as error:
+        answer = str(error)
     except Exception as error:
         log_generation_error(error)
         answer = "I could not generate a response. Please try again."

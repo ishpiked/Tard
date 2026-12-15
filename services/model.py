@@ -494,11 +494,18 @@ async def generate_answer(
     on_text_reset=None,
 ):
     pipeline_started = time.perf_counter()
+    has_image = any(
+        isinstance(message.get("content"), list)
+        and any(part.get("type") == "image_url" for part in message["content"])
+        for message in messages if message.get("role") == "user"
+    )
+    if has_image:
+        tool_handler = None
     tools = [PROFILE_PHOTO_TOOL] if tool_handler is not None else None
     result = await _run_attempts(
         messages,
         client,
-        "tool" if tool_handler is not None else None,
+        "image" if has_image else ("tool" if tool_handler is not None else None),
         tools,
         on_text_delta,
         on_text_reset,

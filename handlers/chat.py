@@ -15,7 +15,9 @@ from services.conversation import (
     history_messages,
     record_turn,
     remember_group_message,
+    scope_key,
 )
+from services.images import ImageUnavailable, attach_image, explicit_lookup, pending_image, request_image
 from services.messaging import (
     RichMessageDraft,
     format_search_progress,
@@ -68,10 +70,14 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remember_group_message(update, context)
         return
 
-    current_text = update.message.text or update.message.caption or ""
+    current_text = update.effective_message.text or update.effective_message.caption or ""
     chat_started = time.perf_counter()
     lock = conversation_lock(context, update)
     async with lock:
+        previous = pending_image(update, context, scope_key(update), current_text)
+        if not current_text.strip():
+            return
+        media = request_image(update.effective_message) or previous
         context_started = time.perf_counter()
         model_timings = {}
         try:
@@ -80,6 +86,8 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context,
                 current_text,
             )
+            if media:
+                message_context = await attach_image(message_context, context.bot, media)
             history = conversation_history(context, update)
             prior_messages = history_messages(history)
             messages = [
@@ -122,14 +130,14 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             search_client = context.application.bot_data.get(
                 "search_client"
             )
-            photo_needed = profile_photo_requested(current_text) or (
-                update.effective_chat.type == ChatType.PRIVATE
-                and photo_followup(current_text, prior_messages)
+            photo_needed = not media and (
+                profile_photo_requested(current_text)
+                or (update.effective_chat.type == ChatType.PRIVATE
+                    and photo_followup(current_text, prior_messages))
             )
-            search_request = None if photo_needed else build_search_request(
-                current_text,
-                prior_messages,
-            )
+            search_request = None
+            if not photo_needed and (not media or explicit_lookup(current_text)):
+                search_request = build_search_request(current_text, prior_messages)
             search_outcome = None
             if search_client is not None and search_request is not None:
                 try:
@@ -242,6 +250,9 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         logger.warning(
                             "Telegram rich draft handoff timed out."
                         )
+        except ImageUnavailable as error:
+            await update.effective_message.reply_text(str(error))
+            return
         except Exception as error:
             log_generation_error(error)
             await update.message.reply_text("Something went wrong. Try again.")

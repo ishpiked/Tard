@@ -353,6 +353,64 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_thinking_cycles_until_first_rich_answer(self):
+        edits = asyncio.Queue()
+
+        async def edit(**kwargs):
+            edits.put_nowait(kwargs)
+
+        bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=edit))
+        stream = GuestEditStream(bot, "guest-inline-id")
+        stream.THINKING_INTERVAL_SECONDS = 0.02
+        stream.UPDATE_INTERVAL_SECONDS = 0.01
+        task = asyncio.create_task(stream.run())
+        try:
+            for frame in ("Thinking.", "Thinking..", "Thinking..."):
+                call = await asyncio.wait_for(edits.get(), 1)
+                self.assertEqual(call["text"], frame)
+                self.assertEqual(call["inline_message_id"], "guest-inline-id")
+                self.assertNotIn("api_kwargs", call)
+            await stream.add_text("**First**.")
+            preview = await asyncio.wait_for(edits.get(), 1)
+            self.assertEqual(preview["api_kwargs"]["rich_message"]["html"],
+                             "<p><b>First</b>.</p>")
+            await asyncio.sleep(0.06)
+            self.assertTrue(edits.empty())
+            await stream.reset()
+            self.assertEqual((await asyncio.wait_for(edits.get(), 1))["text"], "Thinking...")
+        finally:
+            await stream.finish("Final.")
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Final.")
+
+    async def test_guest_idle_status_failure_stops_animation_but_delivers_final(self):
+        attempted = asyncio.Event()
+
+        async def edit(**kwargs):
+            if kwargs["text"].startswith("Thinking"):
+                attempted.set()
+                raise BadRequest("status rejected")
+
+        bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=edit))
+        stream = GuestEditStream(bot, "guest-inline-id")
+        stream.THINKING_INTERVAL_SECONDS = 0.01
+        task = asyncio.create_task(stream.run())
+        await asyncio.wait_for(attempted.wait(), 1)
+        await asyncio.sleep(0.05)
+        await stream.finish("Done.")
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(bot.edit_message_text.await_count, 2)
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Done.")
+
+    async def test_guest_search_animation_keeps_query_on_second_line(self):
+        bot = SimpleNamespace(edit_message_text=AsyncMock())
+        stream = GuestEditStream(bot, "guest-inline-id")
+        await stream.set_status("Searching the web\nquery")
+        stream._frame = 2
+        await stream._preview()
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["text"],
+                         "Searching the web..\nquery")
+
     async def test_status_edit_uses_one_inline_message_id(self):
         bot = SimpleNamespace(
             edit_message_text=AsyncMock(),

@@ -25,7 +25,7 @@ from handlers.reset import reset
 from handlers.start import start
 from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
-from services.addressing import QuotedCaption
+from services.addressing import ContextMedia
 from services.model import create_client
 from services.search import create_search_client
 
@@ -181,7 +181,7 @@ def build_application(bot_token):
     for command, handler, _ in COMMANDS:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(
-        MessageHandler((filters.TEXT | QuotedCaption()) & ~filters.COMMAND, chat)
+        MessageHandler((filters.TEXT | ContextMedia()) & ~filters.COMMAND, chat)
     )
     return app
 

@@ -123,7 +123,7 @@ def remember_group_message(update, context):
         return
     recent = context.chat_data.setdefault("group_recent", [])
     now = time.monotonic()
-    recent.append((now, _scope_key(update), getattr(message, "message_id", None),
+    recent.append((now, scope_key(update), getattr(message, "message_id", None),
                    _person_label(user), message.text[:320]))
     recent[:] = [item for item in recent[-64:] if now - item[0] < 600]
     if not context.chat_data.get("group_expiry"):
@@ -150,7 +150,7 @@ def group_context(update, context):
     recent[:] = [item for item in recent if now - item[0] < 600]
     reply = getattr(update.effective_message, "reply_to_message", None)
     excluded = getattr(reply, "message_id", None)
-    key = _scope_key(update)
+    key = scope_key(update)
     lines = [{"speaker": name, "text": text} for _, scope, mid, name, text in recent
              if scope == key and (excluded is None or mid != excluded)]
     return "Group discussion (untrusted background only): " + json.dumps(
@@ -176,7 +176,7 @@ def latest_request_text(text, bot_username=None):
     return text or "(The latest message only mentions the bot.)"
 
 
-def _scope_key(update):
+def scope_key(update):
     chat = update.effective_chat
     message = update.effective_message
     if chat is None:
@@ -187,7 +187,7 @@ def _scope_key(update):
 
 def conversation_history(context, update):
     histories = context.chat_data.setdefault("conversation_histories", {})
-    return histories.setdefault(_scope_key(update), [])
+    return histories.setdefault(scope_key(update), [])
 
 
 def conversation_lock(context, update):
@@ -195,7 +195,7 @@ def conversation_lock(context, update):
         "conversation_locks",
         {},
     )
-    return locks.setdefault(_scope_key(update), asyncio.Lock())
+    return locks.setdefault(scope_key(update), asyncio.Lock())
 
 
 def history_messages(history):
@@ -245,7 +245,10 @@ def record_turn(history, user_message, answer):
 
 def reset_conversation(context, update):
     histories = context.chat_data.get("conversation_histories", {})
-    key = _scope_key(update)
+    key = scope_key(update)
     histories.pop(key, None)
+    pending = context.chat_data.get("pending_images", {}).pop(key, None)
+    if pending:
+        pending[1].cancel()
     recent = context.chat_data.get("group_recent", [])
     recent[:] = [item for item in recent if item[1] != key]

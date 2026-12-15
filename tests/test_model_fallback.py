@@ -6,9 +6,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import openai
+from telegram import Bot, Update
 from telegram.constants import ChatType
 
+from bot import build_application
 from handlers.chat import chat
+from handlers.guest import guest_chat
+from services.conversation import reset_conversation
 from services.model import (
     ModelClients,
     create_client,
@@ -641,6 +645,121 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(nvidia.payloads, [])
         self.assertEqual(send_answer.await_count, 2)
+
+    def image_update(self, *, text=None, caption=None, photo=False, parent=False,
+                     guest=False, group=False, topic=12):
+        info = {"id": -8 if group else 18, "type": "supergroup" if group else "private"}
+        sizes = [
+            {"file_id": name, "file_unique_id": name, "width": size, "height": size,
+             "file_size": size * 10}
+            for name, size in [("thumb", 90), ("large", 1000)]
+        ]
+        data = {
+            "message_id": 10, "date": 1, "chat": info, "message_thread_id": topic,
+            "from": {"id": 18, "is_bot": False, "first_name": "Alex"},
+        }
+        if parent:
+            data["reply_to_message"] = {**data, "message_id": 9, "photo": sizes}
+        if photo:
+            data["photo"] = sizes
+        if text:
+            data["text"] = text
+        if caption:
+            data["caption"] = caption
+        if guest:
+            data["guest_query_id"] = "guest-test"
+        return Update.de_json({"update_id": 1, "guest_message" if guest else "message": data},
+                              Bot("99:TEST_TOKEN"))
+
+    def image_context(self):
+        client = FakeClient([text_events("Choose Save.")])
+        context = self.make_context(ModelClients(munito=client))
+        context.bot.id = 99
+        context.bot.get_file = AsyncMock(return_value=SimpleNamespace(
+            download_as_bytearray=AsyncMock(return_value=b"\xff\xd8\xffmock")
+        ))
+        context.application.bot_data["search_client"] = SimpleNamespace(search=AsyncMock())
+        return context, client
+
+    async def test_shared_image_routes_to_vision_without_profile_or_search(self):
+        app = build_application("99:TEST_TOKEN")
+        updates = [
+            self.image_update(caption="Compare these prices", photo=True),
+            self.image_update(caption="@tardbot which one?", group=True, photo=True),
+            self.image_update(text="@tardbot why?", parent=True, group=True),
+            self.image_update(text="@tardbot what should I click?", guest=True, parent=True, group=True),
+        ]
+        for update in updates:
+            context, client = self.image_context()
+            route = next(h for h in app.handlers[0] if h.check_update(update))
+            self.assertIs(route.callback, guest_chat if update.guest_message else chat)
+            with (
+                patch("services.model.MUNITO_IMAGE_MODELS", ["vision"]),
+                patch("handlers.chat._show_typing", AsyncMock()),
+                patch("handlers.chat.send_answer", AsyncMock()) as send,
+                patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+                patch("handlers.guest.answer_guest_query", AsyncMock()) as guest_send,
+            ):
+                await route.callback(update, context)
+            context.bot.get_file.assert_awaited_once_with("large")
+            context.application.bot_data["search_client"].search.assert_not_called()
+            payload = client.payloads[0]
+            self.assertEqual(payload["model"], "vision")
+            self.assertNotIn("tools", payload)
+            parts = payload["messages"][-1]["content"]
+            self.assertEqual(parts[0]["type"], "text")
+            self.assertIn("silent evidence", payload["messages"][0]["content"])
+            self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+            self.assertNotIn("base64", repr(context.chat_data))
+            if update.guest_message:
+                self.assertEqual(guest_send.await_args.args[2], "Choose Save.")
+            else:
+                self.assertEqual(send.await_args.args[1], "Choose Save.")
+
+    async def test_pending_private_photo_is_silent_scoped_and_single_use(self):
+        context, client = self.image_context()
+        upload = self.image_update(photo=True)
+        await chat(upload, context)
+        context.bot.get_file.assert_not_called()
+        self.assertFalse(client.payloads)
+        with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
+            await chat(self.image_update(text="Why?"), context)
+        self.assertEqual(client.payloads[0]["messages"][-1]["content"][1]["type"], "image_url")
+        self.assertFalse(context.chat_data["pending_images"])
+        await chat(upload, context)
+        reset_conversation(context, upload)
+        self.assertFalse(context.chat_data["pending_images"])
+
+    async def test_unaddressed_and_unrelated_photos_stay_out_of_model(self):
+        context, client = self.image_context()
+        await chat(self.image_update(caption="group chatter", photo=True, group=True), context)
+        self.assertFalse(client.payloads)
+        self.assertNotIn("pending_images", context.chat_data)
+        await chat(self.image_update(photo=True), context)
+        with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
+            await chat(self.image_update(text="What is this?", topic=19), context)
+        self.assertIsInstance(client.payloads[0]["messages"][-1]["content"], str)
+        from services.images import pending_image
+        self.assertIsNone(pending_image(self.image_update(text="Hello"), context, (18, 12), "Hello"))
+        self.assertFalse(context.chat_data["pending_images"])
+        context.bot.get_file.assert_not_called()
+
+    async def test_image_document_limits_and_unreadable_files(self):
+        from services.images import ImageUnavailable, MAX_IMAGE_BYTES, attach_image, image_file
+        context, _ = self.image_context()
+        doc = SimpleNamespace(mime_type="image/png", file_id="doc", file_size=MAX_IMAGE_BYTES + 1)
+        self.assertIs(image_file(SimpleNamespace(document=doc)), doc)
+        with self.assertRaises(ImageUnavailable):
+            await attach_image({}, context.bot, doc)
+        context.bot.get_file.assert_not_called()
+        doc.file_size = 100
+        download = context.bot.get_file.return_value.download_as_bytearray
+        download.return_value = b"not a picture"
+        with self.assertRaises(ImageUnavailable):
+            await attach_image({}, context.bot, doc)
+        download.return_value = b"\x89PNG\r\n\x1a\nmock"
+        result = await attach_image({"content": "why?"}, context.bot, doc)
+        self.assertIn("data:image/png", result["content"][1]["image_url"]["url"])
 
     async def test_profile_photo_chat_uses_tool_and_vision_models(self):
         tool_call_events = [{

@@ -79,8 +79,10 @@ MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4-flash
 ```
 
 `MUNITO_TOOL_MODELS` and `MUNITO_IMAGE_MODELS` restrict tool and image requests
-to models that are verified for those capabilities. They default to the
-primary Munito model. NVIDIA remains optional and is used only after Munito's
+to the specified model lists. Tool calls default to the first Munito model.
+Image requests default to google/gemma-4-12b if listed, otherwise the first
+model. An explicit MUNITO_IMAGE_MODELS value overrides this choice. Check
+that your provider accepts image inputs for the configured model. NVIDIA remains optional and is used only after Munito's
 attempt budget is exhausted or Munito reports a provider-wide outage:
 
 ```dotenv
@@ -129,8 +131,11 @@ are cited only when they are supplied for the current request.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final
-answer. Guest Mode defaults to a single placeholder followed by inline
-edits. Set `GUEST_STREAM_EDIT_ENABLED=false` for final delivery only. Guest
+answer. Telegram restricts the native thinking animation to private
+[rich drafts](https://core.telegram.org/bots/api#sendrichmessagedraft).
+Guest Mode edits a single inline message. While waiting, its status dots
+cycle every 1.5 seconds. The first answer text replaces that status, and
+a failed status edit stops the animation without cancelling the answer. Set `GUEST_STREAM_EDIT_ENABLED=false` for final delivery only. Guest
 edits depend on Telegram returning an editable inline ID. Fast responses
 may go straight to the final edit. An ambiguous placeholder timeout is
 never retried because Telegram may already have accepted the answer.
@@ -200,6 +205,26 @@ stored request history. Generated answers and explicitly selected quotes
 may still contain information from the conversation. Bio retrieval is
 disabled in groups and Guest Mode. Profile photo lookups use the largest
 available size within the configured limit.
+
+## Shared images
+
+Attach a photo or JPEG, PNG or WebP file with a question, or reply to an
+image with a question. Group addressing still applies. Guest Mode uses
+only media supplied in the update. Tard uses the picture as context and
+describes it only on request. A selected quote remains the focus.
+If both the current message and parent include an image, the current
+attachment takes priority.
+
+A private photo without a caption gets no automatic response. For up to
+two minutes, the next contextual question in that topic can use its
+Telegram file reference. An unrelated next message or /reset clears it.
+Groups and guest updates have no pending uploads.
+
+The bot downloads a selected image on demand with a 5 MB limit and sends
+it to the configured model provider. Image bytes are excluded from
+conversation history. Captions and generated answers can remain in the
+usual bounded history. Automatic search triggers are suppressed for image
+requests. Explicit web searches use the typed request only.
 
 ## Rich formatting
 

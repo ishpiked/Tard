@@ -5,11 +5,12 @@ from telegram.constants import ChatType
 from telegram.ext import ContextTypes, filters
 
 from services.conversation import has_message_content
+from services.images import image_file
 
 
-class QuotedCaption(filters.MessageFilter):
+class ContextMedia(filters.MessageFilter):
     def filter(self, message):
-        return bool(message.caption and message.quote)
+        return bool((message.caption and message.quote) or image_file(message))
 
 
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
