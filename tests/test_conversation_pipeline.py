@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 import unittest
 from types import SimpleNamespace
@@ -252,6 +253,25 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Skip canned openings, generic validation", SYSTEM_PROMPT)
         self.assertIn(
             "reply only with one generic boundary sentence",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "Mention it only when the current request explicitly asks your "
+            "name or who you are",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "A casual address, profanity, reaction, or statement about you "
+            "is not an identity question",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "without introducing yourself, repeating your name, or adding a "
+            "generic redirect question",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "don't turn your name into a catchphrase or opening line",
             SYSTEM_PROMPT,
         )
         self.assertIn("ten words or fewer", SYSTEM_PROMPT)
@@ -1233,6 +1253,84 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Latest message from Alex Example:\nwhy?", context)
         self.assertIn("Treat the selected quote", messages[0]["content"])
+
+    async def test_identity_is_only_relevant_when_explicitly_asked(self):
+        cases = (
+            (
+                "Tard, that math is wrong.",
+                "You're right. The product is 391; I botched the multiplication.",
+                "391",
+                False,
+            ),
+            (
+                "What the hell, my test crashed again.",
+                "The config key is missing. Set it before startup.",
+                "config key",
+                False,
+            ),
+            (
+                "lol, nice one, Tard",
+                "I walked right into that one.",
+                "walked",
+                False,
+            ),
+            (
+                "What's your name?",
+                "My name is Tard.",
+                "Tard",
+                True,
+            ),
+            (
+                "Who are you?",
+                "I'm Tard, a Telegram assistant.",
+                "Tard",
+                True,
+            ),
+        )
+        identity_claim = re.compile(
+            r"(?i)\b(?:i am|i['’]m|call me|you can call me|"
+            r"my name is|name is)\b.{0,40}\btard\b"
+        )
+        generic_redirect = re.compile(
+            r"(?i)\b(?:what|how) can i help\b|"
+            r"\b(?:anything else|need anything else)\b"
+        )
+
+        for request, model_answer, relevant_text, asks_identity in cases:
+            with self.subTest(request=request):
+                bot = self.SendingBot()
+                context = self.make_context(bot)
+                update = self.make_update(request)
+                messages_seen = []
+
+                async def generate(messages, client, **kwargs):
+                    messages_seen.extend(messages)
+                    return model_answer
+
+                with (
+                    patch("handlers.chat._show_typing", AsyncMock()),
+                    patch(
+                        "handlers.chat.generate_answer",
+                        side_effect=generate,
+                    ),
+                ):
+                    await chat(update, context)
+
+                rendered = plain_text(
+                    bot.rich_payloads[0]["parameters"]["rich_message"]["html"]
+                )
+                self.assertIn(relevant_text, rendered)
+                self.assertNotRegex(rendered, generic_redirect)
+                if asks_identity:
+                    self.assertRegex(rendered, identity_claim)
+                else:
+                    self.assertNotRegex(rendered, identity_claim)
+                    self.assertNotIn("?", rendered)
+                self.assertIn(
+                    "Mention it only when the current request explicitly asks",
+                    messages_seen[0]["content"],
+                )
+                self.assertIn(request, messages_seen[-1]["content"])
 
     async def test_rich_quote_without_parent_cannot_trigger_search(self):
         search_phrase = "search the web"
