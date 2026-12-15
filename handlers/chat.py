@@ -15,6 +15,7 @@ from services.conversation import (
     conversation_lock,
     history_messages,
     record_turn,
+    should_use_history,
 )
 from services.messaging import (
     RichMessageDraft,
@@ -78,7 +79,14 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.message.text,
             )
             history = conversation_history(context, update)
-            prior_messages = history_messages(history)
+            prior_messages = (
+                history_messages(history)
+                if should_use_history(
+                    update.message.text,
+                    update.effective_message,
+                )
+                else []
+            )
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 *prior_messages,

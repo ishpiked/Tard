@@ -3,14 +3,17 @@ import logging
 import re
 import secrets
 import time
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from telegram import ReplyParameters
 from telegram.error import BadRequest, TelegramError
 
 from services.formatting import (
+    AnswerBlock,
     clean_user_text,
+    labeled_table_html,
     plain_text,
     render_answer,
 )
@@ -19,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 MAX_RICH_MESSAGE_LENGTH = 32768
 MAX_RICH_BLOCKS = 500
+MAX_SEND_MESSAGE_LENGTH = 3900
 _RICH_TAGS = {
     "a", "aside", "b", "blockquote", "br", "caption", "cite", "code",
     "del", "details", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -155,17 +159,20 @@ async def reply_plain_answer(
     if not text:
         text = "I could not format a readable response. Please try again."
     is_first_chunk = True
+    sent_messages = []
     for chunk in _split_text(text, 4000):
         if is_first_chunk and reply_to_original:
-            await message.reply_text(
+            sent = await message.reply_text(
                 chunk,
                 reply_parameters=ReplyParameters(
                     message_id=message.message_id,
                 ),
             )
         else:
-            await message.reply_text(chunk, do_quote=False)
+            sent = await message.reply_text(chunk, do_quote=False)
+        sent_messages.append(sent)
         is_first_chunk = False
+    return tuple(sent_messages)
 
 
 def _top_level_blocks(text):
@@ -302,6 +309,167 @@ def _preview_rich_message(text, intent=None):
     if len(html) > MAX_RICH_MESSAGE_LENGTH:
         return None
     return {"html": html} if html else None
+
+
+def _safe_send_message_link(url):
+    if re.fullmatch(r"tg://user\?id=\d+", url):
+        return True
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme in {"http", "https"}:
+        return bool(parsed.hostname) and parsed.username is None and parsed.password is None
+    if parsed.scheme in {"mailto", "tel"}:
+        return bool(parsed.path)
+    return False
+
+
+class _SendMessageHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.lists = []
+        self.links = []
+
+    def _break(self):
+        if self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag in {"b", "strong"}:
+            self.parts.append("<b>")
+        elif tag == "a":
+            href = attributes.get("href") or ""
+            valid = _safe_send_message_link(href)
+            self.links.append(valid)
+            if valid:
+                escaped_href = escape(href, quote=False).replace('"', "&quot;")
+                self.parts.append(f'<a href="{escaped_href}">')
+        elif tag == "code":
+            language = attributes.get("class", "")
+            if re.fullmatch(r"language-[A-Za-z0-9_+-]{1,32}", language):
+                self.parts.append(
+                    f'<code class="{escape(language, quote=True)}">'
+                )
+            else:
+                self.parts.append("<code>")
+        elif tag == "pre":
+            self.parts.append("<pre>")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag in {"ol", "ul"}:
+            self.lists.append([tag, 0])
+        elif tag == "li":
+            self._break()
+            if self.lists and self.lists[-1][0] == "ol":
+                self.lists[-1][1] += 1
+                self.parts.append(f"{self.lists[-1][1]}. ")
+            else:
+                self.parts.append("• ")
+        elif tag in {"th", "td"}:
+            self._break()
+            if self.parts and not self.parts[-1].endswith("<br>"):
+                self.parts.append(" | ")
+
+    def handle_endtag(self, tag):
+        if tag in {"b", "strong"}:
+            self.parts.append("</b>")
+        elif tag == "a":
+            valid = self.links.pop() if self.links else False
+            if valid:
+                self.parts.append("</a>")
+        elif tag == "code":
+            self.parts.append("</code>")
+        elif tag == "pre":
+            self.parts.append("</pre>")
+        elif tag in {"ol", "ul"}:
+            if self.lists:
+                self.lists.pop()
+        elif tag == "li":
+            self._break()
+        elif tag in {"p", "tr"}:
+            self._break()
+
+    def handle_data(self, data):
+        self.parts.append(escape(data, quote=False))
+
+
+def _send_message_html(blocks):
+    fragments = []
+    for block in blocks:
+        rich = (
+            labeled_table_html(block)
+            if block.kind == "table"
+            else block.rich
+        )
+        parser = _SendMessageHTML()
+        parser.feed(rich)
+        parser.close()
+        fragment = "".join(parser.parts).strip()
+        if fragment:
+            fragments.append(fragment)
+    return "\n\n".join(fragments)
+
+
+def _send_message_chunks(blocks):
+    pieces = []
+    for block in blocks:
+        rich = (
+            labeled_table_html(block)
+            if block.kind == "table"
+            else block.rich
+        )
+        parser = _SendMessageHTML()
+        parser.feed(rich)
+        parser.close()
+        html = "".join(parser.parts).strip()
+        text = plain_text(html)
+        if len(text) <= MAX_SEND_MESSAGE_LENGTH:
+            pieces.append((html, text))
+            continue
+        if block.kind == "code":
+            split_parts = _split_text(block.plain, 3500)
+            pieces.extend(
+                (
+                    f"<pre><code>{escape(part)}</code></pre>",
+                    part,
+                )
+                for part in split_parts
+            )
+        else:
+            pieces.extend(
+                (escape(part, quote=False), part)
+                for part in _split_text(block.plain, 3500)
+            )
+
+    chunks = []
+    current_html = []
+    current_text = []
+    for html, text in pieces:
+        separator_length = 2 if current_text else 0
+        if (
+            current_text
+            and sum(map(len, current_text))
+            + separator_length
+            + len(text)
+            > MAX_SEND_MESSAGE_LENGTH
+        ):
+            chunks.append((
+                "\n\n".join(current_html),
+                "\n\n".join(current_text),
+            ))
+            current_html = []
+            current_text = []
+        current_html.append(html)
+        current_text.append(text)
+    if current_html:
+        chunks.append((
+            "\n\n".join(current_html),
+            "\n\n".join(current_text),
+        ))
+    return chunks
 
 
 class RichMessageDraft:
@@ -514,25 +682,227 @@ def format_search_progress(event):
     return ""
 
 
+def _redact_telegram_error(error, sensitive_values=()):
+    description = re.sub(r"[\r\n\t]+", " ", str(error)).strip()
+    values = (
+        value
+        for value in sensitive_values
+        if isinstance(value, str) and value
+    )
+    for value in sorted(values, key=len, reverse=True):
+        for candidate in {value, unescape(value)}:
+            if candidate:
+                description = re.sub(
+                    re.escape(candidate),
+                    "[REDACTED_CONTENT]",
+                    description,
+                    flags=re.IGNORECASE,
+                )
+    description = re.sub(
+        r"(?i)\b\d+:[A-Za-z0-9_-]{20,}\b",
+        "[REDACTED_TOKEN]",
+        description,
+    )
+    description = re.sub(
+        r"(?i)\b(chat[_ ]?id|user[_ ]?id|message[_ ]?id)"
+        r"\s*[:=]\s*-?\d+",
+        r"\1=[REDACTED]",
+        description,
+    )
+    description = re.sub(r"https?://\S+", "[URL]", description)
+    return description[:240]
+
+
+def _rich_rejection_kind(error):
+    description = str(error).casefold()
+    if re.search(
+        r"\bmethod\b.{0,80}\b(?:not found|unknown|not available)\b",
+        description,
+    ) or any(marker in description for marker in (
+        "method not found",
+        "method_not_found",
+        "unknown method",
+        "unsupported method",
+        "method is not supported",
+        "method is not available",
+        "not available in this bot api version",
+    )):
+        return "unsupported_method"
+    if any(marker in description for marker in (
+        "can't parse entities",
+        "cannot parse entities",
+        "can't find end tag",
+        "unsupported start tag",
+        "unsupported end tag",
+        "unsupported html tag",
+        "unsupported rich message",
+        "invalid rich message",
+        "unsupported parse_mode",
+    )):
+        return "formatting"
+    return None
+
+
+def _chat_type(message):
+    chat = getattr(message, "chat", None)
+    return getattr(chat, "type", None) or "unknown"
+
+
+def _block_types(blocks):
+    return tuple(block.kind for block in blocks) if blocks else ("paragraph",)
+
+
+async def _reply_html(message, html, reply_to_original):
+    options = {"parse_mode": "HTML"}
+    if reply_to_original:
+        options["reply_parameters"] = ReplyParameters(
+            message_id=message.message_id,
+        )
+    else:
+        options["do_quote"] = False
+    return await message.reply_text(html, **options)
+
+
+async def _send_message_fallback(
+    message,
+    blocks,
+    plain_fallback,
+    reply_to_original,
+    block_types,
+):
+    chunks = _send_message_chunks(blocks)
+    if not chunks:
+        sent = await reply_plain_answer(
+            message,
+            plain_fallback,
+            reply_to_original,
+            already_plain=True,
+        )
+        logger.info(
+            "Telegram answer delivered "
+            "(method=sendMessage, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=sendMessage_plain, "
+            "returned_message=%s).",
+            _chat_type(message),
+            block_types,
+            len(plain_fallback.encode("utf-8")),
+            bool(sent),
+        )
+        return "sendMessage_plain"
+
+    modes = []
+    first = reply_to_original
+    for html, plain in chunks:
+        try:
+            sent = await _reply_html(message, html, first)
+        except BadRequest as error:
+            description = _redact_telegram_error(
+                error,
+                (html, plain),
+            )
+            if _rich_rejection_kind(error) != "formatting":
+                logger.error(
+                    "Telegram answer rejected "
+                    "(method=sendMessage, chat_type=%s, block_types=%s, "
+                    "payload_bytes=%s, final_delivery_mode=not_sent, "
+                    "description=%s).",
+                    _chat_type(message),
+                    block_types,
+                    len(html.encode("utf-8")),
+                    description,
+                )
+                raise
+            logger.warning(
+                "Telegram answer rejected "
+                "(method=sendMessage, chat_type=%s, block_types=%s, "
+                "payload_bytes=%s, final_delivery_mode=sendMessage_plain, "
+                "description=%s).",
+                _chat_type(message),
+                block_types,
+                len(html.encode("utf-8")),
+                description,
+            )
+            sent = await reply_plain_answer(
+                message,
+                plain,
+                first,
+                already_plain=True,
+            )
+            logger.info(
+                "Telegram answer delivered "
+                "(method=sendMessage, chat_type=%s, block_types=%s, "
+                "payload_bytes=%s, final_delivery_mode=sendMessage_plain, "
+                "returned_message=%s).",
+                _chat_type(message),
+                block_types,
+                len(plain.encode("utf-8")),
+                bool(sent),
+            )
+            modes.append("sendMessage_plain")
+        except (TelegramError, asyncio.TimeoutError) as error:
+            logger.error(
+                "Telegram answer delivery failed "
+                "(method=sendMessage, chat_type=%s, block_types=%s, "
+                "payload_bytes=%s, final_delivery_mode=unknown, "
+                "description=%s).",
+                _chat_type(message),
+                block_types,
+                len(html.encode("utf-8")),
+                _redact_telegram_error(error, (html, plain)),
+            )
+            raise
+        else:
+            logger.info(
+                "Telegram answer delivered "
+                "(method=sendMessage, chat_type=%s, block_types=%s, "
+                "payload_bytes=%s, final_delivery_mode=sendMessage_html, "
+                "returned_message=%s).",
+                _chat_type(message),
+                block_types,
+                len(html.encode("utf-8")),
+                sent is not None,
+            )
+            modes.append("sendMessage_html")
+        first = False
+    return modes[0] if len(set(modes)) == 1 else "mixed_html_plain"
+
+
 async def reply_answer(
     message,
     text,
     bot,
     reply_to_original=True,
     fallback_text=None,
+    fallback_blocks=None,
+    block_types=None,
 ):
     fallback_text = fallback_text or plain_text(text)
+    block_types = block_types or ("paragraph",)
+    payload_bytes = len(text.encode("utf-8"))
+    fallback_blocks = fallback_blocks or (
+        AnswerBlock(
+            "paragraph",
+            f"<p>{escape(fallback_text)}</p>",
+            fallback_text,
+        ),
+    )
     if not is_valid_rich_html(text):
         logger.warning(
-            "Rich fallback (reason=local_validation); sending plain text."
+            "Telegram answer rejected locally "
+            "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=retrying_sendMessage_html, "
+            "reason=local_validation).",
+            _chat_type(message),
+            block_types,
+            payload_bytes,
         )
-        await reply_plain_answer(
+        return await _send_message_fallback(
             message,
+            fallback_blocks,
             fallback_text,
             reply_to_original,
-            already_plain=True,
+            block_types,
         )
-        return
 
     parameters = {
         "chat_id": message.chat_id,
@@ -548,31 +918,109 @@ async def reply_answer(
         parameters["business_connection_id"] = message.business_connection_id
 
     try:
-        await bot.do_api_request("sendRichMessage", parameters)
-    except BadRequest:
-        logger.warning(
-            "Rich fallback (reason=telegram_rejected); sending plain text."
+        sent = await bot.do_api_request("sendRichMessage", parameters)
+    except BadRequest as error:
+        rejection = _rich_rejection_kind(error)
+        description = _redact_telegram_error(
+            error,
+            (text, fallback_text),
         )
-        await reply_plain_answer(
+        if rejection is None:
+            logger.error(
+                "Telegram answer rejected "
+                "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+                "payload_bytes=%s, final_delivery_mode=not_sent, "
+                "description=%s).",
+                _chat_type(message),
+                block_types,
+                payload_bytes,
+                description,
+            )
+            raise
+        logger.warning(
+            "Telegram answer rejected "
+            "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=retrying_sendMessage_html, "
+            "rejection=%s, description=%s).",
+            _chat_type(message),
+            block_types,
+            payload_bytes,
+            rejection,
+            description,
+        )
+        fallback_mode = await _send_message_fallback(
             message,
+            fallback_blocks,
             fallback_text,
             reply_to_original,
-            already_plain=True,
+            block_types,
         )
+        logger.warning(
+            "Telegram answer rejected "
+            "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=%s, rejection=%s, "
+            "description=%s).",
+            _chat_type(message),
+            block_types,
+            payload_bytes,
+            fallback_mode,
+            rejection,
+            description,
+        )
+        return fallback_mode
+    except (TelegramError, asyncio.TimeoutError) as error:
+        logger.error(
+            "Telegram answer delivery failed "
+            "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=unknown, "
+            "description=%s).",
+            _chat_type(message),
+            block_types,
+            payload_bytes,
+            _redact_telegram_error(error, (text, fallback_text)),
+        )
+        raise
+    logger.info(
+        "Telegram answer delivered "
+        "(method=sendRichMessage, chat_type=%s, block_types=%s, "
+        "payload_bytes=%s, final_delivery_mode=sendRichMessage, "
+        "returned_message=%s).",
+        _chat_type(message),
+        block_types,
+        payload_bytes,
+        sent is not None,
+    )
+    return "sendRichMessage"
 
 
 async def send_answer(message, answer, bot, sources=None, intent=None):
     rendered = render_answer(answer, sources=sources, intent=intent)
+    layout = (
+        "paragraphs"
+        if rendered.layout == "plain"
+        else rendered.layout
+    )
+    logger.info(
+        "Answer rendered (layout=%s, block_types=%s, payload_bytes=%s).",
+        layout,
+        _block_types(rendered.blocks),
+        len(rendered.rich.encode("utf-8")),
+    )
     blocks = []
     for block in rendered.blocks:
         if is_valid_rich_html(block.rich):
             blocks.append(block)
             continue
         logger.warning(
-            "Rich block degraded (reason=local_validation)."
+            "Answer block rejected locally "
+            "(method=render_answer, chat_type=%s, block_types=%s, "
+            "payload_bytes=%s, final_delivery_mode=downgraded_to_paragraph).",
+            _chat_type(message),
+            block.kind,
+            len(block.rich.encode("utf-8")),
         )
         blocks.append(
-            type(block)(
+            AnswerBlock(
                 "paragraph",
                 f"<p>{escape(block.plain)}</p>" if block.plain else "",
                 block.plain,
@@ -580,10 +1028,20 @@ async def send_answer(message, answer, bot, sources=None, intent=None):
         )
     chunks = _split_rendered_blocks(blocks)
     if not chunks:
-        await reply_plain_answer(
+        fallback = "I could not format a readable response. Please try again."
+        sent = await reply_plain_answer(
             message,
-            "I could not format a readable response. Please try again.",
+            fallback,
             already_plain=True,
+        )
+        logger.info(
+            "Telegram answer delivered "
+            "(method=sendMessage, chat_type=%s, block_types=paragraph, "
+            "payload_bytes=%s, final_delivery_mode=sendMessage_plain, "
+            "returned_message=%s).",
+            _chat_type(message),
+            len(fallback.encode("utf-8")),
+            bool(sent),
         )
         return
     if len(chunks) > 1:
@@ -597,4 +1055,6 @@ async def send_answer(message, answer, bot, sources=None, intent=None):
             fallback_text="\n\n".join(
                 block.plain for block in chunk_blocks if block.plain
             ),
+            fallback_blocks=chunk_blocks,
+            block_types=_block_types(chunk_blocks),
         )

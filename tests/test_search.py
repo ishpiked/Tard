@@ -4,6 +4,7 @@ import os
 import re
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +16,7 @@ from config.settings import SYSTEM_PROMPT
 from services.formatting import format_answer
 from handlers.chat import chat
 from handlers.guest import GuestEditStream, guest_chat
+from services.conversation import conversation_history, record_turn
 from services.search import (
     SearchClient,
     SearchOutcome,
@@ -24,6 +26,7 @@ from services.search import (
     format_search_evidence,
     rank_search_results,
     resolve_search_citations,
+    search_failure_message,
 )
 from services.search import (
     _intent_kind,
@@ -164,6 +167,21 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.categories, "news")
         self.assertEqual(request.time_range, "day")
 
+    async def test_news_today_searches_exact_user_text(self):
+        search_client = FakeSearchClient(
+            SearchOutcome("empty", (), "news today")
+        )
+
+        async def generate(*args, **kwargs):
+            return "I couldn't verify today's news."
+
+        await self.run_chat("news today", search_client, generate)
+
+        request = search_client.requests[0]
+        self.assertEqual(request.query, "news today")
+        self.assertEqual(request.categories, "news")
+        self.assertEqual(request.time_range, "day")
+
     async def test_handler_sends_tardxng_news_params_and_evidence_to_model(self):
         captured_params = []
         captured_evidence = []
@@ -252,10 +270,57 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(search_client.requests), 1)
         query = search_client.requests[0].query
-        self.assertIn("Barcelona", query)
-        self.assertIn("next match", query)
+        self.assertEqual(query, "Barcelona next match")
         self.assertNotIn("Latest message", query)
         self.assertNotIn("@alex", query)
+
+    async def test_greeting_drops_stale_context_but_reply_restores_it(self):
+        search_client = FakeSearchClient()
+        captured = []
+        responses = iter((
+            "Tic-tac-toe: you are X. Choose a square.",
+            "Hey. What's up?",
+            "You placed X in the center.",
+        ))
+
+        async def generate(messages, *args, **kwargs):
+            captured.append(messages)
+            return next(responses)
+
+        context = self.make_context(search_client)
+        reply = self.make_update("center")
+        reply.message.reply_to_message = SimpleNamespace(
+            text="Tic-tac-toe: you are X. Choose a square.",
+        )
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(
+                self.make_update("Let's play tic-tac-toe."),
+                context,
+            )
+            await chat(self.make_update("yo"), context)
+            await chat(reply, context)
+
+        greeting_context = "\n".join(
+            message["content"] for message in captured[1]
+        )
+        resumed_context = "\n".join(
+            message["content"] for message in captured[2]
+        )
+        self.assertNotIn("Tic-tac-toe", greeting_context)
+        self.assertIn("Tic-tac-toe: you are X.", resumed_context)
+        self.assertNotIn("Hey. What's up?", resumed_context)
+        self.assertEqual(search_client.requests, [])
 
     def test_contextual_follow_up_extracts_only_the_subject(self):
         request = build_search_request(
@@ -265,6 +330,49 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 "content": (
                     "Latest message from Alex Example (@alex):\n"
                     "What is Barcelona’s next match?"
+                ),
+            }],
+        )
+        self.assertEqual(request.query, "Barcelona next match")
+
+    def test_follow_up_subject_skips_revision_requests(self):
+        request = build_search_request(
+            "when’s their next match?",
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        "Latest message from Alex Example (@alex):\n"
+                        "What is Barcelona’s next match?"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "Barcelona’s next match is in the schedule.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Latest message from Alex Example (@alex):\n"
+                        "Make it shorter."
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "The answer, shortened.",
+                },
+            ],
+        )
+        self.assertEqual(request.query, "Barcelona next match")
+
+    def test_explicit_contextual_lookup_resolves_subject_first(self):
+        request = build_search_request(
+            "Search for their next match",
+            [{
+                "role": "user",
+                "content": (
+                    "Latest message from Alex Example (@alex):\n"
+                    "Barcelona"
                 ),
             }],
         )
@@ -297,21 +405,57 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(search_client.requests, [])
 
-    async def test_make_it_shorter_makes_zero_search_calls(self):
+    async def test_make_it_shorter_keeps_qualifiers_without_search(self):
         search_client = FakeSearchClient()
+        captured_messages = []
 
-        async def generate(*args, **kwargs):
-            return "Shorter."
+        async def generate(messages, *args, **kwargs):
+            captured_messages.append(messages)
+            return "A tuple is hashable only if all its elements are hashable."
 
-        await self.run_chat(
-            "Make it shorter",
-            search_client,
-            generate,
+        context = self.make_context(search_client)
+        seed_update = self.make_update("How do tuples work as dictionary keys?")
+        history = conversation_history(context, seed_update)
+        record_turn(
+            history,
+            {
+                "role": "user",
+                "content": "How do tuples work as dictionary keys?",
+            },
+            "A tuple is hashable only if all of its elements are hashable.",
         )
+        with (
+            patch(
+                "handlers.chat.is_addressed",
+                AsyncMock(return_value=True),
+            ),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch(
+                "handlers.chat.send_answer",
+                AsyncMock(),
+            ) as send_answer,
+            patch(
+                "handlers.chat.generate_answer",
+                AsyncMock(side_effect=generate),
+            ),
+        ):
+            await chat(self.make_update("make it shorter"), context)
 
         self.assertEqual(search_client.requests, [])
+        self.assertIn(
+            "A tuple is hashable only if all of its elements are hashable.",
+            "\n".join(
+                message["content"]
+                for message in captured_messages[0]
+                if message["role"] == "assistant"
+            ),
+        )
+        self.assertIn(
+            "only if all its elements are hashable",
+            send_answer.await_args.args[1],
+        )
 
-    async def test_make_it_shorter_makes_zero_search_calls(self):
+    async def test_make_it_shorter_without_history_does_not_search(self):
         search_client = FakeSearchClient()
 
         async def generate(*args, **kwargs):
@@ -347,7 +491,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                     for word in {
                         "auth": "authentication",
                         "timeout": "timed out",
-                        "empty": "no usable",
+                        "empty": "available search evidence",
                         "invalid_json": "invalid",
                     }[status].split()
                 )
@@ -713,6 +857,93 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_python_release_requires_official_explicit_latest_fact(self):
+        request = build_search_request("latest Python version")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Python documentation",
+                        "url": "https://docs.python.org/3/",
+                        "content": "Python is a programming language.",
+                    },
+                    {
+                        "title": "Latest Python version 3.14.2",
+                        "url": "https://versions.example.test/python",
+                        "content": (
+                            "Python 3.14.2 is the latest stable release."
+                        ),
+                    },
+                    {
+                        "title": "Python 3.14.2 release",
+                        "url": (
+                            "https://www.python.org/downloads/release/"
+                            "python-3142/"
+                        ),
+                        "content": (
+                            "Python 3.14.2 is the latest stable release."
+                        ),
+                    },
+                ],
+            },
+            request,
+        )
+
+        self.assertEqual(
+            [result.url for result in ranked],
+            [
+                "https://www.python.org/downloads/release/python-3142/",
+            ],
+        )
+        self.assertEqual(request.fact_kind, "python_release")
+        self.assertIn("Python", request.fallback_query)
+
+    def test_barcelona_fixture_requires_upcoming_all_competitions_evidence(self):
+        request = build_search_request("Barcelona next match")
+        ranked = rank_search_results(
+            {
+                "results": [
+                    {
+                        "title": "Barcelona 2-1 Sevilla",
+                        "url": "https://www.laliga.com/match",
+                        "content": (
+                            "Barcelona beat Sevilla 2-1 on March 20, 2026."
+                        ),
+                    },
+                    {
+                        "title": "Barcelona next La Liga match",
+                        "url": "https://www.laliga.com/fixture",
+                        "content": (
+                            "Barcelona will play Sevilla on March 22, 2026."
+                        ),
+                    },
+                    {
+                        "title": "FC Barcelona fixtures",
+                        "url": (
+                            "https://www.fcbarcelona.com/en/football/"
+                            "first-team/schedule"
+                        ),
+                        "content": (
+                            "Next scheduled fixture across all competitions: "
+                            "FC Barcelona vs Sevilla on 2026-03-22."
+                        ),
+                    },
+                ],
+            },
+            request,
+        )
+
+        self.assertEqual(
+            [result.url for result in ranked],
+            [
+                "https://www.fcbarcelona.com/en/football/"
+                "first-team/schedule",
+            ],
+        )
+        self.assertEqual(request.fact_kind, "fixture")
+        self.assertIn("Barcelona", request.fallback_query)
+        self.assertIn("all competitions", request.fallback_query)
+
     def test_freshness_words_do_not_create_news_topic_or_ranking(self):
         barcelona = build_search_request("latest Barcelona match")
         python = build_search_request("latest Python version")
@@ -727,7 +958,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(python.intent, "technical")
         self.assertIn("Python", python.fallback_query)
         self.assertIn("version", python.fallback_query)
-        self.assertIn("documentation", python.fallback_query)
+        self.assertIn("official stable release", python.fallback_query)
 
     def test_news_topic_and_comparison_ranking_are_separate(self):
         news = build_search_request("world news today")
@@ -1003,6 +1234,186 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeout.status, "timeout")
         self.assertEqual(invalid.status, "invalid_json")
 
+    async def test_python_release_retries_once_with_targeted_query(self):
+        request = build_search_request("latest Python version")
+        queries = []
+
+        async def handler(http_request):
+            query = http_request.url.params["q"]
+            queries.append(query)
+            if len(queries) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [{
+                            "title": "Python documentation",
+                            "url": "https://docs.python.org/3/",
+                            "content": (
+                                "Python is a programming language."
+                            ),
+                        }],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{
+                        "title": "Python 3.14.2 release",
+                        "url": (
+                            "https://www.python.org/downloads/release/"
+                            "python-3142/"
+                        ),
+                        "content": (
+                            "Python 3.14.2 is the latest stable release."
+                        ),
+                    }],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(request)
+        finally:
+            await client.close()
+
+        self.assertEqual(queries, [request.query, request.fallback_query])
+        self.assertEqual(outcome.status, "ok")
+        self.assertTrue(outcome.fallback_used)
+        self.assertEqual(
+            outcome.results[0].url,
+            "https://www.python.org/downloads/release/python-3142/",
+        )
+
+    async def test_missing_release_evidence_after_retry_is_specific(self):
+        request = build_search_request("latest Python version")
+        queries = []
+
+        async def handler(http_request):
+            queries.append(http_request.url.params["q"])
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{
+                        "title": "Python documentation",
+                        "url": "https://docs.python.org/3/",
+                        "content": "Python is a programming language.",
+                    }],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            outcome = await client.search(request)
+        finally:
+            await client.close()
+
+        self.assertEqual(queries, [request.query, request.fallback_query])
+        self.assertEqual(outcome.status, "empty")
+        self.assertEqual(outcome.query, request.query)
+        self.assertEqual(
+            search_failure_message(outcome),
+            "I couldn’t verify “latest Python version” from the "
+            "available search evidence.",
+        )
+
+    async def test_news_today_logs_undated_and_retained_results(self):
+        request = build_search_request("news today")
+        published = datetime.now(timezone.utc).isoformat()
+
+        async def handler(http_request):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Undated headline",
+                            "url": "https://news.example.test/undated",
+                            "content": "A current news headline.",
+                        },
+                        {
+                            "title": "Dated headline",
+                            "url": "https://news.example.test/dated",
+                            "publishedDate": published,
+                            "content": "Another current news headline.",
+                        },
+                    ],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "secret",
+            http_client=http_client,
+        )
+        try:
+            with self.assertLogs("services.search", level="INFO") as logs:
+                outcome = await client.search(request)
+        finally:
+            await client.close()
+
+        log_text = "\n".join(logs.output)
+        self.assertIn("count=2", log_text)
+        self.assertIn("unknown", log_text)
+        self.assertIn("missing_publication_date=1", log_text)
+        self.assertIn("retained=1", log_text)
+        self.assertEqual(len(outcome.results), 1)
+        self.assertEqual(
+            outcome.results[0].url,
+            "https://news.example.test/dated",
+        )
+        self.assertIsNotNone(outcome.results[0].published_at)
+
+    async def test_provider_error_is_logged_without_credentials(self):
+        async def handler(http_request):
+            return httpx.Response(
+                502,
+                json={"error": "authorization=provider-secret is invalid"},
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient(
+            "https://tardxng.test",
+            "api-secret",
+            http_client=http_client,
+        )
+        try:
+            with self.assertLogs("services.search", level="WARNING") as logs:
+                outcome = await client.search(
+                    SearchRequest("test", fallback_query=None)
+                )
+        finally:
+            await client.close()
+
+        log_text = "\n".join(logs.output)
+        self.assertEqual(outcome.status, "http")
+        self.assertIn("provider error", log_text)
+        self.assertIn("[REDACTED]", log_text)
+        self.assertNotIn("provider-secret", log_text)
+        self.assertNotIn("api-secret", log_text)
+
     async def test_empty_results_and_redirect_are_distinct(self):
         async def handler(request):
             if "empty" in str(request.url):
@@ -1040,13 +1451,11 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             "obscure technical behavior",
         )
 
-    def test_news_filter_only_applies_to_time_sensitive_news(self):
-        news = build_search_request("News about Barcelona")
-        headlines = build_search_request("Today's headlines")
-        self.assertEqual(news.categories, "news")
-        self.assertIsNone(news.time_range)
-        self.assertEqual(headlines.categories, "news")
-        self.assertEqual(headlines.time_range, "day")
+    def test_news_today_uses_exact_query_and_day_range(self):
+        request = build_search_request("news today")
+        self.assertEqual(request.query, "news today")
+        self.assertEqual(request.categories, "news")
+        self.assertEqual(request.time_range, "day")
 
     def test_comparison_requests_more_evidence(self):
         request = build_search_request(

@@ -67,6 +67,17 @@ _INSTRUCTION_REQUEST = re.compile(
     r"guide me through|install|configure|set up)\b",
     re.IGNORECASE,
 )
+_COMPARISON_REQUEST = re.compile(
+    r"\b(?:compare|versus|vs\.?|difference between|compared with)\b",
+    re.IGNORECASE,
+)
+_TABLE_REQUEST = re.compile(r"\b(?:table|tabular)\b", re.IGNORECASE)
+_CODE_REQUEST = re.compile(
+    r"\b(?:code|script|snippet|example)\b|"
+    r"\b(?:python|javascript|typescript|bash|shell|sql)\s+"
+    r"(?:read|load|parse|write|create|convert|query|download)\b",
+    re.IGNORECASE,
+)
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
@@ -198,8 +209,18 @@ def _validated_sources(sources):
 
 
 def intent_for_request(text, known_intent=None):
-    if known_intent == "comparison":
+    if (
+        known_intent == "comparison"
+        or (
+            isinstance(text, str)
+            and _COMPARISON_REQUEST.search(text)
+        )
+    ):
         return "comparison"
+    if isinstance(text, str) and _TABLE_REQUEST.search(text):
+        return "table"
+    if isinstance(text, str) and _CODE_REQUEST.search(text):
+        return "code"
     if isinstance(text, str) and _INSTRUCTION_REQUEST.search(text):
         return "instructions"
     return known_intent
@@ -592,7 +613,7 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
         heading = _HEADING_PATTERN.match(line)
         if heading:
             blocks.append((
-                "paragraph",
+                "heading",
                 f"<p>{_inline(heading.group(2), sources, cited_urls)}</p>",
                 (),
             ))
@@ -670,20 +691,19 @@ def _render_markdown(text, streaming=False, sources=None, intent=None):
         ):
             paragraph.append(lines[index])
             index += 1
-        if intent == "instructions":
-            steps = _sequential_steps(paragraph, streaming)
-            if steps:
-                blocks.append((
-                    "ordered_list",
-                    "<ol>"
-                    + "".join(
-                        f"<li>{_inline(step, sources, cited_urls)}</li>"
-                        for step in steps
-                    )
-                    + "</ol>",
-                    (),
-                ))
-                continue
+        steps = _sequential_steps(paragraph, streaming)
+        if steps:
+            blocks.append((
+                "ordered_list",
+                "<ol>"
+                + "".join(
+                    f"<li>{_inline(step, sources, cited_urls)}</li>"
+                    for step in steps
+                )
+                + "</ol>",
+                (),
+            ))
+            continue
         if len(paragraph) == 1 and _whole_bold(paragraph[0]) is not None:
             paragraph = [_whole_bold(paragraph[0])]
         kind = (
@@ -993,9 +1013,9 @@ def fits_mobile(table):
 
 
 def layout_for(intent, blocks):
-    if len(blocks) == 1 and blocks[0].kind == "paragraph":
+    if len(blocks) == 1 and blocks[0].kind in {"paragraph", "heading"}:
         return "plain"
-    if intent == "comparison":
+    if intent in {"comparison", "table"}:
         table = next((block for block in blocks if block.kind == "table"), None)
         if table:
             return "table" if fits_mobile(table) else "labeled_rows"
@@ -1006,7 +1026,7 @@ def layout_for(intent, blocks):
     return "flow"
 
 
-def _labeled_table(table):
+def labeled_table_html(table):
     rows = re.findall(r"<tr>(.*?)</tr>", table.rich)
     if len(rows) < 2:
         return table.rich
@@ -1037,8 +1057,11 @@ def render_answer(text, intent=None, sources=None, streaming=False):
         intent=intent,
     )
     blocks = []
+    emphasize_headings = len(parsed) > 1
     for parsed_block in parsed:
         kind, rich, rows = parsed_block[:3]
+        if kind == "heading" and emphasize_headings:
+            rich = f"<p><b>{rich[3:-4]}</b></p>"
         if rich:
             block_plain = (
                 parsed_block[3]
@@ -1056,7 +1079,7 @@ def render_answer(text, intent=None, sources=None, streaming=False):
                     if block.kind == "table"
                     else block.kind
                 ),
-                _labeled_table(block)
+                labeled_table_html(block)
                 if block.kind == "table"
                 else block.rich,
                 block.plain,

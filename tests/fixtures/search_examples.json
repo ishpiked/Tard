@@ -45,20 +45,20 @@
     "expected_query": "Barcelona next match",
     "results": [
       {
-        "title": "Barcelona next match",
-        "url": "https://example.test/barcelona-next-match",
-        "content": "Barcelona's next match is Friday at 20:00 UTC."
+        "title": "FC Barcelona fixtures",
+        "url": "https://www.fcbarcelona.com/en/football/first-team/schedule",
+        "content": "Next scheduled fixture across all competitions: FC Barcelona vs Sevilla on 2026-03-22."
       }
     ],
     "selected_urls": [
-      "https://example.test/barcelona-next-match"
+      "https://www.fcbarcelona.com/en/football/first-team/schedule"
     ],
     "selected_chunks": [
-      "Barcelona's next match is Friday at 20:00 UTC."
+      "Next scheduled fixture across all competitions: FC Barcelona vs Sevilla on 2026-03-22."
     ],
     "rejected_urls": [],
     "rejected_chunks": [],
-    "expected_claim": "20:00 UTC",
+    "expected_claim": "2026-03-22",
     "expected_source_ids": ["1"]
   },
   {

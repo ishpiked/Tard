@@ -28,7 +28,11 @@ from services.conversation import (
     history_messages,
     record_turn,
 )
-from services.formatting import format_answer, render_answer
+from services.formatting import (
+    format_answer,
+    intent_for_request,
+    render_answer,
+)
 from services.messaging import (
     RichMessageDraft,
     _preview_rich_message,
@@ -311,6 +315,60 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Option | Cost", plain_text(comparison))
         self.assertEqual(steps, "<ol><li>First</li><li>Second</li></ol>")
 
+    def test_request_intent_guides_structure_without_inventing_content(self):
+        self.assertIsNone(intent_for_request("yo"))
+        self.assertEqual(
+            intent_for_request("how do i set up a venv"),
+            "instructions",
+        )
+        self.assertEqual(intent_for_request("list vs tuple"), "comparison")
+        self.assertEqual(intent_for_request("put that in a table"), "table")
+        self.assertEqual(intent_for_request("python read a csv"), "code")
+
+        steps = render_answer(
+            "First, create the environment. Then, run "
+            "`python -m venv .venv --clear`. Finally, activate it.",
+            intent="instructions",
+        )
+        self.assertEqual(steps.layout, "steps")
+        self.assertIn("<ol>", steps.rich)
+        self.assertIn("python -m venv .venv --clear", steps.plain)
+
+        comparison = render_answer(
+            "| Feature | List | Tuple |\n"
+            "| --- | --- | --- |\n"
+            "| Mutable | Yes | No |\n"
+            "| Syntax | [] | () |",
+            intent="comparison",
+        )
+        self.assertEqual(comparison.layout, "table")
+        self.assertIn("<table>", comparison.rich)
+        self.assertIn("Mutable", comparison.plain)
+
+        prose_table = render_answer(
+            "Lists are mutable, while tuples are immutable.",
+            intent=intent_for_request("put that in a table"),
+        )
+        prose_code = render_answer(
+            "Python's csv module reads rows from a CSV file.",
+            intent=intent_for_request("python read a csv"),
+        )
+        self.assertNotIn("<table>", prose_table.rich)
+        self.assertNotIn("<pre><code", prose_code.rich)
+        self.assertIn("mutable", prose_table.plain)
+        self.assertIn("csv module", prose_code.plain)
+
+    def test_headings_are_bold_labels_only_in_structured_answers(self):
+        structured = render_answer(
+            "## Install\nRun the installer.\n\n## Verify\nCheck the version."
+        )
+        self.assertIn("<b>Install</b>", structured.rich)
+        self.assertIn("<b>Verify</b>", structured.rich)
+        self.assertEqual(
+            render_answer("## A quick note").rich,
+            "<p>A quick note</p>",
+        )
+
     def test_partial_structured_content_keeps_rich_formatting(self):
         code = _preview_rich_message("Intro\n\n```python\nprint('<tag>')")
         table = _preview_rich_message(
@@ -443,7 +501,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Alex Example (@alex)", normalized["content"])
         self.assertNotIn("@tardbot", normalized["content"])
 
-    async def test_same_reply_context_survives_different_short_intents(self):
+    async def test_fixture_reply_context_distinguishes_short_requests(self):
         fixture_path = os.path.join(
             os.path.dirname(__file__),
             "fixtures",
@@ -512,7 +570,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn(case["expected"], model_text)
 
-    async def test_same_reply_context_survives_different_short_intents(self):
+    async def test_direct_reply_context_preserves_reference(self):
         target = SimpleNamespace(
             text="He wrote, 'You chink.'",
             caption=None,
@@ -705,7 +763,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
                 "parameters": parameters,
             })
             if self.fail:
-                raise BadRequest("rejected")
+                raise BadRequest("Can't parse entities: unsupported HTML tag")
 
     def make_update(self, text, chat_id=7):
         message = FakeMessage(text, chat_id=chat_id)
@@ -1549,7 +1607,7 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             if call["url"].endswith("/sendRichMessage")
         ]
         self.assertEqual(answer, raw_output)
-        self.assertIn("<p>Comparison</p>", rendered)
+        self.assertIn("<p><b>Comparison</b></p>", rendered)
         self.assertIn("<ol>", rendered)
         self.assertIn("<table>", rendered)
         self.assertIn("<pre><code", rendered)
@@ -2188,6 +2246,54 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             {"message_id": 4},
         )
 
+    async def test_html_fallback_uses_supported_tags_and_keeps_topic_targeting(self):
+        message = Message.de_json({
+            "message_id": 4,
+            "date": 1,
+            "message_thread_id": 12,
+            "is_topic_message": True,
+            "chat": {"id": -7, "type": "supergroup"},
+            "from": {
+                "id": 18,
+                "is_bot": False,
+                "first_name": "Alex",
+            },
+            "text": "Question",
+        }, self.bot)
+
+        class RejectingBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest(
+                    "Bad Request: can't parse entities: unsupported rich tag"
+                )
+
+        await send_answer(
+            message,
+            "It's context & details.\n\nThis is the **Label**.\n\n"
+            "```python\nprint('<tag>')\n```\n\n"
+            "[Source](https://docs.example.test/page?a=1&b=2)",
+            RejectingBot(),
+        )
+        call = self.request.calls[0]
+        parameters = call["parameters"]
+        html = parameters["text"]
+        self.assertTrue(call["url"].endswith("/sendMessage"))
+        self.assertEqual(parameters["parse_mode"], "HTML")
+        self.assertEqual(parameters["message_thread_id"], "12")
+        self.assertEqual(
+            json.loads(parameters["reply_parameters"]),
+            {"message_id": 4},
+        )
+        self.assertIn("It's context &amp; details.", html)
+        self.assertIn("<b>Label</b>", html)
+        self.assertIn("<pre><code", html)
+        self.assertIn("&lt;tag&gt;", html)
+        self.assertIn(
+            '<a href="https://docs.example.test/page?a=1&amp;b=2">Source</a>',
+            html,
+        )
+        self.assertNotIn("<br", html)
+
     async def test_guest_rich_send_uses_sdk_result_serialization(self):
         update = SimpleNamespace(
             guest_message=SimpleNamespace(guest_query_id="query-id"),
@@ -2202,6 +2308,36 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rich_content, {
             "rich_message": {"html": "<p>A short answer.</p>"},
         })
+
+    async def test_guest_citation_is_serialized_as_one_validated_link(self):
+        update = SimpleNamespace(
+            guest_message=SimpleNamespace(guest_query_id="query-id"),
+            update_id=53,
+        )
+        await answer_guest_query(
+            update,
+            SimpleNamespace(bot=self.bot),
+            "The release is current [1].",
+            sources={
+                "1": {
+                    "url": "https://docs.example.test/releases",
+                    "title": "Official release notes",
+                },
+                "2": {
+                    "url": "javascript:alert(1)",
+                    "title": "Untrusted",
+                },
+            },
+        )
+        call = self.request.calls[0]
+        result = json.loads(call["parameters"]["result"])
+        rich_html = result["input_message_content"]["rich_message"]["html"]
+        self.assertEqual(
+            rich_html,
+            '<p>The release is current <a href="https://docs.example.test/releases">[1]</a>.</p>',
+        )
+        self.assertEqual(rich_html.count("<a "), 1)
+        self.assertNotIn("Sources", rich_html)
 
     async def test_rejected_guest_rich_payload_falls_back_once(self):
         class GuestFallbackBot:
@@ -2249,17 +2385,98 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
 
             async def do_api_request(self, endpoint, parameters):
                 self.rich_calls += 1
-                raise BadRequest("rejected")
+                raise BadRequest(
+                    "Bad Request: can't parse entities: "
+                    "One spoiler secret answer."
+                )
 
         bot = RejectingBot()
-        await send_answer(message, "One ||spoiler secret|| answer.", bot)
+        with self.assertLogs("services.messaging", level="WARNING") as captured:
+            await send_answer(message, "One ||spoiler secret|| answer.", bot)
+        self.assertNotIn(
+            "spoiler secret",
+            "\n".join(captured.output),
+        )
         self.assertEqual(bot.rich_calls, 1)
         self.assertEqual(len(message.replies), 1)
         self.assertIn("spoiler secret", message.replies[0])
         self.assertIn("One", message.replies[0])
+        self.assertEqual(message.reply_options[0]["parse_mode"], "HTML")
         self.assertEqual(
             message.reply_options[0]["reply_parameters"].message_id,
             message.message_id,
+        )
+
+    async def test_unsupported_rich_method_falls_back_to_html(self):
+        message = FakeMessage("short answer")
+
+        class UnsupportedRichBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest("Method sendRichMessage not found")
+
+        await send_answer(message, "This is **bold**.", UnsupportedRichBot())
+        self.assertEqual(len(message.replies), 1)
+        self.assertEqual(message.reply_options[0]["parse_mode"], "HTML")
+        self.assertIn("<b>bold</b>", message.replies[0])
+
+    async def test_html_format_rejection_uses_plain_only_for_that_chunk(self):
+        class HtmlRejectingMessage(FakeMessage):
+            def __init__(self):
+                super().__init__("answer")
+                self.html_attempts = 0
+
+            async def reply_text(self, text, **kwargs):
+                if kwargs.get("parse_mode") == "HTML":
+                    self.html_attempts += 1
+                    raise BadRequest("Can't parse entities")
+                return await super().reply_text(text, **kwargs)
+
+        message = HtmlRejectingMessage()
+
+        class FormattingRejectingBot:
+            async def do_api_request(self, endpoint, parameters):
+                raise BadRequest("Can't parse entities: unsupported rich tag")
+
+        await send_answer(
+            message,
+            "Keep <literal> & apostrophe's text readable.",
+            FormattingRejectingBot(),
+        )
+        self.assertEqual(message.html_attempts, 1)
+        self.assertEqual(message.replies, ["Keep <literal> & apostrophe's text readable."])
+
+    async def test_rejected_second_chunk_only_falls_back_for_that_chunk(self):
+        message = FakeMessage("large response")
+
+        class RejectSecondBot:
+            def __init__(self):
+                self.rich_calls = []
+
+            async def do_api_request(self, endpoint, parameters):
+                self.rich_calls.append(parameters)
+                if len(self.rich_calls) == 2:
+                    raise BadRequest(
+                        "Bad Request: can't parse entities: unsupported tag"
+                    )
+                return {"message_id": len(self.rich_calls)}
+
+        bot = RejectSecondBot()
+        await send_answer(
+            message,
+            ("A" * 17000) + "\n\n" + ("B" * 17000),
+            bot,
+        )
+
+        self.assertEqual(len(bot.rich_calls), 2)
+        self.assertGreater(len(message.replies), 1)
+        self.assertTrue(all("B" * 100 in reply for reply in message.replies))
+        self.assertTrue(all("A" * 100 not in reply for reply in message.replies))
+        self.assertEqual(message.reply_options[0]["parse_mode"], "HTML")
+        self.assertTrue(
+            all(
+                options.get("do_quote") is False
+                for options in message.reply_options[1:]
+            )
         )
 
     async def test_long_answer_splits_at_complete_block_boundaries(self):

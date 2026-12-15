@@ -52,6 +52,14 @@ _CONTEXTUAL_PRONOUN = re.compile(
     r"\b(?:their|its|his|her|they|it)\b",
     re.IGNORECASE,
 )
+_SUBJECTLESS_FOLLOW_UP = re.compile(
+    r"^\s*(?:more|follow\s+up|again|with\b|and\b|but\b|instead\b|"
+    r"same\b|nah\b|no\b|actually\b|yes\b|yeah\b|"
+    r"make\s+(?:it|this|that)\b|keep\s+(?:it|this|that)\b|"
+    r"shorter\b|longer\b|simpler\b|rewrite\b|rephrase\b|"
+    r"continue\b|expand\b|what about\b|how about\b)",
+    re.IGNORECASE,
+)
 _FOLLOW_UP_LOOKUP = re.compile(
     r"\b(?:"
     r"next|latest|current|today|score|scores|standings|"
@@ -60,6 +68,61 @@ _FOLLOW_UP_LOOKUP = re.compile(
     r"look|lookup|find|search|check|browse"
     r")\b",
     re.IGNORECASE,
+)
+_RELEASE_LOOKUP = re.compile(
+    r"\b(?:latest|current|newest)\b.*\b(?:version|release)\b|"
+    r"\b(?:version|release)\b.*\b(?:latest|current|newest)\b",
+    re.IGNORECASE,
+)
+_FIXTURE_LOOKUP = re.compile(
+    r"\b(?:next\s+(?:match|game)|upcoming\s+(?:match|game)|"
+    r"fixture|fixtures|schedule)\b",
+    re.IGNORECASE,
+)
+_VERSION_NUMBER = re.compile(
+    r"\b(?:python\s*)?3\.\d+(?:\.\d+)?\b",
+    re.IGNORECASE,
+)
+_LATEST_RELEASE_CLAIM = re.compile(
+    r"\b(?:latest|current|newest|most recent|stable release)\b",
+    re.IGNORECASE,
+)
+_UPCOMING_FIXTURE = re.compile(
+    r"\b(?:next|upcoming|scheduled|fixture|will play|will face)\b",
+    re.IGNORECASE,
+)
+_FIXTURE_OPPONENT = re.compile(
+    r"\b(?:vs\.?|versus|against|face[sd]?|play[sd]?)\b",
+    re.IGNORECASE,
+)
+_FIXTURE_DATE = re.compile(
+    r"\b(?:20\d{2}-\d{1,2}-\d{1,2}|"
+    r"(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+    r"(?:uary|ruary|ch|il|e|y|ust|tember|ober|ember)?\s+\d{1,2})\b",
+    re.IGNORECASE,
+)
+_OFFICIAL_FIXTURE_DOMAINS = (
+    "fcbarcelona.com",
+    "laliga.com",
+    "uefa.com",
+    "fifa.com",
+    "rfef.es",
+    "premierleague.com",
+    "bundesliga.com",
+    "seriea.com",
+    "legaseriea.it",
+    "ligue1.com",
+    "mlssoccer.com",
+)
+_TRUSTED_FIXTURE_PUBLISHERS = (
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "espn.com",
+    "reuters.com",
+    "skysports.com",
+    "theguardian.com",
 )
 
 
@@ -72,6 +135,7 @@ class SearchRequest:
     requires_multiple: bool = False
     entity: str = ""
     intent: str = "general"
+    fact_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -97,6 +161,7 @@ class SearchOutcome:
     results: tuple
     query: str
     fallback_used: bool = False
+    provider_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -156,7 +221,13 @@ def _latest_prior_request(prior_messages):
             content,
             re.DOTALL,
         )
-        return match.group(1).strip() if match else content.strip()
+        request = match.group(1).strip() if match else content.strip()
+        if _SUBJECTLESS_FOLLOW_UP.match(request) or (
+            _CONTEXTUAL_PRONOUN.search(request)
+            and _FOLLOW_UP_LOOKUP.search(request)
+        ):
+            continue
+        return request
     return None
 
 
@@ -205,48 +276,52 @@ def build_search_request(text, prior_messages=None):
 
     explicit_query = _extract_explicit_query(text)
     if explicit_query:
+        if _CONTEXTUAL_PRONOUN.search(explicit_query):
+            query = _resolve_contextual_query(text, prior_messages)
+            return _make_request(query) if query else None
         return _make_request(explicit_query)
+
+    if _CONTEXTUAL_PRONOUN.search(text):
+        if not _FOLLOW_UP_LOOKUP.search(text):
+            return None
+        query = _resolve_contextual_query(text, prior_messages)
+        return _make_request(query) if query else None
 
     has_lookup_intent = bool(
         _AUTOMATIC_SEARCH.search(text)
         or _NEWS_TOPIC.search(text)
+        or _FIXTURE_LOOKUP.search(text)
     )
     if not has_lookup_intent:
-        if (
-            not _CONTEXTUAL_PRONOUN.search(text)
-            or not _FOLLOW_UP_LOOKUP.search(text)
-        ):
-            return None
-        prior = _latest_prior_request(prior_messages)
-        subject = _subject_from_prior(prior) if prior else None
-        if not subject:
-            return None
-        query = _CONTEXTUAL_PRONOUN.sub(subject, text)
-        query = re.sub(
-            r"(?i)^(?:please\s+)?(?:when(?:['’]s| is)|"
-            r"what(?:['’]s| is)|where(?:['’]s| is)|"
-            r"who(?:['’]s| is))\s+",
-            "",
-            query,
-        )
-        query = re.sub(
-            r"(?i)\b(?:their|its|his|her|they|it)\b",
-            subject,
-            query,
-        )
-        query = re.sub(
-            r"(?i)^(?:please\s+)?(?:"
-            r"look(?:\s+for)?|find|search(?:\s+for)?|"
-            r"check(?:\s+for)?|browse"
-            r")\s+",
-            "",
-            query,
-        )
-        query = re.sub(r"(?i)\s+up$", "", query)
-        return _make_request(query)
+        return None
 
     query = text.strip(" \t\r\n.,!?;:")
     return _make_request(query)
+
+
+def _resolve_contextual_query(text, prior_messages):
+    prior = _latest_prior_request(prior_messages)
+    subject = _subject_from_prior(prior) if prior else None
+    if not subject:
+        return None
+    query = _CONTEXTUAL_PRONOUN.sub(subject, text)
+    query = re.sub(
+        r"(?i)^(?:please\s+)?(?:when(?:['’]s| is)|"
+        r"what(?:['’]s| is)|where(?:['’]s| is)|"
+        r"who(?:['’]s| is))\s+",
+        "",
+        query,
+    )
+    query = re.sub(
+        r"(?i)^(?:please\s+)?(?:"
+        r"look(?:\s+for)?|find|search(?:\s+for)?|"
+        r"check(?:\s+for)?|browse"
+        r")\s+",
+        "",
+        query,
+    )
+    query = re.sub(r"(?i)\s+up$", "", query)
+    return query
 
 
 def _make_request(query):
@@ -266,7 +341,19 @@ def _make_request(query):
         else None
     )
     entity = _entity_from_query(query)
-    if intent == "technical":
+    fact_kind = ""
+    if "python" in entity.lower() and _RELEASE_LOOKUP.search(query):
+        fact_kind = "python_release"
+    elif _FIXTURE_LOOKUP.search(query):
+        fact_kind = "fixture"
+    if fact_kind == "python_release":
+        fallback_query = f"{query} official stable release"
+    elif fact_kind == "fixture":
+        fallback_query = (
+            f"{query} upcoming fixture across all competitions "
+            "official schedule"
+        )
+    elif intent == "technical":
         fallback_query = f"{query} official documentation"
     elif intent == "news" and is_news_topic:
         fallback_query = f"{query} latest"
@@ -289,6 +376,7 @@ def _make_request(query):
         )),
         entity=entity,
         intent=intent,
+        fact_kind=fact_kind,
     )
 
 
@@ -396,6 +484,67 @@ def _authority_score(url, intent):
     ):
         return 0.5
     return 0.0
+
+
+def _official_domain(url, domains):
+    host = (urlsplit(url).hostname or "").lower()
+    return any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in domains
+    )
+
+
+def _credible_fixture_source(url, entity):
+    if _official_domain(
+        url,
+        (*_OFFICIAL_FIXTURE_DOMAINS, *_TRUSTED_FIXTURE_PUBLISHERS),
+    ):
+        return True
+    host = (urlsplit(url).hostname or "").lower()
+    domain_name = ".".join(host.split(".")[:-1])
+    entity_terms = (
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9]+", entity)
+        if len(term) >= 4
+    )
+    return any(term in domain_name for term in entity_terms)
+
+
+def _supports_requested_fact(title, content, url, request):
+    text = f"{title} {content}"
+    if request.fact_kind == "python_release":
+        return bool(
+            _official_domain(url, ("python.org",))
+            and any(
+                re.search(r"\bpython\b", sentence, re.IGNORECASE)
+                and _VERSION_NUMBER.search(sentence)
+                and _LATEST_RELEASE_CLAIM.search(sentence)
+                for sentence in (
+                    title,
+                    *re.split(r"(?<=[.!?])\s+", content),
+                )
+            )
+        )
+    if request.fact_kind == "fixture":
+        if not _credible_fixture_source(url, request.entity):
+            return False
+        if not (
+            _UPCOMING_FIXTURE.search(text)
+            and _FIXTURE_OPPONENT.search(text)
+            and _FIXTURE_DATE.search(text)
+        ):
+            return False
+        if "barcelona" not in request.entity.lower():
+            return True
+        path = urlsplit(url).path.lower()
+        return bool(
+            "all competitions" in text.lower()
+            or (
+                _official_domain(url, ("fcbarcelona.com",))
+                and re.search(r"\b(?:schedule|fixtures?)\b", path)
+            )
+        )
+    return True
 
 
 def _entity_conflict(text, entity):
@@ -544,11 +693,53 @@ def _select_results(results, request):
     return tuple(selected)
 
 
-def _parse_results(data, request):
+def _raw_result_summaries(raw_results):
+    summaries = []
+    for item in raw_results[:10]:
+        if not isinstance(item, dict):
+            summaries.append(("", "", "unknown"))
+            continue
+        title = item.get("title")
+        title = title if isinstance(title, str) else ""
+        title = re.sub(r"[\r\n\t]+", " ", title).strip()
+        title = re.sub(
+            r"(?i)\bBearer\s+\S+",
+            "Bearer [REDACTED]",
+            title,
+        )
+        title = re.sub(
+            r"(?i)\b(api[_ -]?key|token|authorization)\b"
+            r"\s*[:=]\s*\S+",
+            r"\1=[REDACTED]",
+            title,
+        )
+        title = title[:120]
+        url = item.get("url")
+        canonical = _canonical_url(url.strip()) if isinstance(url, str) else None
+        domain = urlsplit(canonical).hostname if canonical else ""
+        published_at = _parse_published_at(item)
+        published = published_at.isoformat() if published_at else "unknown"
+        summaries.append((title, domain or "", published))
+    return tuple(summaries)
+
+
+def _parse_results(data, request, diagnostics=None):
     raw_results = data.get("results") if isinstance(data, dict) else None
     if not isinstance(raw_results, list):
+        if diagnostics is not None:
+            diagnostics.update({
+                "raw_count": 0,
+                "raw_results": (),
+                "missing_publication_date": 0,
+                "outside_day_range": 0,
+                "unsupported_fact": 0,
+                "retained": 0,
+            })
         return []
 
+    missing_publication_date = 0
+    outside_day_range = 0
+    unsupported_fact = 0
     terms = _query_terms(request.query)
     entity_terms = (
         _query_terms(request.entity)
@@ -588,12 +779,22 @@ def _parse_results(data, request):
         published_at = _parse_published_at(item)
         if request.time_range == "day":
             if published_at is None:
+                missing_publication_date += 1
                 continue
             age_seconds = (
                 datetime.now(timezone.utc) - published_at
             ).total_seconds()
             if age_seconds < 0 or age_seconds > 86400:
+                outside_day_range += 1
                 continue
+        if not _supports_requested_fact(
+            title,
+            content,
+            url,
+            request,
+        ):
+            unsupported_fact += 1
+            continue
         exact_entity = bool(entity_terms) and (
             any(entity_matches)
             if request.intent == "comparison"
@@ -654,7 +855,17 @@ def _parse_results(data, request):
         key=lambda item: item[0],
         reverse=True,
     )
-    return [item[2] for item in ranked]
+    results = [item[2] for item in ranked]
+    if diagnostics is not None:
+        diagnostics.update({
+            "raw_count": len(raw_results),
+            "raw_results": _raw_result_summaries(raw_results),
+            "missing_publication_date": missing_publication_date,
+            "outside_day_range": outside_day_range,
+            "unsupported_fact": unsupported_fact,
+            "retained": len(results),
+        })
+    return results
 
 
 def rank_search_results(data, request):
@@ -691,6 +902,38 @@ class SearchClient:
     async def close(self):
         await self.http_client.aclose()
 
+    @staticmethod
+    def _provider_error(data):
+        if not isinstance(data, dict):
+            return None
+        error = data.get("error")
+        if isinstance(error, dict):
+            error = error.get("message") or error.get("type")
+        if not isinstance(error, str) or not error.strip():
+            return None
+        message = error.strip()
+        message = re.sub(
+            r"(?i)\bBearer\s+\S+",
+            "Bearer [REDACTED]",
+            message,
+        )
+        message = re.sub(
+            r"(?i)\b(api[_ -]?key|token|authorization)\b"
+            r"\s*[:=]\s*(['\"]?)[^,\s;'\"}]+",
+            r"\1=[REDACTED]",
+            message,
+        )
+        message = re.sub(r"https?://\S+", "[URL]", message)
+        return message[:200]
+
+    def _log_provider_error(self, status_code, error):
+        if error:
+            logger.warning(
+                "Search provider error (http_status=%s, detail=%s).",
+                status_code,
+                error,
+            )
+
     async def _search_once(self, query, request, deadline):
         params = {
             "q": query,
@@ -715,17 +958,64 @@ class SearchClient:
         except httpx.RequestError:
             return SearchOutcome("http", (), query)
 
-        if response.status_code in {401, 403}:
-            return SearchOutcome("auth", (), query)
-        if 300 <= response.status_code < 400:
-            return SearchOutcome("redirect", (), query)
-        if response.status_code >= 400:
-            return SearchOutcome("http", (), query)
         try:
             data = response.json()
         except (json.JSONDecodeError, ValueError):
+            data = None
+        provider_error = self._provider_error(data)
+        if response.status_code in {401, 403}:
+            self._log_provider_error(
+                response.status_code,
+                provider_error,
+            )
+            return SearchOutcome(
+                "auth",
+                (),
+                query,
+                provider_error=provider_error,
+            )
+        if 300 <= response.status_code < 400:
+            return SearchOutcome("redirect", (), query)
+        if response.status_code >= 400:
+            self._log_provider_error(
+                response.status_code,
+                provider_error,
+            )
+            return SearchOutcome(
+                "http",
+                (),
+                query,
+                provider_error=provider_error,
+            )
+        if data is None:
             return SearchOutcome("invalid_json", (), query)
-        results = tuple(_parse_results(data, request))
+        if provider_error:
+            self._log_provider_error(
+                response.status_code,
+                provider_error,
+            )
+            return SearchOutcome(
+                "provider_error",
+                (),
+                query,
+                provider_error=provider_error,
+            )
+        diagnostics = {}
+        results = tuple(_parse_results(data, request, diagnostics))
+        logger.info(
+            "Search raw results (count=%s, items=%s).",
+            diagnostics["raw_count"],
+            diagnostics["raw_results"],
+        )
+        logger.info(
+            "Search result filtering "
+            "(missing_publication_date=%s, outside_day_range=%s, "
+            "unsupported_fact=%s, retained=%s).",
+            diagnostics["missing_publication_date"],
+            diagnostics["outside_day_range"],
+            diagnostics["unsupported_fact"],
+            diagnostics["retained"],
+        )
         if results:
             return SearchOutcome("ok", results, query)
         return SearchOutcome("empty", (), query)
@@ -823,7 +1113,13 @@ class SearchClient:
                     fallback_used=True,
                 )
             elif primary.status == "empty":
-                primary = fallback
+                primary = SearchOutcome(
+                    fallback.status,
+                    fallback.results,
+                    request.query,
+                    fallback_used=True,
+                    provider_error=fallback.provider_error,
+                )
 
         if primary.status == "ok":
             primary = SearchOutcome(
@@ -835,9 +1131,11 @@ class SearchClient:
 
         logger.info(
             "Search request "
-            "(outcome=%s, result_count=%s, duration_ms=%.1f).",
+            "(outcome=%s, result_count=%s, provider_error=%s, "
+            "duration_ms=%.1f).",
             primary.status,
             len(primary.results),
+            primary.provider_error,
             (time.perf_counter() - started) * 1000,
         )
         return primary
@@ -908,15 +1206,21 @@ def resolve_search_citations(answer, outcome):
 
 
 def search_failure_message(outcome):
+    if outcome.status == "empty":
+        requested = re.sub(r"\s+", " ", outcome.query).strip()
+        if requested:
+            return (
+                f"I couldn’t verify “{requested}” from the available "
+                "search evidence."
+            )
+        return "I couldn’t verify the requested information from search evidence."
     reason = {
         "auth": "the search service rejected authentication",
         "timeout": "the live search timed out",
         "empty": "the live search returned no usable results",
         "invalid_json": "the search service returned invalid data",
         "redirect": "the search service redirected unexpectedly",
+        "provider_error": "the search provider reported an error",
         "http": "the search service was unavailable",
     }.get(outcome.status, "the live search failed")
-    return (
-        f"I couldn’t verify that with live search because {reason}. "
-        "I won’t present it as current or verified."
-    )
+    return f"I couldn’t verify that with live search because {reason}."

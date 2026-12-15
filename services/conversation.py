@@ -7,6 +7,26 @@ MAX_HISTORY_CHARS = 12000
 MAX_TURN_CHARS = 6000
 MAX_REPLY_CONTEXT_CHARS = 6000
 MAX_LATEST_REQUEST_CHARS = 6000
+_STANDALONE_GREETING = re.compile(
+    r"^(?:yo|sup|hi|hello|hey|hiya|howdy)"
+    r"(?:\s+there)?(?:\s+what(?:'s| is)\s+up)?[.!?,\s]*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_TOPIC_CHANGE = re.compile(
+    r"^\s*(?:new topic|different question|unrelated|"
+    r"changing the subject|switching topics|by the way)\b",
+    re.IGNORECASE,
+)
+_CONTEXTUAL_FOLLOW_UP = re.compile(
+    r"^\s*(?:more|follow\s+up|with|and|but|also|instead|again|same|"
+    r"nah|no|actually|yes|yeah|yep|nope|okay|ok|"
+    r"what about|how about|make\s+(?:it|this|that)|"
+    r"keep\s+(?:it|this|that)|shorter|longer|simpler|"
+    r"rewrite|rephrase|continue|expand|explain more)\b"
+    r"|\b(?:it|that|those|these|their|his|her|they|them|"
+    r"another|same|second|first|other one)\b",
+    re.IGNORECASE,
+)
 _IGNORED_RICH_FIELDS = {
     "type", "url", "id", "file_id", "media", "media_url", "emoji_id",
     "thumbnail", "thumbnail_url", "latitude", "longitude", "zoom",
@@ -169,7 +189,14 @@ def conversation_lock(context, update):
 def history_messages(history):
     selected = []
     used_chars = 0
-    for turn in reversed(history[-MAX_HISTORY_TURNS:]):
+    relevant_turns = [
+        turn
+        for turn in history
+        if not _STANDALONE_GREETING.fullmatch(
+            _latest_request_from_turn(turn)
+        )
+    ]
+    for turn in reversed(relevant_turns[-MAX_HISTORY_TURNS:]):
         user_message = turn["user"]
         assistant_message = turn["assistant"]
         turn_chars = sum(
@@ -186,6 +213,37 @@ def history_messages(history):
     for turn in reversed(selected):
         messages.extend((turn["user"], turn["assistant"]))
     return messages
+
+
+def should_use_history(text, message=None):
+    if message is not None and any((
+        getattr(message, "reply_to_message", None),
+        getattr(message, "external_reply", None),
+        getattr(message, "quote", None),
+    )):
+        return True
+    if not isinstance(text, str):
+        return False
+    normalized = text.strip()
+    if (
+        not normalized
+        or _STANDALONE_GREETING.fullmatch(normalized)
+        or _EXPLICIT_TOPIC_CHANGE.match(normalized)
+    ):
+        return False
+    return bool(_CONTEXTUAL_FOLLOW_UP.search(normalized))
+
+
+def _latest_request_from_turn(turn):
+    content = turn.get("user", {}).get("content", "")
+    if not isinstance(content, str):
+        return ""
+    match = re.search(
+        r"Latest message from .*?:\n(.+)\s*$",
+        content,
+        re.DOTALL,
+    )
+    return match.group(1).strip() if match else content.strip()
 
 
 def record_turn(history, user_message, answer):
