@@ -4,7 +4,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
@@ -12,7 +12,6 @@ import httpx
 
 from config.settings import (
     SEARCH_DEADLINE_SECONDS,
-    TARDXNG_BASE_URL,
 )
 from services.intent import acknowledgement, request_body, skip_lookup
 from services.formatting import (
@@ -21,6 +20,10 @@ from services.formatting import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SERPER_SEARCH_URL = "https://google.serper.dev/search"
+_SERPER_NEWS_URL = "https://google.serper.dev/news"
+_SERPER_RESULT_LIMIT = 10
 
 _STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
@@ -399,6 +402,26 @@ def _parse_published_at(item, content):
     for candidate in candidates:
         if not isinstance(candidate, str):
             continue
+        relative = re.fullmatch(
+            r"(?:an?|\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago",
+            candidate.strip(),
+            re.IGNORECASE,
+        )
+        if relative:
+            amount_match = re.match(r"(an?|\d+)", candidate.strip(), re.I)
+            amount_text = amount_match[1].lower()
+            amount = 1 if amount_text.startswith("a") else int(amount_text)
+            unit = relative[1].lower()
+            duration = {
+                "second": timedelta(seconds=amount),
+                "minute": timedelta(minutes=amount),
+                "hour": timedelta(hours=amount),
+                "day": timedelta(days=amount),
+                "week": timedelta(weeks=amount),
+                "month": timedelta(days=30 * amount),
+                "year": timedelta(days=365 * amount),
+            }[unit]
+            return datetime.now(timezone.utc) - duration
         for pattern in (
             "%Y-%m-%d",
             "%B %d, %Y",
@@ -699,26 +722,42 @@ def rank_search_results(data, request):
     return tuple(_parse_results(data, request))
 
 
+def _serper_results(data):
+    results = []
+    if not isinstance(data, dict):
+        return results
+    for key in ("organic", "news"):
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("snippet")
+            if not content:
+                highlighted = item.get("snippetHighlighted")
+                if isinstance(highlighted, list):
+                    content = " ".join(
+                        snippet
+                        for snippet in highlighted
+                        if isinstance(snippet, str)
+                    )
+            results.append({
+                "title": item.get("title"),
+                "url": item.get("link"),
+                "content": content,
+                "date": item.get("date"),
+            })
+    return results
+
+
 class SearchClient:
     def __init__(
         self,
-        base_url,
         api_key,
         http_client=None,
         deadline_seconds=SEARCH_DEADLINE_SECONDS,
     ):
-        parsed = urlsplit(base_url)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.netloc
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-            or parsed.path not in {"", "/"}
-        ):
-            raise ValueError("TARDXNG_BASE_URL must be a valid service origin.")
-        self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.deadline_seconds = deadline_seconds
         self.http_client = http_client or httpx.AsyncClient(
@@ -730,20 +769,21 @@ class SearchClient:
         await self.http_client.aclose()
 
     async def _search_once(self, query, request, deadline):
-        params = {
+        payload = {
             "q": query,
-            "format": "json",
-            "categories": request.categories,
+            "num": _SERPER_RESULT_LIMIT,
         }
         if request.time_range:
-            params["time_range"] = request.time_range
+            payload["tbs"] = f"qdr:{request.time_range[0]}"
         try:
             response = await asyncio.wait_for(
-                self.http_client.get(
-                    f"{self.base_url}/search",
-                    params=params,
+                self.http_client.post(
+                    _SERPER_NEWS_URL
+                    if request.categories == "news"
+                    else _SERPER_SEARCH_URL,
+                    json=payload,
                     headers={
-                        "Authorization": f"Bearer {self.api_key}",
+                        "X-API-KEY": self.api_key,
                     },
                 ),
                 timeout=max(0.01, deadline - asyncio.get_running_loop().time()),
@@ -763,7 +803,9 @@ class SearchClient:
             data = response.json()
         except (json.JSONDecodeError, ValueError):
             return SearchOutcome("invalid_json", (), query)
-        results = tuple(_parse_results(data, request))
+        results = tuple(
+            _parse_results({"results": _serper_results(data)}, request)
+        )
         if results:
             return SearchOutcome("ok", results, query)
         return SearchOutcome("empty", (), query)
@@ -808,12 +850,12 @@ class SearchClient:
             primary.status == "empty"
             or (
                 primary.status == "ok"
-                and request.requires_multiple
-                and len(primary.results) < 3
+                and len(primary.results)
+                < (3 if request.requires_multiple else 1)
             )
         )
         if (
-            insufficient
+            (insufficient or request.requires_multiple)
             and request.fallback_query
             and request.fallback_query != request.query
             and loop.time() < deadline
@@ -884,16 +926,12 @@ class SearchClient:
 def create_search_client():
     import os
 
-    api_key = os.environ.get("SEARXNG_API_KEY")
+    api_key = os.environ.get("SERPER_API_KEY")
     if not api_key:
         raise ValueError(
-            "Required environment variable SEARXNG_API_KEY is not set."
+            "Required environment variable SERPER_API_KEY is not set."
         )
-    base_url = os.environ.get(
-        "TARDXNG_BASE_URL",
-        TARDXNG_BASE_URL,
-    ).strip()
-    return SearchClient(base_url, api_key)
+    return SearchClient(api_key)
 
 
 def format_search_evidence(outcome):

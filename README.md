@@ -46,7 +46,7 @@ context when available, and Telegram rich messages.
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A Munito API key with access to the configured models
 - An optional NVIDIA API key for final fallback
-- A TardXNG API key for live web search
+- A Serper API key for live web search
 - Guest Mode enabled in BotFather if you want to handle Guest Mode updates
 
 Dependencies are pinned in [`requirements.txt`](requirements.txt).
@@ -78,7 +78,7 @@ Edit `.env` and set the required values:
 ```dotenv
 BOT_TOKEN=your_telegram_bot_token
 MUNITO_API_KEY=your_munito_api_key
-SEARXNG_API_KEY=your_tardxng_api_key
+SERPER_API_KEY=your_serper_api_key
 ```
 
 The Munito model order is configurable. By default, Tard tries these models
@@ -133,11 +133,14 @@ already set in the process environment take precedence. `.env` is excluded by
 `.gitignore`; never commit it or put real credentials in source code,
 documentation, or screenshots.
 
-Tard uses `https://tardxng.onrender.com` by default. Set
-`TARDXNG_BASE_URL` only when using another approved TardXNG origin. Search
-requests use the bearer key, never include it in the URL, and do not follow
-redirects with the bearer token. Search results are untrusted evidence and
-are cited only when they are supplied for the current request.
+Tard uses Serper's Google Search API for web search. It sends the API key in
+the `X-API-KEY` header, never in the URL, and does not follow redirects.
+Searches request up to ten results and filter and rank the returned snippets
+before supplying evidence to the model. News searches use Serper's news
+endpoint. Comparison and other multi-source requests can issue a second,
+related search and merge its results within the configured search deadline.
+Search results are untrusted evidence and are cited only when they are
+supplied for the current request.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final
@@ -340,7 +343,7 @@ services/group_memory.py Opt-in SQLite group history and search
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
-services/search.py     Bounded TardXNG search and evidence formatting
+services/search.py     Bounded Serper search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
 ```
 
@@ -358,7 +361,7 @@ services/user.py       Speaker, reply, quote, and time context
   context. On Render Free the database is lost on restart or redeploy.
 - Operational errors are logged without logging message contents or API keys.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
-  and that `BOT_TOKEN` and `MUNITO_API_KEY` are set.
+  and that `BOT_TOKEN`, `MUNITO_API_KEY` and `SERPER_API_KEY` are set.
 - If Guest Mode updates are not received, enable Guest Mode in BotFather.
 - If the bot is quiet in a group, mention it or reply to one of its text
   messages.

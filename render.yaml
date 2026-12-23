@@ -17,7 +17,5 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
-      - key: TARDXNG_BASE_URL
-        value: https://tardxng.onrender.com
-      - key: SEARXNG_API_KEY
+      - key: SERPER_API_KEY
         sync: false

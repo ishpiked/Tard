@@ -7,10 +7,6 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 MUNITO_API_BASE_URL = "https://api.munito.ai/inference/v1"
 NVIDIA_API_BASE_URL = "https://integrate.api.nvidia.com/v1"
-TARDXNG_BASE_URL = os.environ.get(
-    "TARDXNG_BASE_URL",
-    "https://tardxng.onrender.com",
-).strip()
 NEMOTRON_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 STEP5_MODEL = "stepfun-ai/step-5-preview"
 DEFAULT_MUNITO_MODELS = [

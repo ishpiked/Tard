@@ -298,7 +298,7 @@ def main():
     try:
         bot_token = required_env("BOT_TOKEN")
         required_env("MUNITO_API_KEY")
-        required_env("SEARXNG_API_KEY")
+        required_env("SERPER_API_KEY")
         port = _port_from_environment()
     except ValueError as error:
         parser.error(str(error))

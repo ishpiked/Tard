@@ -49,6 +49,20 @@ class FakeSearchClient:
         return self.outcome
 
 
+def serper_response(results):
+    return {
+        "organic": [
+            {
+                "title": item["title"],
+                "link": item["url"],
+                "snippet": item["content"],
+                "date": item.get("publishedDate") or item.get("date"),
+            }
+            for item in results
+        ],
+    }
+
+
 class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
     def make_update(self, text):
         message = SimpleNamespace(
@@ -933,7 +947,8 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request):
             captured["url"] = str(request.url)
-            captured["authorization"] = request.headers["authorization"]
+            captured["api_key"] = request.headers["x-api-key"]
+            captured["method"] = request.method
             return httpx.Response(401)
 
         http_client = httpx.AsyncClient(
@@ -941,7 +956,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -954,19 +968,19 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(outcome.status, "auth")
         self.assertNotIn("secret", captured["url"])
-        self.assertEqual(captured["authorization"], "Bearer secret")
+        self.assertEqual(captured["api_key"], "secret")
+        self.assertEqual(captured["method"], "POST")
 
     async def test_timeout_and_invalid_json_are_distinct(self):
         async def slow_handler(request):
             await asyncio.sleep(0.05)
-            return httpx.Response(200, json={"results": []})
+            return httpx.Response(200, json={"organic": []})
 
         slow_client = httpx.AsyncClient(
             transport=httpx.MockTransport(slow_handler),
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=slow_client,
             deadline_seconds=0.01,
@@ -990,7 +1004,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=invalid_http,
         )
@@ -1006,8 +1019,8 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_results_and_redirect_are_distinct(self):
         async def handler(request):
-            if "empty" in str(request.url):
-                return httpx.Response(200, json={"results": []})
+            if json.loads(request.content)["q"] == "empty":
+                return httpx.Response(200, json={"organic": []})
             return httpx.Response(302, headers={"location": "https://evil.test"})
 
         http_client = httpx.AsyncClient(
@@ -1015,7 +1028,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -1031,6 +1043,112 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(empty.status, "empty")
         self.assertEqual(redirect.status, "redirect")
+
+    async def test_news_request_uses_serper_news_endpoint_and_maps_results(self):
+        captured = {}
+
+        async def handler(request):
+            captured["url"] = str(request.url)
+            captured["payload"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "news": [{
+                        "title": "Today's headline",
+                        "link": "https://news.example.test/today",
+                        "snippet": "Today's verified headline details.",
+                        "date": "2 hours ago",
+                    }],
+                },
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient("secret", http_client=http_client)
+        try:
+            outcome = await client.search(
+                build_search_request("Today's headlines")
+            )
+        finally:
+            await client.close()
+
+        self.assertIn("/news", captured["url"])
+        self.assertEqual(captured["payload"]["num"], 10)
+        self.assertEqual(captured["payload"]["tbs"], "qdr:d")
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.results[0].title, "Today's headline")
+        self.assertIsNotNone(outcome.results[0].published_at)
+
+    async def test_multi_source_request_runs_and_merges_secondary_query(self):
+        calls = []
+
+        async def handler(request):
+            query = json.loads(request.content)["q"]
+            calls.append(query)
+            label = "primary" if query == "runtime limit detail" else "secondary"
+            statements = (
+                (
+                    "CPU workers stop accepting jobs after twelve operations. "
+                    "Backpressure protects the local queue."
+                    if label == "primary"
+                    else "Remote connections pause when retry budgets are used. "
+                    "A circuit breaker then resets."
+                ),
+                (
+                    "Memory allocation reaches its configured ceiling and "
+                    "later requests are rejected."
+                    if label == "primary"
+                    else "Streaming responses remain open while the consumer "
+                    "continues reading data."
+                ),
+                (
+                    "Worker starvation appears when the shared executor "
+                    "handles long running tasks."
+                    if label == "primary"
+                    else "The scheduler releases waiting tasks after its "
+                    "maximum queue delay."
+                ),
+            )
+            return httpx.Response(
+                200,
+                json=serper_response([
+                    {
+                        "title": f"Runtime limit detail {index}",
+                        "url": f"https://{label}.example.test/{index}",
+                        "content": (
+                            f"Runtime limit detail evidence. "
+                            f"{statements[index]}"
+                        ),
+                    }
+                    for index in range(3)
+                ]),
+            )
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+        client = SearchClient("secret", http_client=http_client)
+        try:
+            outcome = await client.search(
+                SearchRequest(
+                    "runtime limit detail",
+                    fallback_query="runtime limit detailed",
+                    requires_multiple=True,
+                )
+            )
+        finally:
+            await client.close()
+
+        self.assertEqual(calls, [
+            "runtime limit detail",
+            "runtime limit detailed",
+        ])
+        self.assertTrue(outcome.fallback_used)
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(len(outcome.results), 3)
 
     def test_search_request_uses_no_curated_domain_list(self):
         request = build_search_request(
@@ -1163,12 +1281,12 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def handler(request):
-            calls.append(str(request.url))
-            if "q=%22" in str(request.url):
+            query = json.loads(request.content)["q"]
+            calls.append(query)
+            if query.startswith('"'):
                 return httpx.Response(
                     200,
-                    json={
-                        "results": [
+                    json=serper_response([
                             {
                                 "title": "Exact result",
                                 "url": "https://example.test/exact",
@@ -1184,18 +1302,15 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
                                 "url": "https://example.test/exact-three",
                                 "content": "test exact three",
                             },
-                        ],
-                    },
+                        ]),
                 )
             return httpx.Response(
                 200,
-                json={
-                    "results": [{
+                json=serper_response([{
                         "title": "Weak",
                         "url": "https://example.test/weak",
                         "content": "test weak",
-                    }],
-                },
+                    }]),
             )
 
         http_client = httpx.AsyncClient(
@@ -1203,7 +1318,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -1235,13 +1349,11 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request):
             return httpx.Response(
                 200,
-                json={
-                    "results": [{
+                json=serper_response([{
                         "title": "Unrelated",
                         "url": "https://example.test/unrelated",
                         "content": "No matching subject here.",
-                    }],
-                },
+                    }]),
             )
 
         http_client = httpx.AsyncClient(
@@ -1249,7 +1361,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -1269,8 +1380,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request):
             return httpx.Response(
                 200,
-                json={
-                    "results": [
+                json=serper_response([
                         {
                             "title": "Exact runtime limit",
                             "url": "https://example.test/a",
@@ -1281,8 +1391,7 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
                             "url": "https://example.test/b",
                             "content": "The exact runtime limit is 30 seconds.",
                         },
-                    ],
-                },
+                    ]),
             )
 
         http_client = httpx.AsyncClient(
@@ -1290,7 +1399,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -1310,27 +1418,24 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def handler(request):
-            calls.append(str(request.url))
-            if "q=%22" in str(request.url):
+            query = json.loads(request.content)["q"]
+            calls.append(query)
+            if query.startswith('"'):
                 return httpx.Response(
                     200,
-                    json={
-                        "results": [{
+                    json=serper_response([{
                             "title": "Fallback evidence",
                             "url": "https://example.test/fallback",
                             "content": "test exact fallback evidence",
-                        }],
-                    },
+                        }]),
                 )
             return httpx.Response(
                 200,
-                json={
-                    "results": [{
+                json=serper_response([{
                         "title": "Primary evidence",
                         "url": "https://example.test/primary",
                         "content": "test exact primary evidence",
-                    }],
-                },
+                    }]),
             )
 
         http_client = httpx.AsyncClient(
@@ -1338,7 +1443,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
@@ -1384,16 +1488,14 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def handler(request):
-            calls.append(str(request.url))
+            calls.append(json.loads(request.content)["q"])
             return httpx.Response(
                 200,
-                json={
-                    "results": [{
+                json=serper_response([{
                         "title": "Original result",
                         "url": "https://example.test/original",
                         "content": "test exact original",
-                    }],
-                },
+                    }]),
             )
 
         http_client = httpx.AsyncClient(
@@ -1401,7 +1503,6 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         client = SearchClient(
-            "https://tardxng.test",
             "secret",
             http_client=http_client,
         )
