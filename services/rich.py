@@ -238,14 +238,14 @@ def presentation_guidance(text: str, chat_type: str = "private") -> str:
     guide = (
         f"Telegram presentation context ({room}): write semantic Rich Markdown for the native "
         "renderer. Keep greetings, banter, short facts, and simple answers as plain paragraphs. "
-        "Use **bold**, *italic*, ~~strike~~, ==mark==, ||spoilers||, and `code` only when each "
-        "meaning fits. Use headings, lists, block quotes, tables, links, footnotes, and LaTeX "
-        "only when they make this answer easier to scan. Underline, subscript, superscript, "
-        "localized time, anchors, references, and structural HTML are available when the task "
-        "needs them. Do not emit raw HTML for ordinary answers. Never invent custom emoji IDs, "
-        "timestamps, citations, coordinates, media URLs, or button actions. No verified custom "
-        "emoji, media, map, or callback action is supplied for this request. URL and copy buttons "
-        "are available only when explicitly useful and their contents are grounded in the answer. "
+        "Use **bold**, *italic*, ~~strike~~, ==mark==, ||spoilers||, and code only when each "
+        "meaning fits. Use headings, lists, block quotes, tables, and LaTeX only when they make "
+        "this answer easier to scan. Underline, subscript, superscript, localized time, anchors, "
+        "and references are available when the task needs them. Do not emit raw HTML for ordinary "
+        "answers. Do not include links, URLs, source lists, or citation markers unless the user "
+        "explicitly asked for a link. Never invent custom emoji IDs, timestamps, citations, "
+        "coordinates, media URLs, or button actions. No verified custom emoji, media, map, or "
+        "callback action is supplied for this request. Do not use buttons. "
         "A table or rich block is a tool, not a quota."
     )
     if details:

@@ -139,8 +139,10 @@ Searches request up to ten results and filter and rank the returned snippets
 before supplying evidence to the model. News searches use Serper's news
 endpoint. Comparison and other multi-source requests can issue a second,
 related search and merge its results within the configured search deadline.
-Search results are untrusted evidence and are cited only when they are
-supplied for the current request.
+Search snippets are untrusted evidence. The model receives their titles and
+excerpts without result URLs, answers the original request in its own words,
+and does not narrate the search. Source markers and URLs are removed from
+generated answers.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final

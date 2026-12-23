@@ -31,8 +31,8 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<strike>~~(?P<strike_text>.+?)~~)"
     r"|(?P<spoiler>\|\|(?P<spoiler_text>.+?)\|\|)"
     r"|(?P<mark>==(?P<mark_text>.+?)==)"
-    r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\((?P<image_url>[^)\s]+)\))"
-    r"|(?P<link>\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)\s]+)\))"
+    r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\s*\((?P<image_url>[^)\s]+)\))"
+    r"|(?P<link>\[(?P<link_text>[^\]]+)\]\s*\((?P<link_url>[^)\s]+)\))"
     r"|(?P<math>\$(?P<math_text>[^$\n]*[=^_{}\\][^$\n]*)\$)"
     r"|(?P<display_math>\$\$(?P<display_math_text>[^$][\s\S]*?)\$\$)"
     r"|(?P<plain_emphasis>"
@@ -108,11 +108,13 @@ def clean_user_text(text):
     if not isinstance(text, str):
         return text
     text, restore = _protect_style_text(text)
-    text = re.sub(r"\s+[–—](?=\s|$)", ",", text)
-    text = re.sub(r"\s+[–—]\s+", ", ", text)
-    text = re.sub(r"(?<=\w)[–—](?=\w)", ", ", text)
+    dashes = r"[\u2012\u2013\u2014\u2015\u2212]"
+    text = re.sub(rf"\s+{dashes}(?=\s|$)", ",", text)
+    text = re.sub(rf"\s+{dashes}\s+", ", ", text)
+    text = re.sub(rf"(?<=\w){dashes}(?=\w)", ", ", text)
     text = re.sub(r"(?<=\w\w)[ \t]+-[ \t]+(?=[^\W\d_])", ", ", text)
     text = re.sub(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)", ",", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
     return restore(text)
 
 
