@@ -22,9 +22,9 @@ context when available, and Telegram rich messages.
   warning.
 - In groups, responds when mentioned or when a user replies to one of the bot's
   text or rich messages.
-- Keeps group memory off by default. Group admins can enable bounded, searchable
-  history with `/memory on`; the model can request it when an answer depends on
-  earlier group discussion.
+- Follows recent group discussion by topic and distinguishes members even when
+  their names match or change. Searchable history requires `/memory on`.
+- Reads photos, image documents, YouTube captions and uploaded subtitles.
 - Notices when Tard joins or a person arrives. Arrival replies are generated
   through the normal model and rich-message pipeline. Native user mentions are
   used for new members, and short join bursts are grouped into one reply.
@@ -91,9 +91,12 @@ MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4-flash
 
 `MUNITO_TOOL_MODELS` and `MUNITO_IMAGE_MODELS` restrict tool and image requests
 to the specified model lists. Tool calls default to the first Munito model.
-Image requests default to `deepseek-ai/deepseek-v4.1-flash-1017` if listed,
-otherwise the first model. An explicit `MUNITO_IMAGE_MODELS` value overrides
-this choice and must name a vision capable model. NVIDIA remains optional and
+Image requests try known vision models from `MUNITO_MODELS` in order. With the
+default list these are DeepSeek V4.1 Flash, GLM 5.3 Flash and Inkling 2 Mini.
+If none are recognized, the first model is used. An explicit
+`MUNITO_IMAGE_MODELS` overrides this selection. Check
+[Munito's image support](https://docs.munito.ai/features/vision) when changing models.
+NVIDIA remains optional and
 is used after Munito fails over or its attempt budget is exhausted:
 
 ```dotenv
@@ -193,8 +196,8 @@ Stop the bot with `Ctrl+C`.
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
-| `/memory` | Shows whether group memory is on and its limits. |
-| `/memory on`, `/memory off` | Group admins enable or pause message collection. |
+| `/memory` | Shows the status of recent discussion and saved history. |
+| `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
 | `/memory clear` | Group admins erase saved group messages and in-memory group context. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
@@ -204,8 +207,12 @@ The bot publishes its `/start`, `/memory` and `/reset` slash menu automatically 
 startup. `/reset` remains restricted to group administrators. The menu uses
 Telegram's default command scope and is verified with `getMyCommands`.
 
-The bot polls regular messages and Guest Mode messages. In groups, it stays
-quiet unless addressed. Guest Mode has no access to general chat history; it
+The bot polls regular messages, edits and Guest Mode updates. In groups, it stays
+quiet unless addressed. To receive ordinary group messages, make the bot an
+admin or disable [Privacy Mode](https://core.telegram.org/bots/features#privacy-mode)
+with BotFather's `/setprivacy` and add the bot back to existing groups.
+Tell members about the change before enabling wider delivery.
+Guest Mode has no access to general chat history. It
 uses only context Telegram supplies with the guest update, such as a reply or
 quote.
 
@@ -226,7 +233,16 @@ selection is the default subject unless the user asks about the whole
 message. A missing parent stays unknown. Typed blockquotes do not count
 as selections. Quote metadata alone cannot trigger a web lookup.
 
-Group memory is off unless an administrator enables it with `/memory on`.
+By default, Tard keeps short excerpts of up to 64 delivered messages per group
+in process memory for up to 20 minutes. An addressed request can send up to
+16 earlier messages from its topic to the model, within a 3,600 character
+budget. Passive messages alone never start a model call, search or download.
+Edits replace the excerpt. Group and topic boundaries apply to replies too.
+Names, usernames and a stable group specific reference distinguish participants.
+Anonymous administrators posting through the same chat share a single chat
+identity because Telegram hides the person behind those messages.
+
+Saving group history to disk is off unless an administrator enables it with `/memory on`.
 The notice is posted in the group; enable it only when members are comfortable
 with Tard retaining messages. It starts collecting from that point and never
 imports earlier chat history. It stores messages Telegram delivers to Tard,
@@ -237,19 +253,19 @@ that media was sent. Bot messages, commands and protected content are skipped.
 Collection is limited to 30 days, 5,000 messages per group and 4,000 characters
 per message by default. Change `GROUP_MEMORY_RETENTION_DAYS`,
 `GROUP_MEMORY_MAX_MESSAGES`, `GROUP_MEMORY_MAX_MESSAGE_CHARS` or
-`GROUP_MEMORY_DB_PATH` to adjust these limits. SQLite FTS5 ranks text matches;
-the model chooses whether to request recent messages or search a topic, a
-speaker or the whole group. If FTS5 is unavailable, bounded text matching is
+`GROUP_MEMORY_DB_PATH` to adjust these limits. SQLite FTS5 ranks text matches.
+The model can request recent messages or search the current topic by subject
+or speaker. If FTS5 is unavailable, bounded text matching is
 used instead. Retrieved messages are returned as a small chronological set
 with related replies, so unrelated history stays out of the model context.
-Retrieved text is untrusted context, not an instruction. Normal answers do not
-receive history unless the model asks for it. Forum topics are kept separate
-unless the request clearly spans topics.
+Retrieved text is untrusted context. The model can request older saved messages
+only from the active topic.
 
-`/memory off` pauses collection but retains already saved messages until they
-expire or an admin uses `/memory clear`. Clear also removes in-memory group
-conversation context. `/reset` only clears the active topic's in-memory
-conversation history. While collection is on, edits update the saved message.
+`/memory off` empties recent discussion and pauses both kinds of collection.
+Already saved messages remain until they expire or an admin uses `/memory clear`.
+Clear also removes in-memory group conversation context. `/reset` clears the
+active topic's conversation history and recent discussion. While collection
+is on, edits update the saved message.
 The Bot API does not deliver ordinary group-message deletion updates, so a
 deleted message can stay in memory until it expires or is cleared. Telegram
 [Privacy Mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
@@ -285,11 +301,30 @@ two minutes, the next contextual question in that topic can use its
 Telegram file reference. An unrelated next message or /reset clears it.
 Groups and guest updates have no pending uploads.
 
-The bot downloads a selected image on demand with a 5 MB limit and sends
-it to the configured model provider. Image bytes are excluded from
+The bot downloads selected images on demand with a 5 MB limit. It validates
+the decoded image, applies camera rotation, removes metadata and scales the
+longer side to at most 1,600 pixels. It rejects images over 24 million pixels
+and tries smaller Telegram photo sizes if the first copy fails. Only the
+prepared image goes to the model provider. Image bytes are excluded from
 conversation history. Captions and generated answers can remain in the
 usual bounded history. Automatic search triggers are suppressed for image
 requests. Explicit web searches use the typed request only.
+
+## YouTube captions
+
+Send one YouTube video link for a summary, ask a question about the video,
+or ask to transcribe it for timed caption text. You can also reply to the
+link with an explicit request. For a section, try `transcribe from 2:15 to 3:00`.
+Ask for a specific track with wording such as `transcribe in Hindi`. The bot
+prefers manual tracks in the chosen language. By default it tries English,
+then Hindi, then another available language.
+
+Only the video ID is used for YouTube requests. Tard uses published captions
+and does not download audio or infer visuals. Long summaries disclose when
+they use excerpts. Direct transcript replies are limited to about 24,000
+characters and are excluded from saved bot turns. If access is restricted or
+captions are missing, paste the text or attach a UTF8 `.vtt` or `.srt` file
+up to 512 KB. An upload with no caption requests a summary in private chat.
 
 ## Rich formatting
 
@@ -351,12 +386,14 @@ runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
-services/group_memory.py Opt-in SQLite group history and search
+services/group_memory.py Recent topic discussion and opt-in SQLite history
+services/images.py     Image validation, resizing and Telegram file handling
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
 services/search.py     Bounded Rasp search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
+services/youtube.py    YouTube captions and subtitle uploads
 ```
 
 ## Privacy and troubleshooting

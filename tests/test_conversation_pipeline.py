@@ -1,7 +1,7 @@
 import asyncio
+import io
 import json
 import os
-import time
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from openai import AsyncOpenAI
+from PIL import Image
 from telegram import Bot, Message, Update
 from telegram.constants import ChatType
 from telegram.error import BadRequest
@@ -651,7 +652,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         photos = [SimpleNamespace(width=w, height=w, file_size=size, file_id=str(w))
                   for w, size in [(64, 500), (320, 5000), (640, MAX_PROFILE_PHOTO_BYTES + 1)]]
         self.bot.get_user_profile_photos = AsyncMock(return_value=SimpleNamespace(photos=[photos]))
-        self.bot.get_file = AsyncMock(return_value=SimpleNamespace(download_as_bytearray=AsyncMock(return_value=b"image")))
+        photo = io.BytesIO()
+        Image.new("RGB", (16, 16)).save(photo, format="JPEG")
+        self.bot.get_file = AsyncMock(return_value=SimpleNamespace(download_as_bytearray=AsyncMock(return_value=photo.getvalue())))
         result = await _profile_image_part(18, self.context)
         self.assertEqual(result["type"], "image_url")
         self.bot.get_file.assert_awaited_once_with("320")

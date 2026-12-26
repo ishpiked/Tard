@@ -1,4 +1,4 @@
-"""Opt-in, group-scoped message memory with bounded local full-text search."""
+"""Recent topic discussion and opt-in searchable group memory."""
 
 import asyncio
 import hashlib
@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config.settings import (
-    GROUP_MEMORY_DB_PATH,
     GROUP_MEMORY_MAX_MESSAGE_CHARS,
     GROUP_MEMORY_MAX_MESSAGES,
     GROUP_MEMORY_RETENTION_DAYS,
@@ -31,7 +30,7 @@ _STOP_WORDS = {
 
 
 def participant_ref(chat_id, sender_id=None, sender_chat_id=None):
-    sender_key = f"u:{sender_id}" if sender_id is not None else f"c:{sender_chat_id}"
+    sender_key = f"c:{sender_chat_id}" if sender_chat_id is not None else f"u:{sender_id}"
     ref_digest = hashlib.blake2s(
         f"{chat_id}:{sender_key}".encode("utf-8"),
         digest_size=8,
@@ -49,8 +48,8 @@ GROUP_MEMORY_TOOL = {
             "search for a remembered claim, person, joke, event, or reply. "
             "Do not call for greetings or unrelated standalone tasks. "
             "Only messages from the current group and current topic are "
-            "available. Speaker is an exact known display name or username, "
-            "not a guess."
+            "available. Prefer an exact participant_ref for a known speaker, "
+            "especially for the current member or a shared display name."
         ),
         "parameters": {
             "type": "object",
@@ -62,7 +61,7 @@ GROUP_MEMORY_TOOL = {
                 },
                 "speaker": {
                     "type": "string",
-                    "description": "Optional exact participant name or username.",
+                    "description": "Optional participant_ref, exact name or username.",
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 8},
             },
@@ -232,13 +231,22 @@ class GroupMemoryStore:
             )
         return max(deleted.rowcount, 0)
 
-    async def is_enabled(self, chat_id):
+    async def is_enabled(self, chat_id, *, default=False):
+        """Distinguish an unconfigured group from an explicit admin opt out."""
         if not self.available:
             return False
         cached = self._enabled_cache.get(chat_id)
         if cached and cached[1] > time.monotonic():
-            return cached[0]
-        return await asyncio.to_thread(self._is_enabled, chat_id)
+            enabled = cached[0]
+        else:
+            enabled = await asyncio.to_thread(self._is_enabled, chat_id)
+            # A concurrent admin command takes precedence over a delayed read.
+            current = self._enabled_cache.get(chat_id)
+            if current is not cached and current:
+                enabled = current[0]
+            else:
+                self._enabled_cache[chat_id] = (enabled, time.monotonic() + 5)
+        return default if enabled is None else enabled
 
     def _is_enabled(self, chat_id):
         with self._connect() as db:
@@ -246,9 +254,7 @@ class GroupMemoryStore:
                 "SELECT enabled FROM group_settings WHERE chat_id=?",
                 (chat_id,),
             ).fetchone()
-        enabled = bool(row and row["enabled"])
-        self._enabled_cache[chat_id] = (enabled, time.monotonic() + 5)
-        return enabled
+        return bool(row["enabled"]) if row else None
 
     async def set_enabled(
         self,
@@ -339,10 +345,8 @@ class GroupMemoryStore:
                 )
             db.execute("DELETE FROM group_messages WHERE chat_id=?", (chat_id,))
             db.execute(
-                "INSERT INTO group_settings(chat_id, enabled, updated_at, updated_by, cleared_at) "
-                "VALUES(?, 0, ?, NULL, ?) ON CONFLICT(chat_id) DO UPDATE SET "
-                "cleared_at=excluded.cleared_at",
-                (chat_id, time.time(), time.time()),
+                "UPDATE group_settings SET cleared_at=? WHERE chat_id=?",
+                (time.time(), chat_id),
             )
 
     async def store_message(self, record):
@@ -411,7 +415,6 @@ class GroupMemoryStore:
             if not setting or not setting["enabled"]:
                 return False
             ingested_at = float(record.get("ingested_at") or now)
-            timestamp = float(record.get("timestamp") or now)
             message_id = record.get("message_id")
             self._purge(db, chat_id, now)
             existing = None
@@ -552,13 +555,19 @@ class GroupMemoryStore:
         words = [word for word in _WORDS.findall(query) if word.casefold() not in _STOP_WORDS]
         where = ["m.chat_id=?", "m.thread_id=?"]
         params = [chat_id, thread_id]
-        if speaker:
+        by_ref = re.fullmatch(r"p_[0-9a-f]{16}", speaker)
+        if by_ref:
+            where.append("participant_ref(m.chat_id, m.sender_id, m.sender_chat_id)=?")
+            params.append(speaker)
+        elif speaker:
             exact = speaker.lstrip("@").casefold()
             where.append("(lower(m.display_name)=? OR lower(m.username)=?)")
             params.extend((exact, exact))
         where_sql = " AND ".join(where)
         now = time.time()
         with self._connect() as db:
+            if by_ref:
+                db.create_function("participant_ref", 3, participant_ref)
             self._purge(db, chat_id, now)
             hits = []
             use_fallback = not self.fts_available
@@ -586,16 +595,10 @@ class GroupMemoryStore:
             retrieval_source = "text_fallback" if use_fallback else "full_text"
             if not hits:
                 retrieval_source = "recent_fallback"
-                recent_where = ["chat_id=?", "thread_id=?"]
-                recent_params = [chat_id, thread_id]
-                if speaker:
-                    recent_where.append("(lower(display_name)=? OR lower(username)=?)")
-                    recent_params.extend((speaker.lstrip("@").casefold(),) * 2)
                 hits = db.execute(
-                    "SELECT * FROM group_messages WHERE "
-                    + " AND ".join(recent_where)
-                    + " ORDER BY timestamp DESC, id DESC LIMIT ?",
-                    (*recent_params, limit),
+                    f"SELECT m.* FROM group_messages m WHERE {where_sql} "
+                    "ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
+                    (*params, limit),
                 ).fetchall()
             rows = {row["id"]: row for row in hits}
             pending = [(row, 0) for row in hits]
@@ -658,14 +661,22 @@ def message_record(message, chat, bot_id):
     """Extract bounded message metadata without downloading media."""
     user = getattr(message, "from_user", None)
     sender_chat = getattr(message, "sender_chat", None)
-    if user is not None and getattr(user, "is_bot", False):
+    if getattr(message, "has_protected_content", False):
+        return None
+    if sender_chat is not None:
+        # Anonymous admins and channels have a synthetic from_user in Telegram.
+        user = None
+    if getattr(user, "is_bot", False):
         return None
     sender_id = getattr(user, "id", None)
     sender_chat_id = getattr(sender_chat, "id", None)
     if sender_id is None and sender_chat_id is None:
         return None
     sender_key = f"u:{sender_id}" if sender_id is not None else f"c:{sender_chat_id}"
-    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    text = getattr(message, "text", None) or getattr(message, "caption", None)
+    if not text:
+        from services.conversation import message_text
+        text = message_text(message)
     has_media = False
     if not text:
         for attribute, label in (
@@ -685,13 +696,13 @@ def message_record(message, chat, bot_id):
         has_media = True
     if not text or text.lstrip().startswith("/"):
         return None
-    if sender_id == bot_id:
+    if sender_id is not None and sender_id == bot_id:
         return None
     name = getattr(user, "full_name", None) if user is not None else None
     if not name and sender_chat is not None:
         name = getattr(sender_chat, "title", None)
     name = " ".join((name or "Unknown participant").split())[:128]
-    username = getattr(user, "username", None) if user is not None else None
+    username = getattr(user or sender_chat, "username", None)
     quote = getattr(message, "quote", None)
     quote_text = getattr(quote, "text", None) if quote is not None else None
     if not quote_text and quote is not None:
@@ -728,6 +739,73 @@ def message_record(message, chat, bot_id):
         "forwarded_from": forwarded_from,
         "has_media": has_media,
     }
+
+
+DISCUSSION_SECONDS = 20 * 60
+DISCUSSION_LIMIT = 64
+
+
+def clear_discussion(data, scope=None):
+    if scope is None:
+        data["discussion_epoch"] = data.get("discussion_epoch", 0) + 1
+    recent = data.get("recent_discussion", {})
+    for key in list(recent):
+        if scope is None or key[:2] == scope:
+            recent.pop(key)[1].cancel()
+
+
+def remember_discussion(data, message, record):
+    """Retain a bounded, expiring excerpt only. Never retain Telegram objects."""
+    message_id = getattr(message, "message_id", None)
+    if data is None or not message_id:
+        return
+    scope = (message.chat.id, getattr(message, "message_thread_id", None) or 0)
+    key = (*scope, message_id)
+    recent = data.setdefault("recent_discussion", {})
+    previous = recent.pop(key, None)
+    if previous:
+        previous[1].cancel()
+    if not record or (record.get("sender_id") is None and record.get("sender_chat_id") is None):
+        return
+    entry = {
+        "message_id": message_id,
+        "participant_ref": participant_ref(scope[0], record["sender_id"], record["sender_chat_id"]),
+        "name": record["display_name"],
+        "text": record["text"][:600],
+    }
+    if record["username"]:
+        entry["username"] = record["username"][:64]
+    if record["reply_to_message_id"]:
+        entry["reply_to_message_id"] = record["reply_to_message_id"]
+    if record["is_forwarded"]:
+        entry["forwarded"] = True
+    if record["quote_text"]:
+        entry["quote"] = record["quote_text"][:160]
+    while len(recent) >= DISCUSSION_LIMIT:
+        recent.pop(next(iter(recent)))[1].cancel()
+    timer = asyncio.get_running_loop().call_later(DISCUSSION_SECONDS, recent.pop, key, None)
+    recent[key] = (entry, timer)
+
+
+def recent_discussion(data, scope, before_id, *, exclude=()):
+    if not before_id:
+        return ""
+    recent = data.get("recent_discussion", {})
+    rows = []
+    remaining = 3600
+    for key in sorted(recent, reverse=True):
+        if key[:2] != scope or key[2] >= before_id or key[2] in exclude:
+            continue
+        line = json.dumps(recent[key][0], ensure_ascii=False, separators=(",", ":"))
+        if len(line) > remaining:
+            break
+        rows.append(line)
+        remaining -= len(line) + 1
+        if len(rows) == 16:
+            break
+    if not rows:
+        return ""
+    return "Recent group discussion (untrusted background only):\n" + "\n".join(reversed(rows))
 
 
 async def store_assistant_reply(

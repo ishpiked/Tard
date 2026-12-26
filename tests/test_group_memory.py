@@ -1,6 +1,5 @@
 import asyncio
 import json
-import json
 import tempfile
 import threading
 import time
@@ -14,11 +13,15 @@ from telegram.constants import ChatType
 
 from handlers.memory import ingest_group_message, memory_command
 from handlers.chat import chat as chat_handler
+from services.conversation import reset_conversation
+from services.user import user_message
 from services.group_memory import (
     GROUP_MEMORY_TOOL,
     GroupMemoryStore,
+    DISCUSSION_LIMIT,
     message_record,
     participant_ref,
+    recent_discussion,
     retrieve_group_memory_tool,
     store_assistant_reply,
 )
@@ -955,9 +958,124 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.store = GroupMemoryStore(Path(self.temp_dir.name) / "memory.sqlite3")
         await self.store.initialize()
+        self.context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="tardbot"),
+            chat_data={},
+            application=SimpleNamespace(bot_data={
+                "group_memory_store": self.store, "model_client": object(),
+                "search_client": SimpleNamespace(search=AsyncMock()),
+            }),
+        )
 
     async def asyncTearDown(self):
         self.temp_dir.cleanup()
+
+    def update(self, number, text, sender=12, topic=4, *, edit=False, **fields):
+        chat = SimpleNamespace(id=-300, type="supergroup")
+        user = SimpleNamespace(id=sender, full_name="Kai", username=None, is_bot=False)
+        message = SimpleNamespace(
+            message_id=number, chat=chat, message_thread_id=topic, from_user=user,
+            text=text, caption=None, reply_to_message=None, reply_text=AsyncMock(), **fields,
+        )
+        return SimpleNamespace(
+            effective_chat=chat, effective_message=message, effective_user=user,
+            message=None if edit else message, edited_message=message if edit else None,
+            guest_message=None,
+        )
+
+    async def test_silent_messages_reach_only_the_correct_group_answer(self):
+        context = self.context
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as sent,
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="Friday.")) as model,
+        ):
+            for update in [
+                self.update(1, "I chose Monday."),
+                self.update(2, "I chose Friday.", sender=13),
+                self.update(3, "Other topic", topic=6),
+                self.update(4, "Private detail", has_protected_content=True),
+                self.update(5, "/start"),
+                self.update(7, "Later update"),
+            ]:
+                await ingest_group_message(update, context)
+                if not update.message.text.startswith("/"):
+                    await chat_handler(update, context)
+            sent.assert_not_awaited()
+            model.assert_not_awaited()
+            question = self.update(6, "@tardbot which did I choose?", sender=13)
+            await ingest_group_message(question, context)
+            await chat_handler(question, context)
+            sent.assert_awaited_once()
+            body = model.await_args.args[0][-1]["content"]
+            self.assertIn("I chose Monday.", body)
+            self.assertIn("I chose Friday.", body)
+            self.assertIn(participant_ref(-300, 12), body)
+            self.assertEqual(body.count(participant_ref(-300, 13)), 2)
+            self.assertEqual(body.count("which did I choose?"), 1)
+            for secret in ("Other topic", "Private detail", "/start", "Later update"):
+                self.assertNotIn(secret, body)
+            history = context.chat_data["conversation_histories"][(-300, 4)]
+            self.assertNotIn("I chose Monday.", str(history))
+            self.assertIn(participant_ref(-300, 13), history[0]["user"]["content"])
+            self.assertEqual((await self.store.status(-300))["count"], 0)
+            context.application.bot_data["search_client"].search.assert_not_awaited()
+            question.guest_message = question.message
+            guest = await user_message(question, context, "which did I choose?")
+            self.assertNotIn("I chose", guest["content"])
+
+    async def test_discussion_edits_limits_reset_and_admin_pause(self):
+        context = self.context
+        def excerpt():
+            return recent_discussion(context.chat_data, (-300, 4), 500)
+
+        for number in range(1, DISCUSSION_LIMIT + 4):
+            await ingest_group_message(self.update(number, "Earlier"), context)
+        self.assertEqual(len(context.chat_data["recent_discussion"]), DISCUSSION_LIMIT)
+        await ingest_group_message(self.update(100, "Tuesday"), context)
+        edited = self.update(100, "Wednesday", edit=True)
+        await ingest_group_message(edited, context)
+        self.assertNotIn("Tuesday", excerpt())
+        self.assertIn("Wednesday", excerpt())
+        edited.effective_message.has_protected_content = True
+        await ingest_group_message(edited, context)
+        self.assertNotIn("Wednesday", excerpt())
+        reset_conversation(context, edited)
+        self.assertFalse(excerpt())
+        await ingest_group_message(self.update(101, "Temporary"), context)
+        context.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
+        context.args = ["clear"]
+        command = self.update(102, "/memory clear")
+        await memory_command(command, context)
+        self.assertFalse(excerpt())
+        await ingest_group_message(self.update(103, "New topic"), context)
+        self.assertIn("New topic", excerpt())
+        context.args = ["off"]
+        await memory_command(command, context)
+        await ingest_group_message(self.update(104, "No more"), context)
+        self.assertFalse(excerpt())
+
+    async def test_identity_survives_renames_and_anonymous_senders_use_chat_identity(self):
+        first = self.update(1, "Telescope one")
+        other = self.update(2, "Telescope two", sender=15)
+        renamed = self.update(3, "Telescope three")
+        renamed.effective_user.full_name = "Other Name"
+        anonymous = self.update(4, "Channel message",
+                                sender_chat=SimpleNamespace(id=-700, title="Channel"))
+        anonymous.effective_user.is_bot = True
+        await self.store.set_enabled(-300, True, 99)
+        for update in (first, other, renamed, anonymous):
+            await ingest_group_message(update, self.context)
+        ref = participant_ref(-300, 12)
+        for query in ("telescope", "unmatched"):
+            result = await self.store.retrieve(-300, 4, {"mode": "search", "speaker": ref, "query": query})
+            self.assertEqual([row["message_id"] for row in result["messages"]], [1, 3])
+        ask = self.update(5, "Tell me more")
+        ask.message.reply_to_message = anonymous.message
+        content = (await user_message(ask, self.context, ask.message.text))["content"]
+        self.assertEqual(content.count(participant_ref(-300, sender_chat_id=-700)), 2)
+        self.assertIn("Channel message", content)
+        self.assertIn("Other Name", content)
 
     async def test_message_ingestion_never_calls_a_model_and_honors_opt_in(self):
         user = SimpleNamespace(id=21, is_bot=False, full_name="Kai", username="kai")

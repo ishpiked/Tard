@@ -1,7 +1,8 @@
 import asyncio
 import re
-import json
 import time
+
+from services.group_memory import clear_discussion
 
 
 MAX_HISTORY_TURNS = 6
@@ -297,7 +298,7 @@ def lookup_history(history, update, context):
         if text and len(text) <= 140 and "\n" not in text:
             return [{"role": "user", "content": f"Latest message from conversation:\n{text}"}]
         return []
-    speaker = getattr(update.effective_user, "id", None)
+    speaker = speaker_key(update)
     if speaker is None:
         return []
     recent = []
@@ -313,7 +314,14 @@ def lookup_history(history, update, context):
     return list(reversed(recent))
 
 
-def record_turn(history, user_message, answer, *, speaker=None, at=None):
+def speaker_key(update):
+    sender_chat = getattr(update.effective_message, "sender_chat", None)
+    if sender_chat is not None:
+        return ("chat", sender_chat.id)
+    return getattr(update.effective_user, "id", None)
+
+
+def record_turn(history, user_message, answer, *, speaker=None, at=None, message_id=None):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -332,6 +340,7 @@ def record_turn(history, user_message, answer, *, speaker=None, at=None):
     history.append({
         "at": time.monotonic() if at is None else at,
         "speaker": speaker,
+        "message_id": message_id,
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},
     })
@@ -345,6 +354,7 @@ def reset_conversation(context, update):
     versions = context.chat_data.setdefault("conversation_versions", {})
     versions[key] = versions.get(key, 0) + 1
     histories.pop(key, None)
+    clear_discussion(context.chat_data, key)
     pending = context.chat_data.get("pending_images", {}).pop(key, None)
     if pending:
         pending[1].cancel()

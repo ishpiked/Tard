@@ -4,13 +4,14 @@ from telegram import Update
 from telegram.constants import ChatType
 from telegram.ext import ContextTypes, filters
 
-from services.conversation import has_message_content
+from services.conversation import has_message_content, message_text
 from services.images import image_file
+from services.youtube import subtitle_file
 
 
 class ContextMedia(filters.MessageFilter):
     def filter(self, message):
-        return bool((message.caption and message.quote) or image_file(message))
+        return bool(image_file(message) or subtitle_file(message) or has_message_content(message))
 
 
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -34,7 +35,7 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_username = context.bot.username
     if not bot_username:
         bot_username = (await context.bot.get_me()).username
-    current = message.text or getattr(message, "caption", None)
+    current = message_text(message)
     if not bot_username or not current:
         return False
 

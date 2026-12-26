@@ -97,7 +97,7 @@ class UserRequestQueue:
     def _is_expired(self, request, now=None):
         if now is None:
             now = time.monotonic()
-        return (now - request.queued_at) > self.max_queue_wait_seconds
+        return (now - request.queued_at) >= self.max_queue_wait_seconds
 
     def _dequeue(self, state):
         request = state.pending.popleft()
@@ -136,19 +136,15 @@ class UserRequestQueue:
                     request = None
                     continue
 
-                if state.last_started is not None:
-                    delay = state.last_started + self.interval_seconds - time.monotonic()
-                    if delay > 0:
-                        remaining = self.max_queue_wait_seconds - (time.monotonic() - request.queued_at)
-                        if remaining <= 0:
-                            logger.info("Request queue expired before pacing delay.")
-                            await self._run_on_cancel(request)
-                            request = None
-                            continue
-                        try:
-                            await asyncio.sleep(min(delay, remaining))
-                        except asyncio.CancelledError:
-                            raise
+                # A timer can wake a clock tick early. Recheck both deadlines
+                # before starting the next request for this user or group.
+                while state.last_started is not None and not self._closed:
+                    now = time.monotonic()
+                    delay = state.last_started + self.interval_seconds - now
+                    remaining = self.max_queue_wait_seconds - (now - request.queued_at)
+                    if delay <= 0 or remaining <= 0:
+                        break
+                    await asyncio.sleep(min(delay, remaining))
                 if self._is_expired(request) or self._closed:
                     await self._run_on_cancel(request)
                     request = None

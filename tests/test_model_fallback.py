@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import os
 import json
 import unittest
@@ -7,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import openai
+from PIL import Image
 from telegram import Bot, Update
 from telegram.constants import ChatType
 
@@ -735,12 +738,18 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         return Update.de_json({"update_id": 1, "guest_message" if guest else "message": data},
                               Bot("99:TEST_TOKEN"))
 
+    @staticmethod
+    def image_bytes(kind="JPEG", size=(16, 16)):
+        output = io.BytesIO()
+        Image.new("RGB", size, "blue").save(output, format=kind)
+        return output.getvalue()
+
     def image_context(self):
         client = FakeClient([text_events("Choose Save.")])
         context = self.make_context(ModelClients(munito=client))
         context.bot.id = 99
         context.bot.get_file = AsyncMock(return_value=SimpleNamespace(
-            download_as_bytearray=AsyncMock(return_value=b"\xff\xd8\xffmock")
+            download_as_bytearray=AsyncMock(return_value=self.image_bytes())
         ))
         context.application.bot_data["search_client"] = SimpleNamespace(search=AsyncMock())
         return context, client
@@ -858,9 +867,97 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         download.return_value = b"not a picture"
         with self.assertRaises(ImageUnavailable):
             await attach_image({}, context.bot, doc)
-        download.return_value = b"\x89PNG\r\n\x1a\nmock"
+        download.return_value = self.image_bytes("PNG")
         result = await attach_image({"content": "why?"}, context.bot, doc)
         self.assertIn("data:image/png", result["content"][1]["image_url"]["url"])
+
+    async def test_image_retries_smaller_copy_and_keeps_vision_on_provider_failure(self):
+        context, client = self.image_context()
+        client.outcomes = [status_error(415), text_events("It's a map.")]
+        context.application.bot_data["group_memory_store"] = SimpleNamespace(
+            is_enabled=AsyncMock(return_value=True), available=True, store_message=AsyncMock(),
+        )
+        context.bot.get_file.side_effect = [
+            SimpleNamespace(download_as_bytearray=AsyncMock(return_value=b"\xff\xd8\xffbroken")),
+            SimpleNamespace(download_as_bytearray=AsyncMock(return_value=self.image_bytes("WEBP"))),
+        ]
+        with (
+            patch("services.model.MUNITO_IMAGE_MODELS", ["vision1", "vision2"]),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+        ):
+            await chat(self.image_update(caption="@tardbot what is it?", group=True, photo=True), context)
+        self.assertEqual([c.args[0] for c in context.bot.get_file.await_args_list], ["large", "thumb"])
+        self.assertEqual([p["model"] for p in client.payloads], ["vision1", "vision2"])
+        self.assertNotIn("tools", client.payloads[0])
+        self.assertEqual(send.await_args.args[1], "It's a map.")
+
+    async def test_generic_image_document_is_decoded_resized_and_rotated(self):
+        from services.images import request_image, attach_image
+        context, _ = self.image_context()
+        doc = SimpleNamespace(mime_type="application/octet-stream", file_name="SCAN.JPG", file_id="doc")
+        image = Image.new("RGB", (4400, 2200))
+        exif = Image.Exif()
+        exif[274] = 6
+        exif[270] = "metadata"
+        payload = io.BytesIO()
+        image.save(payload, format="JPEG", exif=exif)
+        context.bot.get_file.return_value.download_as_bytearray.return_value = payload.getvalue()
+        result = await attach_image({"content": "read"}, context.bot, request_image(SimpleNamespace(document=doc)))
+        part = result["content"][1]["image_url"]["url"]
+        with Image.open(io.BytesIO(base64.b64decode(part.split(",")[1]))) as prepared:
+            self.assertEqual(prepared.size, (800, 1600))
+            self.assertFalse(prepared.getexif())
+
+    async def test_unremarked_upload_then_ocr_followup(self):
+        context, client = self.image_context()
+        with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
+            await chat(self.image_update(photo=True), context)
+            await chat(self.image_update(text="What does it say?"), context)
+        self.assertEqual(client.payloads[0]["messages"][-1]["content"][1]["type"], "image_url")
+        self.assertNotIn("base64", str(context.chat_data))
+
+    async def test_timed_youtube_captions_in_chat_and_guest_without_search_or_model(self):
+        from services.youtube import Captions
+        captions = Captions(((1, "Intro"), (63, "The telescope is ready.")), "en", True)
+        for guest in (False, True):
+            context, client = self.image_context()
+            update = self.image_update(
+                text="@tardbot Transcribe from 1:00 https://youtu.be/AbCdEfG1234", guest=guest, group=True,
+            )
+            with (
+                patch("services.youtube.fetch_transcript", AsyncMock(return_value=captions)) as fetch,
+                patch("handlers.chat._show_typing", AsyncMock()),
+                patch("handlers.chat.send_answer", AsyncMock()) as send,
+                patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+                patch("handlers.guest.answer_guest_query", AsyncMock()) as guest_send,
+            ):
+                await (guest_chat if guest else chat)(update, context)
+            fetch.assert_awaited_once_with("AbCdEfG1234", None)
+            reply = guest_send.await_args.args[2] if guest else send.await_args.args[1]
+            self.assertIn("1:03  The telescope is ready.", reply)
+            self.assertNotIn("Intro", reply)
+            self.assertNotIn("telescope", repr(context.chat_data))
+            self.assertFalse(client.payloads)
+            context.application.bot_data["search_client"].search.assert_not_awaited()
+
+    async def test_youtube_summary_evidence_is_request_scoped(self):
+        from services.youtube import Captions
+        context, client = self.image_context()
+        update = self.image_update(text="summarize https://youtube.com/shorts/AbCdEfG1234")
+        captions = Captions(((82, "Sundial evidence."),), "en", False)
+        with (
+            patch("services.youtube.fetch_transcript", AsyncMock(return_value=captions)),
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+        ):
+            await chat(update, context)
+        send.assert_awaited_once()
+        content = client.payloads[0]["messages"][-1]["content"]
+        self.assertIn("Sundial evidence.", content)
+        self.assertIn("1:22", content)
+        self.assertNotIn("Sundial evidence.", repr(context.chat_data))
+        context.application.bot_data["search_client"].search.assert_not_awaited()
 
     async def test_profile_photo_chat_uses_tool_and_vision_models(self):
         tool_call_events = [{

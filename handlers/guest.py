@@ -24,6 +24,7 @@ from services.budget import (
 )
 from services.conversation import (
     latest_request_text,
+    message_text,
     reply_context,
 )
 from services.images import ImageUnavailable, attach_image, explicit_lookup, request_image
@@ -46,6 +47,7 @@ from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.user import user_message
+from services.youtube import subtitle_file, video_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +73,7 @@ def guest_request_text(message):
     text = (
         getattr(message, "text", None)
         or getattr(message, "caption", None)
-        or ""
+        or message_text(message)
     )
     # A bare mention identifies a reply subject, never a command from its author.
     return text
@@ -380,6 +382,8 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             request_text = guest_request_text(guest_message)
 
+        if not request_text.strip() and subtitle_file(guest_message):
+            request_text = "Summarize the attached captions."
         if not request_text.strip() and request_image(guest_message):
             request_text = "(The latest message only mentions the bot.)"
         if not request_text.strip() and not any(reply_context(guest_message).values()):
@@ -552,19 +556,20 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     media = request_image(guest)
     typed = latest_request_text(guest_request_text(guest), getattr(context.bot, "username", None))
     intent_text = "" if typed == "(The latest message only mentions the bot.)" else typed
-    photo_needed = not media and profile_photo_requested(intent_text)
-    search_request = None
-    if not photo_needed and (not media or explicit_lookup(intent_text)):
-        search_request = build_search_request(
-            intent_text, allow_optional=search_client is not None and not media,
-        )
 
     async def on_search_event(event):
         if edit_stream is not None:
             await edit_stream.set_status(format_search_progress(event))
 
-    lookup = WebLookup(search_client, search_request, on_search_event)
     try:
+        video = video_lookup(guest, intent_text, on_search_event, bot=context.bot)
+        photo_needed = not video and not media and profile_photo_requested(intent_text)
+        search_request = None
+        if not video and not photo_needed and (not media or explicit_lookup(intent_text)):
+            search_request = build_search_request(
+                intent_text, allow_optional=search_client is not None and not media,
+            )
+        lookup = video or WebLookup(search_client, search_request, on_search_event)
         request = await user_message(update, context, request_text)
         if media:
             request = await attach_image(request, context.bot, media)

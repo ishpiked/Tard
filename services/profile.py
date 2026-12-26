@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import logging
 import re
@@ -7,6 +6,7 @@ import re
 from telegram.error import TelegramError
 
 from config.settings import MAX_PROFILE_PHOTO_BYTES
+from services.images import ImageUnavailable, image_part, photo_sizes
 from services.intent import conversation_cue
 
 logger = logging.getLogger(__name__)
@@ -112,41 +112,23 @@ async def _profile_image_part(user_id, context):
         if not photos.photos or not photos.photos[0]:
             return None
 
-        candidates = [photo for photo in photos.photos[0]
-                      if (getattr(photo, "file_size", None) or 0) <= MAX_PROFILE_PHOTO_BYTES]
-        if not candidates:
-            logger.warning("Telegram profile image exceeds the size limit.")
-            return None
-
-        photo = max(candidates, key=lambda item: getattr(item, "width", 0) * getattr(item, "height", 0))
-        file = await context.bot.get_file(photo.file_id)
-        image_bytes = await file.download_as_bytearray()
-    except TelegramError as error:
-        logger.warning(
-            "Could not retrieve Telegram profile image (%s).",
-            type(error).__name__,
-        )
+        candidates = photo_sizes(photos.photos[0], MAX_PROFILE_PHOTO_BYTES)
+        return await image_part(context.bot, candidates, MAX_PROFILE_PHOTO_BYTES)
+    except (TelegramError, ImageUnavailable) as error:
+        logger.warning("Could not retrieve Telegram profile image (%s).", type(error).__name__)
         return None
-
-    if not image_bytes or len(image_bytes) > MAX_PROFILE_PHOTO_BYTES:
-        logger.warning("Telegram profile image exceeds the size limit.")
-        return None
-
-    image_data = base64.b64encode(image_bytes).decode("ascii")
-    return {
-        "type": "image_url",
-        "image_url": {
-            "url": f"data:image/jpeg;base64,{image_data}",
-        },
-    }
 
 
 def _profile_target(target, update, context):
+    message = update.effective_message or update.guest_message
     if target == "requester":
+        if getattr(message, "sender_chat", None) is not None:
+            return None, "requester"
         return update.effective_user, "requester"
 
-    message = update.effective_message or update.guest_message
     replied = getattr(message, "reply_to_message", None)
+    if getattr(replied, "sender_chat", None) is not None:
+        return None, "replied-to person"
     user = getattr(replied, "from_user", None)
     if user is None:
         external = getattr(message, "external_reply", None)

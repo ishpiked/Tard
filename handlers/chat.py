@@ -23,9 +23,11 @@ from services.conversation import (
     history_messages,
     latest_request_text,
     lookup_history,
+    message_text,
     record_turn,
     remember_group_activity,
     scope_key,
+    speaker_key,
 )
 from services.images import ImageUnavailable, attach_image, explicit_lookup, pending_image, request_image
 from services.group_memory import (
@@ -50,6 +52,7 @@ from services.profile import (
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.user import history_request, user_message
+from services.youtube import subtitle_file, video_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +116,7 @@ async def chat(
     if _received_monotonic is None:
         _received_monotonic = time.monotonic()
 
-    if update.guest_message is not None:
+    if update.guest_message is not None or getattr(update, "edited_message", None) is not None:
         return
 
     claim = _dedupe_claim
@@ -176,7 +179,10 @@ async def chat(
 
     own_claim = None if _queued else claim
     try:
-        current_text = update.effective_message.text or update.effective_message.caption or ""
+        current_text = (update.effective_message.text or update.effective_message.caption
+                        or message_text(update.effective_message))
+        if not current_text.strip() and subtitle_file(update.effective_message):
+            current_text = "Summarize the attached captions."
         chat_started = _received_at
         if input_too_large(current_text):
             await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
@@ -192,7 +198,10 @@ async def chat(
         async with lock:
             previous = pending_image(update, context, scope_key(update), current_text)
             if not current_text.strip():
-                return
+                if update.effective_chat.type == ChatType.PRIVATE or not request_image(update.effective_message):
+                    return
+                # An image sent as a direct reply to the bot is already addressed.
+                current_text = "(The latest message only mentions the bot.)"
             media = request_image(update.effective_message) or previous
             context_started = time.perf_counter()
             model_timings = {}
@@ -218,10 +227,14 @@ async def chat(
                     *prior_messages,
                     message_context,
                 ]
+                while len(messages) >= 4 and not check_input_budget(messages)[0]:
+                    del messages[1:3]
+                if not check_input_budget(messages)[0]:
+                    raise InputBudgetExceeded("Input budget exceeded.")
                 logger.info(
                     "Conversation context built (duration_ms=%.1f, prior_turns=%s).",
                     (time.perf_counter() - context_started) * 1000,
-                    len(prior_messages) // 2,
+                    (len(messages) - 2) // 2,
                 )
                 answer_started = asyncio.Event()
                 generation_started_at = time.perf_counter()
@@ -270,16 +283,6 @@ async def chat(
                     or (update.effective_chat.type == ChatType.PRIVATE
                         and photo_followup(intent_text, prior_messages))
                 )
-                allowed_input, _ = check_input_budget(messages)
-                if not allowed_input:
-                    await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
-                    return
-                search_request = None
-                if not photo_needed and (not media or explicit_lookup(intent_text)):
-                    search_request = build_search_request(
-                        intent_text, lookup_history(history, update, context),
-                        allow_optional=search_client is not None and not media,
-                    )
 
                 async def on_search_event(event):
                     if preview is not None:
@@ -287,7 +290,14 @@ async def chat(
                         if status:
                             await preview.set_status(status)
 
-                lookup = WebLookup(search_client, search_request, on_search_event)
+                video = video_lookup(message, intent_text, on_search_event, bot=context.bot)
+                search_request = None
+                if not video and not photo_needed and (not media or explicit_lookup(intent_text)):
+                    search_request = build_search_request(
+                        intent_text, lookup_history(history, update, context),
+                        allow_optional=search_client is not None and not media,
+                    )
+                lookup = video or WebLookup(search_client, search_request, on_search_event)
 
                 async def on_text_delta(text):
                     if text.strip():
@@ -323,9 +333,8 @@ async def chat(
                         )
 
                 try:
-                    failure = await lookup.prefetch(messages)
-                    if failure:
-                        answer = failure
+                    answer = await lookup.prefetch(messages)
+                    if answer and not video:
                         await on_text_delta(answer)
                     if draft_session["stopped"]:
                         return
@@ -336,11 +345,12 @@ async def chat(
                     )
                     if (
                         update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+                        and not media and not video
                         and group_memory_store is not None
                         and await group_memory_store.is_enabled(update.effective_chat.id)
                     ):
                         tool_schemas.append(GROUP_MEMORY_TOOL)
-                    if photo_needed:
+                    if photo_needed and not video:
                         tool_schemas.append(PROFILE_PHOTO_TOOL)
                     if lookup.optional:
                         tool_schemas.append(WEB_SEARCH_TOOL)
@@ -369,7 +379,7 @@ async def chat(
                             return {"content": "This context tool is unavailable."}
 
                         tool_handler = handle_context_tool
-                    if not failure:
+                    if not answer:
                         if preview is not None and lookup.outcome is not None:
                             await preview.set_status("Writing the answer")
                         generation_options = (
@@ -447,6 +457,10 @@ async def chat(
                         else "unavailable"
                     ),
                 )
+                if ((video and video.direct) or getattr(message, "has_protected_content", False)
+                        or history_version != conversation_version(context, update)):
+                    # Never save a direct transcript, protected turn or cleared context.
+                    return
                 if update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
                     try:
                         await store_assistant_reply(
@@ -456,7 +470,10 @@ async def chat(
                             bot=context.bot,
                             text=answer,
                             reply_to_message_id=getattr(message, "message_id", None),
-                            addressed_to_user_id=getattr(update.effective_user, "id", None),
+                            addressed_to_user_id=(
+                                None if getattr(message, "sender_chat", None)
+                                else getattr(update.effective_user, "id", None)
+                            ),
                         )
                     except Exception as error:
                         logger.warning(
@@ -476,14 +493,16 @@ async def chat(
                     history,
                     history_request(update, context, current_text),
                     answer,
-                    speaker=getattr(update.effective_user, "id", None),
+                    speaker=speaker_key(update),
+                    message_id=getattr(message, "message_id", None),
                     at=_received_monotonic,
                 )
 
     except BaseException:
         if own_claim is not None:
             own_claim.release()
+            own_claim = None
         raise
-    else:
+    finally:
         if own_claim is not None:
             own_claim.commit()

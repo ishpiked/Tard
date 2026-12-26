@@ -2,3 +2,6 @@ httpx==0.28.0
 openai==2.26.0
 python-dotenv==1.0.1
 python-telegram-bot==22.8
+Pillow==12.3.0
+requests==2.34.2
+youtube-transcript-api==1.2.6

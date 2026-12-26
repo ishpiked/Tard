@@ -32,10 +32,12 @@ from config.settings import (
     MAX_OUTPUT_TOKENS_PER_REQUEST,
 )
 from services.budget import InputBudgetExceeded, check_input_budget
+from services.images import ImageUnavailable
 from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
 _MODEL_COOLDOWN_UNTIL = {}
+_IMAGE_REJECTIONS = {400, 413, 415, 422}
 
 
 # Check verbatim prompt echoes before forwarding any matching span to Telegram.
@@ -465,7 +467,7 @@ def _error_kind(error, capability=None):
         return "model", 0.0
     if isinstance(error, openai.APIStatusError):
         status = error.status_code
-        if capability == "image" and status in {400, 422}:
+        if capability == "image" and status in _IMAGE_REJECTIONS:
             return "model", 0.0
         if status in {401, 403, 400, 422}:
             return "surface", 0.0
@@ -593,11 +595,16 @@ async def _run_attempts(
             if kind == "budget":
                 break
 
+            next_attempt = index + 1 < len(attempts)
             if (
                 capability == "image"
                 and isinstance(error, openai.APIStatusError)
-                and error.status_code in {400, 422}
+                and error.status_code in _IMAGE_REJECTIONS
             ):
+                if not next_attempt:
+                    raise ImageUnavailable(
+                        "The vision service couldn't process that picture. Try sending a smaller JPEG or PNG."
+                    ) from None
                 logger.warning(
                     "Image model rejected the image request "
                     "(provider=%s, model=%s, status=%s); trying fallback.",
@@ -606,7 +613,6 @@ async def _run_attempts(
                     error.status_code,
                 )
 
-            next_attempt = index + 1 < len(attempts)
             if provider == "nvidia":
                 raise
 
@@ -777,7 +783,7 @@ async def generate_answer(
     result = await _run_attempts(
         followup_messages,
         client,
-        "image" if image_messages else "tool",
+        "image" if image_messages or has_image else "tool",
         None,
         on_text_delta,
         on_text_reset,

@@ -1167,6 +1167,8 @@ class RichMessageDraft:
                 return
 
 def format_search_progress(event):
+    if event.state == "captions":
+        return "Reading video captions"
     if event.state == "searching":
         label = event.query_label
         return "Searching the web" + (

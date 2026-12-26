@@ -76,9 +76,12 @@ def conversation_cue(text):
     return None
 
 
+def lookup_declined(text):
+    return bool(_NO_LOOKUP.search(request_body(text)))
+
+
 def skip_lookup(text):
-    body = request_body(text)
-    if _NO_LOOKUP.search(body):
+    if lookup_declined(text):
         return True
     return conversation_cue(text) in {"editing", "listening", "acknowledgement"}
 

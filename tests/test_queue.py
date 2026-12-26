@@ -11,6 +11,28 @@ from services.queue import UserRequestQueue
 
 
 class UserRequestQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_event_pacing_rechecks_an_early_wakeup(self):
+        queue = UserRequestQueue(interval_seconds=5)
+        started = []
+        now = 100.0
+
+        async def job():
+            started.append(now)
+
+        async def early_wakeup(delay):
+            nonlocal now
+            now += min(delay, 4)
+
+        with (
+            patch("services.queue.time", SimpleNamespace(monotonic=lambda: now)),
+            patch("services.queue.asyncio.sleep", early_wakeup),
+        ):
+            for _ in range(2):
+                await queue.submit(("group-event", -1), job)
+            await queue.wait_idle()
+            await queue.close()
+        self.assertEqual(started, [100, 105])
+
     async def test_same_user_is_ordered_and_paced(self):
         queue = UserRequestQueue(interval_seconds=0.04, max_concurrent=4)
         started = []
