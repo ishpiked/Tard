@@ -207,20 +207,56 @@ def conversation_history(context, update):
     return histories.setdefault(scope_key(update), [])
 
 
+class _ScopedConversationLock:
+    def __init__(self, locks, key):
+        self._locks = locks
+        self._key = key
+        entry = locks.get(key)
+        if entry is None:
+            entry = {"lock": asyncio.Lock(), "refs": 0}
+            locks[key] = entry
+        self._entry = entry
+        self._entry["refs"] += 1
+        self._acquired = False
+
+    async def __aenter__(self):
+        try:
+            await self._entry["lock"].acquire()
+            self._acquired = True
+        except BaseException:
+            self._release_ref()
+            raise
+        return self._entry["lock"]
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            if self._acquired:
+                self._entry["lock"].release()
+        finally:
+            self._release_ref()
+        return False
+
+    def _release_ref(self):
+        self._entry["refs"] -= 1
+        if (
+            self._entry["refs"] <= 0
+            and not self._entry["lock"].locked()
+            and self._locks.get(self._key) is self._entry
+        ):
+            self._locks.pop(self._key, None)
+
+
 def conversation_lock(context, update, *, per_user=False):
+    # Lock by conversation scope (chat + topic). This serializes mutations to
+    # the same history while allowing independent chats/topics to proceed.
+    # The per_user flag is accepted for compatibility but not used for global
+    # user-wide locking.
     locks = context.application.bot_data.setdefault(
         "conversation_locks",
         {},
     )
-    if per_user:
-        user_id = getattr(getattr(update, "effective_user", None), "id", None)
-        if user_id is not None:
-            key = ("user", user_id)
-        else:
-            key = scope_key(update)
-    else:
-        key = scope_key(update)
-    return locks.setdefault(key, asyncio.Lock())
+    key = scope_key(update)
+    return _ScopedConversationLock(locks, key)
 
 
 def conversation_version(context, update):

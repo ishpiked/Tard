@@ -939,7 +939,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             2,
         )
 
-    async def test_distinct_group_users_generate_concurrently(self):
+    async def test_distinct_group_users_same_scope_are_serialized(self):
         context = self.make_context(self.SendingBot())
         request_queue = UserRequestQueue(interval_seconds=0, max_concurrent=2)
         context.application.bot_data["user_request_queue"] = request_queue
@@ -968,7 +968,8 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             await request_queue.wait_idle()
         await request_queue.close()
 
-        self.assertEqual(peak, 2)
+        # Same conversation scope (shared history) must be serialized.
+        self.assertEqual(peak, 1)
         self.assertEqual(
             len(context.chat_data["conversation_histories"][(-20, 12)]),
             2,
