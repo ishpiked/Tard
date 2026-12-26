@@ -745,6 +745,43 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         context.application.bot_data["search_client"] = SimpleNamespace(search=AsyncMock())
         return context, client
 
+    async def test_optional_search_round_trip_in_chat_and_guest_mode(self):
+        question = "Does the Bergen ferry run on Sundays?"
+        events = [{"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "lookup",
+            "function": {"name": "search_web", "arguments": "{}"},
+        }]}, "finish_reason": "tool_calls"}]}]
+        for guest in (False, True):
+            with self.subTest(guest=guest):
+                update = self.image_update(text="@tardbot " + question, guest=guest, group=True)
+                context, client = self.image_context()
+                client.outcomes = [events, text_events("Yes, at noon. [1]")]
+                search = context.application.bot_data["search_client"].search
+                search.return_value = SearchOutcome("ok", (
+                    SearchResult("Bergen ferry", "https://test.example/ferry", "Sunday departure at noon."),
+                ), question)
+                with (
+                    patch("handlers.chat._show_typing", AsyncMock()),
+                    patch("handlers.chat.send_answer", AsyncMock()) as send,
+                    patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+                    patch("handlers.guest.answer_guest_query", AsyncMock()) as guest_send,
+                    patch("services.model._MODEL_COOLDOWN_UNTIL", {}),
+                ):
+                    await (guest_chat if guest else chat)(update, context)
+                search.assert_awaited_once()
+                self.assertEqual(search.await_args.args[0].query, question.rstrip("?"))
+                first, second = client.payloads
+                self.assertIn("search_web", first["messages"][0]["content"])
+                self.assertEqual(first["tools"][0]["function"]["name"], "search_web")
+                self.assertNotIn("tools", second)
+                self.assertEqual(second["messages"][-1]["role"], "tool")
+                self.assertIn("Sunday departure", second["messages"][-1]["content"])
+                delivery = guest_send if guest else send
+                delivery.assert_awaited_once()
+                self.assertEqual(delivery.await_args.args[2 if guest else 1], "Yes, at noon.")
+                self.assertNotIn("Sunday departure", str(context.chat_data))
+
+
     async def test_shared_image_routes_to_vision_without_profile_or_search(self):
         app = build_application("99:TEST_TOKEN")
         updates = [

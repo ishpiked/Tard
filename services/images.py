@@ -68,7 +68,8 @@ def pending_image(update, context, key, request):
 
 def explicit_lookup(text):
     # Automatic price/compare triggers often refer to visible content.
-    return bool(re.search(r"\b(?:search|look up|browse|google|check online|find sources)\b", text, re.I))
+    return bool(re.search(r"\b(?:search|look up|browse|google|check online|find sources|"
+                          r"research|fact[ -]?check)\b", text, re.I))
 
 
 def _mime(data):

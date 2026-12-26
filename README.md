@@ -136,14 +136,23 @@ documentation, or screenshots.
 
 Tard uses Rasp for live web search and article retrieval. It sends the API key in
 the `X-API-Key` header, never in the URL, and does not follow redirects.
-Searches use Rasp's unified `/search` endpoint and can also use dedicated
-endpoints (for example weather, sports, or reference routes) when they fit the
-request. Tard may selectively fetch article content through Rasp's `/link`
-endpoint when snippets are too thin, with bounded concurrency and the existing
-search deadline. Search snippets and extracted article text are untrusted
-evidence. The model receives titles and excerpts without result URLs, answers
-the original request in its own words, and does not narrate the search. Source
-markers and URLs are removed from generated answers.
+Explicit lookup requests and clear requests for changing public facts trigger
+search before generation. For other standalone factual questions the model can
+request one lookup with `search_web`. The bot supplies the screened query.
+The model cannot supply arbitrary text, URLs, or chat history to that tool.
+An explicit request to stay offline disables both paths.
+
+Tard uses Rasp's unified search and specialized feeds for headlines, weather,
+sports and papers. If a specialist returns no usable data or is unavailable,
+Tard can try unified search within the same deadline. Research, fact checks
+and comparisons can use a second query, up to three distinct results and up
+to two article reads. A failed secondary request leaves usable evidence intact.
+
+The model receives untrusted excerpts and available dates for the current
+turn only. It answers the original question, qualifies missing details and
+cannot treat an undated report as proof of recency. The bot removes source
+markers and URLs from the generated answer. If retrieval fails entirely, the
+bot reports the failure.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final

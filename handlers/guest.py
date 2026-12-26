@@ -2,6 +2,7 @@ import logging
 import re
 import time
 import asyncio
+from html import escape
 
 from telegram import (
     InlineQueryResultArticle,
@@ -19,7 +20,6 @@ from services.budget import (
     BUDGET_EXCEEDED_MESSAGE,
     INPUT_TOO_LARGE_MESSAGE,
     InputBudgetExceeded,
-    check_input_budget,
     input_too_large,
 )
 from services.conversation import (
@@ -44,13 +44,7 @@ from services.formatting import clean_user_text, format_answer
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.rich import presentation_guidance
-from services.search import (
-    SearchOutcome,
-    build_search_request,
-    format_search_evidence,
-    resolve_search_citations,
-    search_failure_message,
-)
+from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.user import user_message
 
 logger = logging.getLogger(__name__)
@@ -286,13 +280,16 @@ class GuestEditStream:
                 label, newline, detail = text.partition("\n")
                 text = label.rstrip(".…") + "." * self._frame + newline + detail
             rich = None
+            # Search status can include typed text.
+            if not self._plain_previews and text:
+                rich = rich_message_payload(f"<b>{escape(text)}</b>")
         if not text or (len(text) > 4000 and not rich):
             return
         started = time.monotonic()
         await self._edit(_bounded_plain(text), rich, final=False)
-        if rich is None and not self._text:
+        if not self._text:
             # A failed cosmetic edit should never keep hammering Telegram.
-            if self._last_edit != (text, None):
+            if self._last_edit not in ((text, rich), (text, None)):
                 self._animate = False
             if self._frame:
                 return
@@ -558,31 +555,15 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     photo_needed = not media and profile_photo_requested(intent_text)
     search_request = None
     if not photo_needed and (not media or explicit_lookup(intent_text)):
-        search_request = build_search_request(intent_text)
-    search_outcome = None
-    if search_client is not None and search_request is not None:
-        try:
-            async def on_search_event(event):
-                if edit_stream is not None:
-                    await edit_stream.set_status(
-                        format_search_progress(event)
-                    )
+        search_request = build_search_request(
+            intent_text, allow_optional=search_client is not None and not media,
+        )
 
-            search_outcome = await search_client.search(
-                search_request,
-                on_event=on_search_event,
-            )
-        except Exception as error:
-            logger.warning(
-                "Guest search request failed (%s).",
-                type(error).__name__,
-            )
-            search_outcome = SearchOutcome(
-                "http",
-                (),
-                search_request.query,
-            )
+    async def on_search_event(event):
+        if edit_stream is not None:
+            await edit_stream.set_status(format_search_progress(event))
 
+    lookup = WebLookup(search_client, search_request, on_search_event)
     try:
         request = await user_message(update, context, request_text)
         if media:
@@ -597,18 +578,10 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             },
             request,
         ]
-        if search_outcome is not None:
-            if search_outcome.status == "ok":
-                messages.append({
-                    "role": "user",
-                    "content": format_search_evidence(search_outcome),
-                })
-            else:
-                answer = search_failure_message(search_outcome)
-
-        if search_outcome is None or search_outcome.status == "ok":
-            if edit_stream is not None and search_outcome is not None:
-                await edit_stream.set_status("Thinking...")
+        answer = await lookup.prefetch(messages)
+        if not answer:
+            if edit_stream is not None and lookup.outcome is not None:
+                await edit_stream.set_status("Writing the answer")
 
             async def on_text_delta(text):
                 if edit_stream is not None:
@@ -618,18 +591,24 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 if edit_stream is not None:
                     await edit_stream.reset()
 
+            async def profile_tool(call):
+                return await execute_profile_photo_tool(call, update, context)
+
+            tool_handler = profile_tool if photo_needed else None
+            options = {}
+            if lookup.optional:
+                tool_handler = lookup.tool
+                options["tool_schemas"] = [WEB_SEARCH_TOOL]
+
             answer = await generate_answer(
                 messages,
                 context.application.bot_data["model_client"],
-                tool_handler=(
-                    (lambda call: execute_profile_photo_tool(call, update, context))
-                    if photo_needed else None
-                ),
+                tool_handler=tool_handler,
                 on_text_delta=on_text_delta,
                 on_text_reset=on_text_reset,
+                **options,
             )
-        if search_outcome is not None and search_outcome.status == "ok":
-            answer = resolve_search_citations(answer, search_outcome)
+            answer = lookup.resolve(answer)
     except InputBudgetExceeded:
         answer = INPUT_TOO_LARGE_MESSAGE
     except ImageUnavailable as error:

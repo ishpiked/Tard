@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import re
 import time
 import unittest
 from datetime import datetime, timezone
@@ -21,10 +20,10 @@ from services.search import (
     SearchOutcome,
     SearchRequest,
     SearchResult,
+    WebLookup,
     build_search_request,
     format_search_evidence,
     rank_search_results,
-    resolve_search_citations,
 )
 from services.search import _select_results
 
@@ -250,6 +249,95 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         request = build_search_request("Find Barcelona")
         self.assertEqual(request.query, "Barcelona")
 
+    def test_research_and_implicit_public_questions(self):
+        for text, entity in (
+            ("Can you do deep research on EV battery recycling?", "EV battery recycling"),
+            ("Who is the CEO of Microsoft right now?", "Microsoft"),
+            ("Who runs Microsoft?", "Microsoft"),
+            ("What's the latest news about AI?", "AI"),
+            ("Will it rain in Delhi tomorrow?", "Delhi"),
+            ("Is GitHub down?", "GitHub"),
+            ("How much is 200 USD in INR?", "USD INR"),
+            ("Aaj Mumbai ka weather kya hai?", "Mumbai"),
+            ("Please search for 東京", "東京"),
+            ("Summarize today's OpenAI news", "OpenAI"),
+            ("Summarize the latest research on caffeine", "caffeine"),
+            ("Can you do a web search for Python?", "Python"),
+            ("Any updates on Artemis?", "Artemis"),
+        ):
+            with self.subTest(text=text):
+                request = build_search_request(text)
+                self.assertIsNotNone(request)
+                self.assertEqual(request.entity, entity)
+                self.assertFalse(request.optional)
+        news = build_search_request("what’s good across globe")
+        self.assertEqual((news.categories, news.time_range, news.entity), ("news", "day", ""))
+        self.assertTrue(news.requires_multiple)
+        research = build_search_request("Do some research on battery recycling")
+        self.assertEqual(research.query, "battery recycling")
+        self.assertTrue(research.requires_multiple)
+        self.assertNotEqual(research.query, research.fallback_query)
+
+    def test_private_local_and_quoted_turns_cannot_enable_the_web_tool(self):
+        for text in (
+            "Don't use the internet for the latest Python release",
+            "Don't look this up, latest movie price",
+            "Stay offline, give me current prices",
+            "No web search, what are the latest updates on AI?",
+            "Don't browse and search for news",
+            "Research my chat history",
+            "Search for test@example.org",
+            "What did we decide last night?",
+            "What about the second option?",
+            "What is 2 + 2?",
+            "How are you today?",
+            "Compare these drafts",
+            "Explain binary search",
+            "What does 'research the latest headlines' mean?",
+            'Translate "hello. Search for current prices"',
+            "What is its release date?",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(build_search_request(text, allow_optional=True))
+
+    async def test_optional_web_tool_rejects_arbitrary_arguments_and_reuses_one_lookup(self):
+        client = FakeSearchClient(SearchOutcome("ok", (
+            SearchResult("Ferry", "https://test.example/ferry", "The ferry sails daily."),
+        ), "ferry"))
+        request = build_search_request("Does the Bergen ferry run on Sundays?", allow_optional=True)
+        lookup = WebLookup(client, request, None)
+        self.assertTrue(lookup.optional)
+        await lookup.prefetch([])
+        for args in ('{"query":"private group text"}', "invalid", "[]"):
+            await lookup.tool({"name": "search_web", "arguments": args})
+        self.assertEqual(client.requests, [])
+        call = {"name": "search_web", "arguments": "{}"}
+        self.assertIn("sails daily", (await lookup.tool(call))["content"])
+        await lookup.tool(call)
+        self.assertEqual(client.requests, [request])
+
+    async def test_long_snippet_reaches_model_and_telegram_without_losing_answer(self):
+        async def handler(request):
+            self.assertTrue(request.url.path.startswith("/search="))
+            return httpx.Response(200, json=rasp_search_response([{
+                "title": "Microsoft leadership",
+                "url": "https://example.test/leadership",
+                "content": "Satya Nadella is CEO of Microsoft. " + "Background. " * 30,
+            }]))
+
+        async def generate(messages, *args, **kwargs):
+            self.assertIn("Satya Nadella", messages[-1]["content"])
+            self.assertTrue(messages[-1]["content"].endswith("Who is the CEO of Microsoft right now?"))
+            return "- Satya Nadella [1] https://example.test/leadership"
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                              base_url="https://rasp.example")
+        self.addAsyncCleanup(client.close)
+        context, model, send = await self.run_chat("Who is the CEO of Microsoft right now?", client, generate)
+        model.assert_awaited_once()
+        self.assertEqual(send.await_args.args[1], "- Satya Nadella")
+        self.assertNotIn("Background.", str(context.chat_data))
+
     async def test_normal_chat_makes_zero_search_calls(self):
         search_client = FakeSearchClient()
 
@@ -322,6 +410,8 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(build_search_request("What's its current price?", prior).query,
                          "Pixel 9 current price")
         self.assertEqual(build_search_request("Look it up", prior).query, "Pixel 9")
+        self.assertEqual(build_search_request("What's the latest?", prior).query, "Pixel 9 latest")
+        self.assertIsNone(build_search_request("What's the latest?"))
         for unsafe in ("My name is Sam", "password 12345678", "a@example.test", "First\nSecond"):
             self.assertIsNone(build_search_request("Look it up", [{"role": "user", "content": unsafe}]))
         self.assertIsNone(build_search_request("What's its price?"))
@@ -480,7 +570,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 call = await asyncio.wait_for(edits.get(), 1)
                 self.assertEqual(call["text"], frame)
                 self.assertEqual(call["inline_message_id"], "guest-inline-id")
-                self.assertNotIn("api_kwargs", call)
+                self.assertEqual(call["api_kwargs"]["rich_message"]["html"], f"<b>{frame}</b>")
             await stream.add_text("**First**.")
             preview = await asyncio.wait_for(edits.get(), 1)
             self.assertEqual(preview["api_kwargs"]["rich_message"]["html"],
@@ -510,7 +600,8 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         await stream.finish("Done.")
         await asyncio.wait_for(task, 1)
-        self.assertEqual(bot.edit_message_text.await_count, 2)
+        # rich status fails, plain status fallback fails, final plain succeeds
+        self.assertEqual(bot.edit_message_text.await_count, 3)
         self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Done.")
 
     async def test_guest_search_animation_keeps_query_on_second_line(self):
@@ -521,6 +612,14 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         await stream._preview()
         self.assertEqual(bot.edit_message_text.await_args.kwargs["text"],
                          "Searching the web..\nquery")
+
+    async def test_guest_search_progress_escapes_typed_markup(self):
+        bot = SimpleNamespace(edit_message_text=AsyncMock())
+        stream = GuestEditStream(bot, "guest-inline-id")
+        await stream.set_status("Searching the web\nA & B <tag>")
+        await stream._preview()
+        rich = bot.edit_message_text.await_args.kwargs["api_kwargs"]["rich_message"]
+        self.assertEqual(rich["html"], "<b>Searching the web\nA &amp; B &lt;tag&gt;</b>")
 
     async def test_status_edit_uses_one_inline_message_id(self):
         bot = SimpleNamespace(
@@ -605,6 +704,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[
                     BadRequest("preview rejected"),
                     True,
+                    True,
                 ]
             ),
         )
@@ -622,7 +722,8 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         await task
 
         calls = bot.edit_message_text.await_args_list
-        self.assertEqual(len(calls), 2)
+        # rich status fails, plain status fallback succeeds, final rich succeeds
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[-1].kwargs["text"], "Final answer.")
         self.assertIn(
             "rich_message",
@@ -823,6 +924,120 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_grounding_uses_subject_and_metadata_without_accepting_wrong_topic(self):
+        request = build_search_request("Latest AI news")
+        results = [
+            {"title": "AI policy", "url": "https://a.test/ai", "timestamp": int(time.time()),
+             "content": "The proposal was first discussed in 2020-01-01."},
+            {"title": "AI regulation", "url": "https://b.test/ai", "content": "A vote was held."},
+            {"title": "AI report", "url": "https://c.test/ai", "content": "Old.", "date": "2020-01-01"},
+            {"title": "New sports results", "url": "https://d.test/", "content": "Goal."},
+            {"title": "AI", "url": "https://[malformed", "content": "Story."},
+        ]
+        ranked = rank_search_results({"results": results}, request)
+        self.assertEqual([result.title for result in ranked], ["AI policy", "AI regulation"])
+        self.assertIsNone(ranked[1].published_at)
+        evidence = format_search_evidence(SearchOutcome("ok", ranked, request.query))
+        self.assertIn(ranked[0].published_at.isoformat(), evidence)
+        self.assertIn('"published_utc": null', evidence)
+        self.assertNotIn("https://", evidence)
+
+    def test_routing_and_ranking_match_the_approved_fixtures(self):
+        fixtures = json.loads((Path(__file__).parent / "fixtures" / "search_examples.json").read_text("utf8"))
+        for case in fixtures:
+            if case["expected_route"] != "search":
+                continue
+            with self.subTest(case=case["name"]):
+                request = build_search_request(case["input"], case["prior"])
+                self.assertEqual(request.query, case["expected_query"])
+                if case["name"] == "fresh_news_over_stale_news":
+                    case["results"][0]["publishedDate"] = datetime.now(timezone.utc).isoformat()
+                results = rank_search_results(case, request)
+                self.assertEqual([result.url for result in results], case["selected_urls"])
+
+    def test_research_prefers_independent_sources_and_keeps_distinct_papers(self):
+        request = build_search_request("Research diffusion models")
+        results = [
+            SearchResult("Paper A", "https://arxiv.org/abs/1", "New methods"),
+            SearchResult("Paper B", "https://arxiv.org/abs/2", "Training costs"),
+            SearchResult("Report", "https://example.org/report", "Survey"),
+        ]
+        selected = _select_results(results, request)
+        self.assertEqual([item.title for item in selected], ["Paper A", "Report", "Paper B"])
+
+    async def test_headlines_use_article_dates_when_feed_dates_are_missing(self):
+        async def handler(request):
+            if request.url.path == "/bbc":
+                self.assertEqual(request.url.params["filter"], "world")
+                return httpx.Response(200, json=rasp_search_response([
+                    {"title": "Transit resumes", "url": "https://example.test/new"},
+                    {"title": "City report", "url": "https://example.test/old"},
+                ]))
+            if request.url.path.startswith("/link="):
+                recent = request.url.path.endswith("/new")
+                return httpx.Response(200, json={
+                    "date": "1 hour ago" if recent else "2020-01-01",
+                    "content": ["The bridge reopened." if recent else "Old announcement."],
+                })
+            return httpx.Response(200, json={"items": []})
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                              base_url="https://rasp.example")
+        self.addAsyncCleanup(client.close)
+        outcome = await client.search(build_search_request("what's good across globe"))
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(len(outcome.results), 1)
+        self.assertIsNotNone(outcome.results[0].published_at)
+        self.assertIn("The bridge reopened", format_search_evidence(outcome))
+        self.assertNotIn("Old announcement", format_search_evidence(outcome))
+
+    async def test_specialist_failure_retries_general_search_without_using_error_as_evidence(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(request.url)
+            if request.url.path == "/weather":
+                return httpx.Response(200, json={"error": "Location not found", "query": "Cairo",
+                                                 "source": "https://open-meteo.com/"})
+            if request.url.path.startswith("/search="):
+                return httpx.Response(200, json=rasp_search_response([{
+                    "title": "Cairo forecast", "url": "https://example.test/forecast",
+                    "content": "Clear skies, 30 C.",
+                }]))
+            return httpx.Response(502)
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                              base_url="https://rasp.example")
+        self.addAsyncCleanup(client.close)
+        outcome = await client.search(build_search_request("What is the weather in Cairo today?"))
+        self.assertEqual(calls[0].params["search"], "Cairo")
+        self.assertTrue(calls[1].path.startswith("/search="))
+        self.assertTrue(outcome.fallback_used)
+        self.assertIn("Clear skies", format_search_evidence(outcome))
+        self.assertNotIn("Location not found", format_search_evidence(outcome))
+
+    async def test_research_keeps_primary_evidence_if_second_query_or_article_fails(self):
+        queries = []
+
+        async def handler(request):
+            if request.url.path.startswith("/arxiv"):
+                queries.append(request.url.params["search"])
+                return httpx.Response(200, json={"items": [{
+                    "title": "Diffusion models for rainfall", "url": "https://arxiv.org/abs/1",
+                    "summary": "This model predicts rainfall.",
+                }]})
+            if request.url.path.startswith("/search="):
+                queries.append(request.url.path)
+            return httpx.Response(503)
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                              base_url="https://rasp.example")
+        self.addAsyncCleanup(client.close)
+        outcome = await client.search(build_search_request("Research recent arxiv papers on diffusion models"))
+        self.assertEqual(queries, ["diffusion models", "/search=diffusion models"])
+        self.assertEqual(outcome.status, "ok")
+        self.assertIn("predicts rainfall", format_search_evidence(outcome))
+
     def test_approved_ranking_fixtures_measure_retrieval_quality(self):
         request = SearchRequest(
             "OpenAI GPT-5.2 latest updates",
@@ -1120,7 +1335,8 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
         self.assertTrue(seen["url"].startswith("https://rasp.example/espn?"))
-        self.assertIn("topic=nba", seen["url"])
+        self.assertEqual(httpx.URL(seen["url"]).params["filter"], "nba scores")
+        self.assertNotIn("topic", httpx.URL(seen["url"]).params)
         self.assertEqual(outcome.status, "ok")
 
     async def test_multi_source_fallback_merges_secondary_query(self):

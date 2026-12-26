@@ -8,7 +8,7 @@ MEMBER_ARRIVAL = "member_arrival"
 
 
 _POLITE = re.compile(
-    r"^(?:(?:hey|okay|ok|please|pls|plz|can you|could you|would you|will you)\b[,\s]+)+",
+    r"^(?:(?:hey|yo|okay|ok|please|pls|plz|can you|could you|would you|will you)\b[,\s]+)+",
     re.I,
 )
 _EDIT = re.compile(
@@ -38,13 +38,16 @@ _ACK = re.compile(
 _FOLLOWING_LOOKUP = re.compile(
     r"(?:(?:[.!?;]+\s+)|\b(?:and then|then|but|also|and also|and|actually)\s*,?\s+)"
     r"(?:please )?(?:(?:can|could|would) you )?"
-    r"(?:search|look up|browse|google|find sources)\b",
+    r"(?P<lookup>(?:search|look up|browse|google|find sources|(?:deep )?research|"
+    r"verify online|fact[ -]?check)\b.+)$",
     re.I,
 )
 _NO_LOOKUP = re.compile(
-    r"\b(?:(?:do not|don't|dont|never|without|no need to|skip|stop|no)\s+"
-    r"(?:use |using |a |the )?(?:web |online |live )?(?:search(?:ing)?|brows(?:e|ing)|"
-    r"googl(?:e|ing)|look(?:ing)? (?:it )?up|internet|web|sources?)|"
+    r"\b(?:stay offline|offline only|use only what you know|"
+    r"(?:do not|don't|dont|never|without|no need to|no need for|skip|stop|no)\s+"
+    r"(?:use |using )?(?:a |the )?(?:web |online |live )?(?:search(?:ing)?|brows(?:e|ing)|"
+    r"research(?:ing)?|googl(?:e|ing)|look(?:ing)? (?:(?:it|this|that) )?up|internet|web|sources?|"
+    r"check(?:ing)? online|go(?:ing)? online)|"
     r"(?:search|google) (?:mat|nahi) (?:kar|karo))\b", re.I,
 )
 
@@ -59,7 +62,8 @@ def acknowledgement(text):
 
 def conversation_cue(text):
     body = request_body(text)
-    if re.match(r"^summari[sz]e (?:today's|the latest|current) (?:news|headlines)\b", body, re.I):
+    if re.match(r"^summari[sz]e (?:the )?(?:today's|latest|current|recent|breaking|world) "
+                r"(?:[\w']+ ){0,4}(?:news|headlines|updates|research|studies)\b", body, re.I):
         return None
     if _EDIT.match(body):
         return "editing"
@@ -74,9 +78,17 @@ def conversation_cue(text):
 
 def skip_lookup(text):
     body = request_body(text)
-    if _NO_LOOKUP.search(body) and not _FOLLOWING_LOOKUP.search(body):
+    if _NO_LOOKUP.search(body):
         return True
-    cue = conversation_cue(text)
-    if cue in {"editing", "listening", "acknowledgement"}:
-        return not bool(_FOLLOWING_LOOKUP.search(body))
-    return False
+    return conversation_cue(text) in {"editing", "listening", "acknowledgement"}
+
+
+def lookup_start(masked):
+    """Separate a new lookup from earlier text without overriding an opt out."""
+    match = _FOLLOWING_LOOKUP.search(masked)
+    if not match:
+        return 0
+    prefix = masked[:match.start("lookup")]
+    if _NO_LOOKUP.search(prefix) and not re.search(r"\b(?:actually|instead)\s*,?\s*$", prefix, re.I):
+        return 0
+    return match.start("lookup")

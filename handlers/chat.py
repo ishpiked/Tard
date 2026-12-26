@@ -48,13 +48,7 @@ from services.profile import (
     profile_photo_requested,
 )
 from services.rich import presentation_guidance
-from services.search import (
-    SearchOutcome,
-    build_search_request,
-    format_search_evidence,
-    resolve_search_citations,
-    search_failure_message,
-)
+from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.user import history_request, user_message
 
 logger = logging.getLogger(__name__)
@@ -282,42 +276,18 @@ async def chat(
                     return
                 search_request = None
                 if not photo_needed and (not media or explicit_lookup(intent_text)):
-                    search_request = build_search_request(intent_text, lookup_history(history, update, context))
-                search_outcome = None
-                if search_client is not None and search_request is not None:
-                    try:
-                        async def on_search_event(event):
-                            if preview is not None:
-                                status = format_search_progress(event)
-                                if status:
-                                    await preview.set_status(status)
+                    search_request = build_search_request(
+                        intent_text, lookup_history(history, update, context),
+                        allow_optional=search_client is not None and not media,
+                    )
 
-                        search_outcome = await search_client.search(
-                            search_request,
-                            on_event=on_search_event,
-                        )
-                    except Exception as error:
-                        logger.warning(
-                            "Search request failed (%s).",
-                            type(error).__name__,
-                        )
-                        search_outcome = SearchOutcome(
-                            "http",
-                            (),
-                            search_request.query,
-                        )
-                    if (
-                        search_outcome is not None
-                        and search_outcome.status == "ok"
-                    ):
-                        messages.append({
-                            "role": "user",
-                            "content": format_search_evidence(
-                                search_outcome
-                            ),
-                        })
-                    elif search_outcome is not None:
-                        answer = search_failure_message(search_outcome)
+                async def on_search_event(event):
+                    if preview is not None:
+                        status = format_search_progress(event)
+                        if status:
+                            await preview.set_status(status)
+
+                lookup = WebLookup(search_client, search_request, on_search_event)
 
                 async def on_text_delta(text):
                     if text.strip():
@@ -352,10 +322,11 @@ async def chat(
                             )
                         )
 
-                if search_outcome is not None and search_outcome.status != "ok":
-                    await on_text_delta(answer)
-
                 try:
+                    failure = await lookup.prefetch(messages)
+                    if failure:
+                        answer = failure
+                        await on_text_delta(answer)
                     if draft_session["stopped"]:
                         return
                     tool_handler = None
@@ -371,8 +342,17 @@ async def chat(
                         tool_schemas.append(GROUP_MEMORY_TOOL)
                     if photo_needed:
                         tool_schemas.append(PROFILE_PHOTO_TOOL)
+                    if lookup.optional:
+                        tool_schemas.append(WEB_SEARCH_TOOL)
                     if tool_schemas:
                         async def handle_context_tool(call):
+                            if not any(
+                                schema["function"]["name"] == call.get("name")
+                                for schema in tool_schemas
+                            ):
+                                return {"content": "This context tool is unavailable."}
+                            if call.get("name") == "search_web":
+                                return await lookup.tool(call)
                             if call.get("name") == "retrieve_group_memory":
                                 return await retrieve_group_memory_tool(
                                     call,
@@ -389,8 +369,8 @@ async def chat(
                             return {"content": "This context tool is unavailable."}
 
                         tool_handler = handle_context_tool
-                    if search_outcome is None or search_outcome.status == "ok":
-                        if preview is not None and search_request is not None:
+                    if not failure:
+                        if preview is not None and lookup.outcome is not None:
                             await preview.set_status("Writing the answer")
                         generation_options = (
                             {"tool_schemas": tool_schemas} if tool_schemas else {}
@@ -415,14 +395,7 @@ async def chat(
                                 logger.info("Telegram rich draft generation stopped.")
                                 return
                             raise
-                    if (
-                        search_outcome is not None
-                        and search_outcome.status == "ok"
-                    ):
-                        answer = resolve_search_citations(
-                            answer,
-                            search_outcome,
-                        )
+                        answer = lookup.resolve(answer)
                 finally:
                     unregister_rich_draft(context.application, draft_key)
                     answer_started.set()
