@@ -357,6 +357,43 @@ class GroupMemoryStore:
                 return False
             return await asyncio.to_thread(self._store_message, record)
 
+    async def delete_message(self, chat_id, message_id, *, ingested_at=None):
+        if not self.available or message_id is None:
+            return False
+        state = self._chat_state_for(chat_id)
+        submitted_generation = state["generation"]
+        async with state["lock"]:
+            # A delete that crossed a clear boundary is ignored.
+            if submitted_generation != state["generation"]:
+                return False
+            return await asyncio.to_thread(
+                self._delete_message, chat_id, message_id, ingested_at
+            )
+
+    def _delete_message(self, chat_id, message_id, ingested_at=None):
+        now = time.time()
+        with self._connect() as db:
+            setting = db.execute(
+                "SELECT enabled, cleared_at FROM group_settings WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            if not setting or not setting["enabled"]:
+                return False
+            if ingested_at is not None and float(ingested_at) < float(setting["cleared_at"]):
+                return False
+            existing = db.execute(
+                "SELECT id FROM group_messages WHERE chat_id=? AND telegram_message_id=?",
+                (chat_id, message_id),
+            ).fetchone()
+            if existing is None:
+                return False
+            row_id = existing["id"]
+            if self.fts_available:
+                db.execute("DELETE FROM group_memory_fts WHERE rowid=?", (row_id,))
+            db.execute("DELETE FROM group_messages WHERE id=?", (row_id,))
+            self._purge(db, chat_id, now)
+        return True
+
     def _store_message(self, record):
         chat_id = record["chat_id"]
         now = time.time()

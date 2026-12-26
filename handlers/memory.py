@@ -150,10 +150,9 @@ async def ingest_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     message = update.message or update.edited_message
     if message is None or not _group_chat(message.chat):
         return
-    if update.edited_message is not None:
+    is_edited = update.edited_message is not None
+    if is_edited:
         remember_group_activity(update, context)
-    if getattr(message, "has_protected_content", False):
-        return
 
     store = context.application.bot_data.get("group_memory_store")
     if store is None or not store.available:
@@ -161,8 +160,26 @@ async def ingest_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     try:
         if not await store.is_enabled(message.chat.id):
             return
+
+        if getattr(message, "has_protected_content", False):
+            if is_edited and getattr(message, "message_id", None) is not None:
+                await store.delete_message(
+                    message.chat.id,
+                    message.message_id,
+                    ingested_at=time.time(),
+                )
+            return
+
         record = message_record(message, message.chat, getattr(context.bot, "id", None))
         if record is None:
+            # An edited message that is no longer storable must not leave stale
+            # content behind. Scoped by trusted chat/message IDs only.
+            if is_edited and getattr(message, "message_id", None) is not None:
+                await store.delete_message(
+                    message.chat.id,
+                    message.message_id,
+                    ingested_at=time.time(),
+                )
             return
         record["ingested_at"] = time.time()
         await store.store_message(record)

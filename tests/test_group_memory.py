@@ -289,6 +289,114 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.store.status(-100))["count"], 1)
 
+    async def test_edit_to_empty_removes_stored_message_and_fts(self):
+        await self.store.set_enabled(-100, True, 7)
+        base = SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            from_user=SimpleNamespace(id=41, is_bot=False, full_name="Mira", username="mira"),
+            sender_chat=None,
+            text="secret launch code alpha",
+            caption=None,
+            message_id=81,
+            message_thread_id=0,
+            reply_to_message=None,
+            date=datetime.now(timezone.utc),
+            edit_date=None,
+            quote=None,
+            forward_origin=None,
+            has_protected_content=False,
+            photo=None, video=None, animation=None, document=None, voice=None,
+            video_note=None, sticker=None, audio=None, location=None, poll=None, contact=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99),
+            chat_data={},
+            application=SimpleNamespace(bot_data={"group_memory_store": self.store}),
+        )
+        await ingest_group_message(SimpleNamespace(message=base, edited_message=None, effective_chat=base.chat, effective_message=base, effective_user=base.from_user), context)
+        self.assertEqual((await self.store.status(-100))["count"], 1)
+
+        edited = SimpleNamespace(**{**base.__dict__, "text": "", "edit_date": datetime.now(timezone.utc)})
+        await ingest_group_message(SimpleNamespace(message=None, edited_message=edited, effective_chat=edited.chat, effective_message=edited, effective_user=edited.from_user), context)
+
+        self.assertEqual((await self.store.status(-100))["count"], 0)
+        recent = await self.store.retrieve(-100, 0, {"mode": "recent"})
+        self.assertEqual(recent["messages"], [])
+        search = await self.store.retrieve(-100, 0, {"mode": "search", "query": "alpha"})
+        self.assertEqual(search["messages"], [])
+
+    async def test_edit_to_command_removes_stored_message(self):
+        await self.store.set_enabled(-100, True, 7)
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            from_user=SimpleNamespace(id=41, is_bot=False, full_name="Mira", username="mira"),
+            sender_chat=None,
+            text="normal text before command",
+            caption=None,
+            message_id=82,
+            message_thread_id=0,
+            reply_to_message=None,
+            date=datetime.now(timezone.utc),
+            edit_date=None,
+            quote=None,
+            forward_origin=None,
+            has_protected_content=False,
+            photo=None, video=None, animation=None, document=None, voice=None,
+            video_note=None, sticker=None, audio=None, location=None, poll=None, contact=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99),
+            chat_data={},
+            application=SimpleNamespace(bot_data={"group_memory_store": self.store}),
+        )
+        await ingest_group_message(SimpleNamespace(message=message, edited_message=None, effective_chat=message.chat, effective_message=message, effective_user=message.from_user), context)
+        message.text = "/reset"
+        message.edit_date = datetime.now(timezone.utc)
+        await ingest_group_message(SimpleNamespace(message=None, edited_message=message, effective_chat=message.chat, effective_message=message, effective_user=message.from_user), context)
+
+        self.assertEqual((await self.store.status(-100))["count"], 0)
+        self.assertEqual((await self.store.retrieve(-100, 0, {"mode": "search", "query": "normal"}))["messages"], [])
+
+    async def test_edit_delete_is_scoped_by_chat_not_message_id(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.set_enabled(-200, True, 8)
+        await self.store.store_message(self.record(500, 1, "A", "chat100 secret", topic=0))
+        await self.store.store_message({**self.record(500, 2, "B", "chat200 secret", topic=0), "chat_id": -200})
+
+        # Delete/edit in chat -100 must not touch chat -200.
+        self.assertTrue(await self.store.delete_message(-100, 500, ingested_at=time.time()))
+        self.assertEqual([m["text"] for m in await self.store.recent(-100, 0)], [])
+        self.assertEqual([m["text"] for m in await self.store.recent(-200, 0)], ["chat200 secret"])
+
+    async def test_edit_delete_racing_with_clear_cannot_reintroduce_old_content(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(77, 1, "A", "stale content", topic=0))
+
+        original_clear = self.store._clear
+        clear_started = threading.Event()
+        release_clear = threading.Event()
+
+        def paused_clear(chat_id):
+            clear_started.set()
+            release_clear.wait(timeout=5)
+            return original_clear(chat_id)
+
+        self.store._clear = paused_clear
+        clear_task = asyncio.create_task(self.store.clear(-100))
+        await asyncio.to_thread(clear_started.wait, 5)
+
+        # Edit/delete submitted while clear is in progress; must not resurrect content.
+        delete_task = asyncio.create_task(
+            self.store.delete_message(-100, 77, ingested_at=time.time())
+        )
+        await asyncio.sleep(0)
+        release_clear.set()
+        await clear_task
+        await delete_task
+
+        self.assertEqual(await self.store.recent(-100, 0), [])
+        self.assertEqual((await self.store.retrieve(-100, 0, {"mode": "search", "query": "stale"}))["messages"], [])
+
     async def test_forward_and_native_quote_keep_the_speaker_distinction(self):
         user = SimpleNamespace(id=50, is_bot=False, full_name="Forwarder", username="fwd")
         source = SimpleNamespace(sender_user_name="Original author", type="hidden_user")
