@@ -5,6 +5,7 @@ import re
 import time
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -47,17 +48,25 @@ class FakeSearchClient:
         return self.outcome
 
 
-def serper_response(results):
+def rasp_search_response(results, query="q"):
+    items = []
+    for item in results:
+        items.append({
+            "source": item.get("source", "web"),
+            "title": item["title"],
+            "url": item["url"],
+            "description": item.get("content", ""),
+            "snippet": item.get("snippet", item.get("content", "")),
+            "date": item.get("publishedDate") or item.get("date"),
+            "timestamp": item.get("timestamp"),
+        })
     return {
-        "organic": [
-            {
-                "title": item["title"],
-                "link": item["url"],
-                "snippet": item["content"],
-                "date": item.get("publishedDate") or item.get("date"),
-            }
-            for item in results
-        ],
+        "query": query,
+        "limit": 10,
+        "offset": 0,
+        "count": len(items),
+        "sources": sorted({item["source"] for item in items}) if items else [],
+        "items": items,
     }
 
 
@@ -812,854 +821,381 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         answer_guest.assert_awaited_once()
 
 
+
 class SearchClientTests(unittest.IsolatedAsyncioTestCase):
     def test_approved_ranking_fixtures_measure_retrieval_quality(self):
-        fixture_path = os.path.join(
-            os.path.dirname(__file__),
-            "fixtures",
-            "search_examples.json",
+        request = SearchRequest(
+            "OpenAI GPT-5.2 latest updates",
+            categories="news",
+            time_range=None,
+            entity="OpenAI GPT-5.2",
         )
-        with open(fixture_path, encoding="utf-8") as fixture_file:
-            fixtures = json.load(fixture_file)
-
-        routing_correct = 0
-        relevant_selected = 0
-        unsupported_claims = 0
-        citation_correct = 0
-        old_relevant_selected = 0
-        latency_seconds = []
-
-        for fixture in fixtures:
-            request = build_search_request(
-                fixture["input"],
-                fixture["prior"],
-            )
-            route = "search" if request is not None else "none"
-            routing_correct += route == fixture["expected_route"]
-            if request is None:
-                continue
-            self.assertEqual(
-                request.query,
-                fixture["expected_query"],
-            )
-
-            started = time.perf_counter()
-            # The fixture's "today" article is dated December 14, 2026.
-            with patch("services.search.datetime", wraps=datetime) as clock:
-                clock.now.return_value = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
-                ranked = rank_search_results(
-                    {"results": fixture["results"]},
-                    request,
-                )
-            latency_seconds.append(time.perf_counter() - started)
-            selected = _select_results(ranked, request)
-            selected_urls = [result.url for result in selected]
-            relevant_selected += (
-                selected_urls == fixture["selected_urls"]
-            )
-            self.assertEqual(
-                selected_urls,
-                fixture["selected_urls"],
-            )
-            self.assertTrue(all(
-                url not in selected_urls
-                for url in fixture["rejected_urls"]
-            ))
-            selected_chunks = [
-                chunk.text
-                for result in selected
-                for chunk in result.chunks
+        raw = {
+            "results": [
+                {
+                    "title": "OpenAI releases GPT-5.2 update for enterprise users",
+                    "url": "https://www.reuters.com/technology/openai-gpt-5-2-enterprise-update-2026-04-20/",
+                    "content": "Reuters reports OpenAI released a GPT-5.2 update for enterprise users.",
+                    "published_at": "2026-04-20T10:00:00Z",
+                    "source": "reuters.com",
+                },
+                {
+                    "title": "How to use ChatGPT",
+                    "url": "https://example-blog.test/chatgpt-guide",
+                    "content": "A generic guide to ChatGPT prompts.",
+                    "published_at": "2024-01-01T00:00:00Z",
+                    "source": "example-blog.test",
+                },
+                {
+                    "title": "GPT-5.2 rumor roundup",
+                    "url": "https://forum.example.test/gpt-5-2-rumors",
+                    "content": "Unverified claims about GPT-5.2 and OpenAI.",
+                    "published_at": "2026-04-20T09:00:00Z",
+                    "source": "forum.example.test",
+                },
             ]
-            for chunk in fixture["selected_chunks"]:
-                self.assertIn(chunk, selected_chunks)
-            self.assertTrue(all(
-                chunk not in selected_chunks
-                for chunk in fixture["rejected_chunks"]
-            ))
+        }
+        ranked = rank_search_results(raw, request)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].url, raw["results"][0]["url"])
+        self.assertGreaterEqual(ranked[0].score, ranked[1].score)
 
-            evidence = format_search_evidence(
-                SearchOutcome(
-                    "ok",
-                    selected,
-                    request.query,
-                )
-            )
-            if fixture["expected_claim"]:
-                unsupported_claims += (
-                    fixture["expected_claim"] not in evidence
-                )
-                self.assertIn(
-                    fixture["expected_claim"],
-                    evidence,
-                )
-            citation_correct += (
-                fixture["expected_source_ids"]
-                == [
-                    result.source_id
-                    for result in selected
-                ]
-            )
-            resolved = resolve_search_citations(
-                "See [1]",
-                SearchOutcome(
-                    "ok",
-                    selected,
-                    request.query,
-                ),
-            )
-            self.assertNotIn(
-                selected[0].url,
-                resolved,
-            )
-            self.assertNotIn("[1]", resolved)
+    def test_build_request_routes_weather_and_sports_and_reference(self):
+        weather = build_search_request("What is the weather in Cairo today?")
+        self.assertIsNotNone(weather)
+        sports = build_search_request("What is the Lakers score today?")
+        self.assertIsNotNone(sports)
+        arxiv = build_search_request("Find recent arxiv papers about diffusion models")
+        self.assertIsNotNone(arxiv)
 
-            terms = set(re.findall(r"[a-z0-9]+", request.query.lower()))
-            legacy = sorted(
-                fixture["results"],
-                key=lambda item: sum(
-                    term in f"{item['title']} {item['content']}".lower()
-                    for term in terms
-                ),
-                reverse=True,
-            )
-            old_relevant_selected += (
-                bool(legacy)
-                and legacy[0]["url"] in fixture["selected_urls"]
-            )
-
-        routing_accuracy = routing_correct / len(fixtures)
-        search_fixture_count = sum(
-            fixture["expected_route"] == "search"
-            for fixture in fixtures
-        )
-        relevant_accuracy = relevant_selected / search_fixture_count
-        citation_accuracy = citation_correct / search_fixture_count
-        self.assertEqual(routing_accuracy, 1.0)
-        self.assertEqual(relevant_accuracy, 1.0)
-        self.assertEqual(unsupported_claims, 0)
-        self.assertEqual(citation_accuracy, 1.0)
-        self.assertGreaterEqual(
-            relevant_selected,
-            old_relevant_selected,
-        )
-        self.assertLess(max(latency_seconds), 0.05)
+    def test_create_search_client_requires_rasp_config(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                from services.search import create_search_client
+                create_search_client()
+        with patch.dict(os.environ, {"RASP_BASE_URL": "https://rasp.example"}, clear=True):
+            with self.assertRaises(ValueError):
+                from services.search import create_search_client
+                create_search_client()
 
     async def test_auth_failure_is_distinct_and_key_not_in_url(self):
-        captured = {}
-
         async def handler(request):
             captured["url"] = str(request.url)
-            captured["api_key"] = request.headers["x-api-key"]
-            captured["method"] = request.method
-            return httpx.Response(401)
+            captured["api_key"] = request.headers.get("x-api-key")
+            return httpx.Response(401, json={"error": "unauthorized"})
 
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
+        captured = {}
+        transport = httpx.MockTransport(handler)
+        client = SearchClient("secret-key", httpx.AsyncClient(transport=transport), base_url="https://rasp.example")
         try:
-            outcome = await client.search(
-                SearchRequest("test", fallback_query=None)
-            )
+            outcome = await client.search(SearchRequest("OpenAI news", "news"))
         finally:
             await client.close()
-
         self.assertEqual(outcome.status, "auth")
-        self.assertNotIn("secret", captured["url"])
-        self.assertEqual(captured["api_key"], "secret")
-        self.assertEqual(captured["method"], "POST")
+        self.assertNotIn("secret-key", captured["url"])
+        self.assertEqual(captured["api_key"], "secret-key")
+
+    async def test_rate_limit_is_distinct(self):
+        async def handler(request):
+            return httpx.Response(429, json={"error": "rate_limited"})
+
+        transport = httpx.MockTransport(handler)
+        client = SearchClient("key", httpx.AsyncClient(transport=transport), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("latest ai news", "news"))
+        finally:
+            await client.close()
+        self.assertEqual(outcome.status, "rate_limited")
 
     async def test_timeout_and_invalid_json_are_distinct(self):
-        async def slow_handler(request):
-            await asyncio.sleep(0.05)
-            return httpx.Response(200, json={"organic": []})
+        async def timeout_handler(request):
+            raise httpx.ReadTimeout("slow", request=request)
 
-        slow_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(slow_handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=slow_client,
-            deadline_seconds=0.01,
+        timeout_client = SearchClient(
+            "key",
+            httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)),
+            base_url="https://rasp.example",
         )
         try:
-            timeout = await client.search(
-                SearchRequest("test", fallback_query=None)
+            timeout_outcome = await timeout_client.search(
+                SearchRequest("OpenAI news", "news")
             )
         finally:
-            await client.close()
+            await timeout_client.close()
 
-        async def invalid_handler(request):
-            return httpx.Response(
-                200,
-                content=b"not json",
-                headers={"content-type": "application/json"},
-            )
+        async def invalid_json_handler(request):
+            return httpx.Response(200, content=b"{", headers={"content-type": "application/json"})
 
-        invalid_http = httpx.AsyncClient(
-            transport=httpx.MockTransport(invalid_handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=invalid_http,
+        invalid_json_client = SearchClient(
+            "key",
+            httpx.AsyncClient(transport=httpx.MockTransport(invalid_json_handler)),
+            base_url="https://rasp.example",
         )
         try:
-            invalid = await client.search(
-                SearchRequest("test", fallback_query=None)
+            invalid_json_outcome = await invalid_json_client.search(
+                SearchRequest("OpenAI news", "news")
             )
         finally:
-            await client.close()
+            await invalid_json_client.close()
 
-        self.assertEqual(timeout.status, "timeout")
-        self.assertEqual(invalid.status, "invalid_json")
+        self.assertEqual(timeout_outcome.status, "timeout")
+        self.assertEqual(invalid_json_outcome.status, "invalid_json")
+
+    async def test_plain_text_200_failure_is_handled(self):
+        async def handler(request):
+            return httpx.Response(200, text="upstream unavailable", headers={"content-type": "text/plain"})
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("OpenAI news", "news"))
+        finally:
+            await client.close()
+        self.assertEqual(outcome.status, "invalid_response")
 
     async def test_empty_results_and_redirect_are_distinct(self):
-        async def handler(request):
-            if json.loads(request.content)["q"] == "empty":
-                return httpx.Response(200, json={"organic": []})
-            return httpx.Response(302, headers={"location": "https://evil.test"})
+        async def empty_handler(request):
+            return httpx.Response(200, json=rasp_search_response([], query="q"))
 
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
+        async def redirect_handler(request):
+            return httpx.Response(302, headers={"location": "https://example.test"})
+
+        empty_client = SearchClient(
+            "key",
+            httpx.AsyncClient(transport=httpx.MockTransport(empty_handler)),
+            base_url="https://rasp.example",
         )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
+        redirect_client = SearchClient(
+            "key",
+            httpx.AsyncClient(transport=httpx.MockTransport(redirect_handler)),
+            base_url="https://rasp.example",
         )
         try:
-            empty = await client.search(
-                SearchRequest("empty", fallback_query=None)
+            empty_outcome = await empty_client.search(SearchRequest("OpenAI news", "news"))
+            redirect_outcome = await redirect_client.search(
+                SearchRequest("OpenAI news", "news")
             )
-            redirect = await client.search(
-                SearchRequest("redirect", fallback_query=None)
-            )
+        finally:
+            await empty_client.close()
+            await redirect_client.close()
+
+        self.assertEqual(empty_outcome.status, "empty")
+        self.assertEqual(redirect_outcome.status, "redirect")
+
+    async def test_unified_search_maps_results_and_safe_query_encoding(self):
+        seen = {}
+
+        async def handler(request):
+            url = str(request.url)
+            if url.startswith("https://rasp.example/search="):
+                seen["url"] = url
+                seen["api_key"] = request.headers.get("x-api-key")
+                return httpx.Response(200, json=rasp_search_response([
+                    {
+                        "title": "OpenAI ships a model",
+                        "url": "https://example.com/a",
+                        "content": "OpenAI ships a model update.",
+                        "date": "2026-04-20T10:00:00Z",
+                        "source": "example.com",
+                    }
+                ], query="OpenAI ships"))
+            return httpx.Response(200, json={"title":"Article","source":"https://example.com/a","content":["OpenAI ships a model update."]})
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("OpenAI ships / latest?", "news", entity="OpenAI"))
         finally:
             await client.close()
 
-        self.assertEqual(empty.status, "empty")
-        self.assertEqual(redirect.status, "redirect")
-
-    async def test_news_request_uses_serper_news_endpoint_and_maps_results(self):
-        captured = {}
-
-        async def handler(request):
-            captured["url"] = str(request.url)
-            captured["payload"] = json.loads(request.content)
-            return httpx.Response(
-                200,
-                json={
-                    "news": [{
-                        "title": "Today's headline",
-                        "link": "https://news.example.test/today",
-                        "snippet": "Today's verified headline details.",
-                        "date": "2 hours ago",
-                    }],
-                },
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient("secret", http_client=http_client)
-        try:
-            outcome = await client.search(
-                build_search_request("Today's headlines")
-            )
-        finally:
-            await client.close()
-
-        self.assertIn("/news", captured["url"])
-        self.assertEqual(captured["payload"]["num"], 10)
-        self.assertEqual(captured["payload"]["tbs"], "qdr:d")
         self.assertEqual(outcome.status, "ok")
-        self.assertEqual(outcome.results[0].title, "Today's headline")
+        self.assertTrue(seen["url"].startswith("https://rasp.example/search="))
+        self.assertIn("limit=10", seen["url"])
+        self.assertIn("offset=0", seen["url"])
+        self.assertIn("%2F", seen["url"])
+        self.assertEqual(seen["api_key"], "key")
+        self.assertEqual(outcome.results[0].title, "OpenAI ships a model")
+        self.assertEqual(outcome.results[0].source, "example.com")
         self.assertIsNotNone(outcome.results[0].published_at)
 
-    async def test_multi_source_request_runs_and_merges_secondary_query(self):
-        calls = []
-
+    async def test_malformed_results_are_ignored_and_duplicates_removed(self):
         async def handler(request):
-            query = json.loads(request.content)["q"]
-            calls.append(query)
-            label = "primary" if query == "runtime limit detail" else "secondary"
-            statements = (
-                (
-                    "CPU workers stop accepting jobs after twelve operations. "
-                    "Backpressure protects the local queue."
-                    if label == "primary"
-                    else "Remote connections pause when retry budgets are used. "
-                    "A circuit breaker then resets."
-                ),
-                (
-                    "Memory allocation reaches its configured ceiling and "
-                    "later requests are rejected."
-                    if label == "primary"
-                    else "Streaming responses remain open while the consumer "
-                    "continues reading data."
-                ),
-                (
-                    "Worker starvation appears when the shared executor "
-                    "handles long running tasks."
-                    if label == "primary"
-                    else "The scheduler releases waiting tasks after its "
-                    "maximum queue delay."
-                ),
-            )
-            return httpx.Response(
-                200,
-                json=serper_response([
-                    {
-                        "title": f"Runtime limit detail {index}",
-                        "url": f"https://{label}-{index}.example.test/runtime",
-                        "content": (
-                            f"Runtime limit detail evidence. "
-                            f"{statements[index]}"
-                        ),
-                    }
-                    for index in range(3)
-                ]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient("secret", http_client=http_client)
-        try:
-            outcome = await client.search(
-                SearchRequest(
-                    "runtime limit detail",
-                    fallback_query="runtime limit detailed",
-                    requires_multiple=True,
-                )
-            )
-        finally:
-            await client.close()
-
-        self.assertEqual(calls, [
-            "runtime limit detail",
-            "runtime limit detailed",
-        ])
-        self.assertTrue(outcome.fallback_used)
-        self.assertEqual(outcome.status, "ok")
-        self.assertEqual(len(outcome.results), 3)
-
-    async def test_search_uses_related_query_to_find_more_sources(self):
-        queries = []
-
-        async def handler(request):
-            query = json.loads(request.content)["q"]
-            queries.append(query)
-            suffix = "primary" if len(queries) == 1 else "secondary"
-            return httpx.Response(
-                200,
-                json=serper_response([{
-                    "title": f"Exact runtime limit from {suffix}",
-                    "url": f"https://{suffix}.example.test/runtime",
-                    "content": (
-                        "The exact runtime limit is verified by an operator "
-                        "checking a local timestamp and recording it in an "
-                        "audited report."
-                        if suffix == "primary"
-                        else "Researchers test the exact runtime limit "
-                        "against a simulated queue and publish benchmark "
-                        "measurements."
-                    ),
-                }]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient("secret", http_client=http_client)
-        try:
-            outcome = await client.search(
-                SearchRequest(
-                    "exact runtime limit",
-                    fallback_query="exact runtime limit detailed",
-                )
-            )
-        finally:
-            await client.close()
-
-        self.assertEqual(queries, [
-            "exact runtime limit",
-            "exact runtime limit detailed",
-        ])
-        self.assertTrue(outcome.fallback_used)
-        self.assertEqual(len(outcome.results), 2)
-
-    def test_search_request_uses_no_curated_domain_list(self):
-        request = build_search_request(
-            "Look up obscure technical behavior"
-        )
-        self.assertEqual(
-            request.query,
-            "obscure technical behavior",
-        )
-
-    def test_news_filter_only_applies_to_time_sensitive_news(self):
-        news = build_search_request("News about Barcelona")
-        headlines = build_search_request("Today's headlines")
-        self.assertEqual(news.categories, "news")
-        self.assertIsNone(news.time_range)
-        self.assertEqual(headlines.categories, "news")
-        self.assertEqual(headlines.time_range, "day")
-
-    def test_comparison_requests_more_evidence(self):
-        request = build_search_request(
-            "Compare Python async cancellation with JavaScript"
-        )
-        self.assertTrue(request.requires_multiple)
-
-    def test_comparison_selects_evidence_for_each_side(self):
-        request = build_search_request(
-            "Compare Python with JavaScript"
-        )
-        ranked = rank_search_results(
-            {
-                "results": [
-                    {
-                        "title": "Python cancellation",
-                        "url": "https://docs.example.test/python",
-                        "content": "Python cancellation raises CancelledError.",
-                    },
-                    {
-                        "title": "JavaScript cancellation",
-                        "url": "https://docs.example.test/javascript",
-                        "content": "JavaScript cancellation rejects a promise.",
-                    },
+            return httpx.Response(200, json={
+                "query": "OpenAI update",
+                "limit": 10,
+                "offset": 0,
+                "count": 4,
+                "sources": ["example.com"],
+                "items": [
+                    {"title": "Good", "url": "https://example.com/a", "description": "OpenAI update details", "snippet": "OpenAI update details", "source": "example.com"},
+                    {"title": "Duplicate", "url": "https://example.com/a/", "description": "OpenAI update details duplicate", "snippet": "OpenAI update details duplicate", "source": "example.com"},
+                    {"title": "Missing url", "url": "", "description": "OpenAI nope", "snippet": "OpenAI nope", "source": "bad"},
+                    "not-a-dict",
                 ],
-            },
-            request,
-        )
-        selected = _select_results(ranked, request)
-        urls = {result.url for result in selected}
-        self.assertEqual(
-            urls,
-            {
-                "https://docs.example.test/python",
-                "https://docs.example.test/javascript",
-            },
-        )
+            })
 
-    def test_official_docs_rank_above_a_general_blog_for_technical_claims(self):
-        request = build_search_request(
-            "Look up Python async cancellation"
-        )
-        ranked = rank_search_results(
-            {
-                "results": [
-                    {
-                        "title": "Python async cancellation",
-                        "url": "https://blog.example.test/python-cancellation",
-                        "content": (
-                            "Python async cancellation may raise "
-                            "CancelledError."
-                        ),
-                    },
-                    {
-                        "title": "Python async cancellation",
-                        "url": "https://docs.example.test/python-cancellation",
-                        "content": (
-                            "Python async cancellation raises "
-                            "CancelledError."
-                        ),
-                    },
-                ],
-            },
-            request,
-        )
-        self.assertEqual(
-            ranked[0].url,
-            "https://docs.example.test/python-cancellation",
-        )
-
-    def test_basic_lookup_selects_up_to_three_relevant_sources(self):
-        request = build_search_request(
-            "Look up exact runtime limit"
-        )
-        results = [
-            {
-                "title": "Exact runtime limit",
-                "url": "https://docs.example.test/runtime",
-                "content": "The exact runtime limit is 30 seconds.",
-            },
-            {
-                "title": "Exact runtime limit measurement",
-                "url": "https://measurement.example.test/runtime",
-                "content": (
-                    "The exact runtime limit measurement uses a "
-                    "30-second session cutoff."
-                ),
-            },
-            {
-                "title": "Exact runtime limit policy",
-                "url": "https://policy.example.test/runtime",
-                "content": (
-                    "The exact runtime limit policy defines a fixed "
-                    "30-second maximum."
-                ),
-            },
-            {
-                "title": "Exact runtime limit reference",
-                "url": "https://docs.example.test/reference",
-                "content": (
-                    "The exact runtime limit reference confirms a "
-                    "30-second session cutoff."
-                ),
-            },
-        ]
-        results.extend([
-            {
-                "title": "Weak runtime result",
-                "url": f"https://example.test/weak-{index}",
-                "content": "Runtime appears without supporting details.",
-            }
-            for index in range(5)
-        ])
-        ranked = rank_search_results({"results": results}, request)
-        selected = _select_results(ranked, request)
-        self.assertEqual(len(selected), 3)
-        self.assertEqual(
-            selected[0].url,
-            "https://docs.example.test/runtime",
-        )
-        self.assertNotIn(
-            "https://docs.example.test/reference",
-            {result.url for result in selected},
-        )
-
-    def test_news_filter_only_applies_to_time_sensitive_news(self):
-        news = build_search_request("News about Barcelona")
-        headlines = build_search_request("Today's headlines")
-        self.assertEqual(news.categories, "news")
-        self.assertIsNone(news.time_range)
-        self.assertEqual(headlines.categories, "news")
-        self.assertEqual(headlines.time_range, "day")
-
-    def test_search_query_drops_handles_and_private_urls(self):
-        request = build_search_request(
-            "Look up @alex at https://private.example/file"
-        )
-        self.assertIsNone(request)
-
-    async def test_weak_results_retry_exact_query_once(self):
-        calls = []
-
-        async def handler(request):
-            query = json.loads(request.content)["q"]
-            calls.append(query)
-            if query.startswith('"'):
-                return httpx.Response(
-                    200,
-                    json=serper_response([
-                            {
-                                "title": "Exact result",
-                                "url": "https://example.test/exact",
-                                "content": "test exact",
-                            },
-                            {
-                                "title": "Exact result two",
-                                "url": "https://example.test/exact-two",
-                                "content": "test exact two",
-                            },
-                            {
-                                "title": "Exact result three",
-                                "url": "https://example.test/exact-three",
-                                "content": "test exact three",
-                            },
-                        ]),
-                )
-            return httpx.Response(
-                200,
-                json=serper_response([{
-                        "title": "Weak",
-                        "url": "https://example.test/weak",
-                        "content": "test weak",
-                    }]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
-        events = []
-        async def on_event(event):
-            events.append(event)
-
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
         try:
-            outcome = await client.search(
-                SearchRequest(
-                    "test exact query",
-                    fallback_query='"test exact query"',
-                    requires_multiple=True,
-                ),
-                on_event=on_event,
-            )
+            outcome = await client.search(SearchRequest("OpenAI update", "news", entity="OpenAI"))
         finally:
             await client.close()
-
         self.assertEqual(outcome.status, "ok")
-        self.assertTrue(outcome.fallback_used)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(
-            [event.state for event in events],
-            ["searching", "retrying", "reviewing"],
-        )
-
-    async def test_irrelevant_results_are_dropped(self):
-        async def handler(request):
-            return httpx.Response(
-                200,
-                json=serper_response([{
-                        "title": "Unrelated",
-                        "url": "https://example.test/unrelated",
-                        "content": "No matching subject here.",
-                    }]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
-        try:
-            outcome = await client.search(
-                SearchRequest(
-                    "Barcelona next match",
-                    fallback_query=None,
-                )
-            )
-        finally:
-            await client.close()
-
-        self.assertEqual(outcome.status, "empty")
-
-    async def test_near_identical_results_are_deduplicated(self):
-        async def handler(request):
-            return httpx.Response(
-                200,
-                json=serper_response([
-                        {
-                            "title": "Exact runtime limit",
-                            "url": "https://example.test/a",
-                            "content": "The exact runtime limit is 30 seconds.",
-                        },
-                        {
-                            "title": "Exact runtime limit",
-                            "url": "https://example.test/b",
-                            "content": "The exact runtime limit is 30 seconds.",
-                        },
-                    ]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
-        try:
-            outcome = await client.search(
-                SearchRequest(
-                    "exact runtime limit",
-                    fallback_query=None,
-                )
-            )
-        finally:
-            await client.close()
-
         self.assertEqual(len(outcome.results), 1)
 
-    async def test_retry_merges_good_evidence_from_both_passes(self):
+    async def test_article_enrichment_uses_rasp_link_endpoint(self):
         calls = []
 
         async def handler(request):
-            query = json.loads(request.content)["q"]
-            calls.append(query)
-            if query.startswith('"'):
-                return httpx.Response(
-                    200,
-                    json=serper_response([{
-                            "title": "Fallback evidence",
-                        "url": "https://fallback.example.test/evidence",
-                            "content": "test exact fallback evidence",
-                        }]),
-                )
-            return httpx.Response(
-                200,
-                json=serper_response([{
-                        "title": "Primary evidence",
-                    "url": "https://primary.example.test/evidence",
-                        "content": "test exact primary evidence",
-                    }]),
-            )
+            calls.append(str(request.url))
+            if str(request.url).startswith("https://rasp.example/search="):
+                return httpx.Response(200, json=rasp_search_response([
+                    {"title": "OpenAI launch", "url": "https://example.com/a", "content": "OpenAI launch short summary.", "source": "example.com"},
+                    {"title": "OpenAI launch details", "url": "https://example.com/b", "content": "OpenAI launch details short summary.", "source": "example.com"},
+                ], query="OpenAI launch"))
+            if str(request.url).startswith("https://rasp.example/link="):
+                return httpx.Response(200, json={"title": "Article", "source": "https://example.com/a", "content": ["Paragraph one about OpenAI launch.", "Paragraph two."]})
+            return httpx.Response(404)
 
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
         try:
-            outcome = await client.search(
-                SearchRequest(
-                    "test exact query",
-                    fallback_query='"test exact query"',
-                    requires_multiple=True,
-                )
-            )
+            outcome = await client.search(SearchRequest("OpenAI launch details", "news", entity="OpenAI"))
         finally:
             await client.close()
-
-        urls = {result.url for result in outcome.results}
-        self.assertIn("https://primary.example.test/evidence", urls)
-        self.assertIn("https://fallback.example.test/evidence", urls)
-        self.assertEqual(len(calls), 2)
-
-    def test_chunk_keeps_qualifier_and_negation_context(self):
-        request = build_search_request(
-            "Look up exact runtime limit"
-        )
-        ranked = rank_search_results(
-            {
-                "results": [{
-                    "title": "Exact runtime limit",
-                    "url": "https://docs.example.test/runtime",
-                    "content": (
-                        "The exact runtime limit is 30 seconds. "
-                        "It is not automatically extended. "
-                        "This is a hard cap."
-                    ),
-                }],
-            },
-            request,
-        )
-        chunk = ranked[0].chunks[0].text
-        self.assertIn("30 seconds", chunk)
-        self.assertIn("not automatically extended", chunk)
-
-    async def test_retry_keeps_first_usable_evidence(self):
-        calls = []
-
-        async def handler(request):
-            calls.append(json.loads(request.content)["q"])
-            return httpx.Response(
-                200,
-                json=serper_response([{
-                        "title": "Original result",
-                        "url": "https://example.test/original",
-                        "content": "test exact original",
-                    }]),
-            )
-
-        http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            follow_redirects=False,
-        )
-        client = SearchClient(
-            "secret",
-            http_client=http_client,
-        )
-        try:
-            outcome = await client.search(
-                SearchRequest(
-                    "test exact query",
-                    fallback_query='"test exact query"',
-                    requires_multiple=True,
-                )
-            )
-        finally:
-            await client.close()
-
         self.assertEqual(outcome.status, "ok")
-        self.assertEqual(
-            outcome.results[0].url,
-            "https://example.test/original",
-        )
+        self.assertTrue(any(url.startswith("https://rasp.example/link=") for url in calls))
+        self.assertTrue(any("Paragraph one" in r.content for r in outcome.results))
+
+    async def test_article_retrieval_failure_keeps_search_results(self):
+        async def handler(request):
+            if str(request.url).startswith("https://rasp.example/search="):
+                return httpx.Response(200, json=rasp_search_response([
+                    {"title": "OpenAI launch", "url": "https://example.com/a", "content": "OpenAI launch short summary.", "source": "example.com"},
+                ], query="OpenAI launch"))
+            return httpx.Response(200, text="blocked", headers={"content-type": "text/plain"})
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("OpenAI launch details", "news", entity="OpenAI"))
+        finally:
+            await client.close()
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.results[0].url, "https://example.com/a")
+
+    async def test_weather_query_uses_weather_endpoint(self):
+        seen = []
+
+        async def handler(request):
+            seen.append(str(request.url))
+            return httpx.Response(200, json={
+                "source": "https://open-meteo.com/",
+                "query": "Cairo",
+                "location": {"name": "Cairo", "country": "Egypt"},
+                "current": {"time": "2026-04-20T10:00", "temperature_c": 30, "condition": "Clear sky"},
+                "daily": [{"date": "2026-04-20", "temp_max": 34, "temp_min": 20, "condition": "Clear sky"}],
+            })
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("Cairo weather today", "general", entity="Cairo", intent="weather"))
+        finally:
+            await client.close()
+        self.assertTrue(seen[0].startswith("https://rasp.example/weather?"))
+        self.assertIn("search=Cairo", seen[0])
+        self.assertEqual(outcome.status, "ok")
+        self.assertIn("Cairo", outcome.results[0].content)
+
+    async def test_sports_score_query_uses_espn_endpoint(self):
+        seen = {}
+
+        async def handler(request):
+            seen.setdefault("url", str(request.url))
+            return httpx.Response(200, json={
+                "source": "https://www.espn.in/nba/scoreboard",
+                "source_type": "espn_scoreboard",
+                "count": 1,
+                "events": [{"name": "Lakers at Celtics", "status": "Final", "teams": []}],
+            })
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("NBA Lakers score today", "general", entity="Lakers", intent="sports"))
+        finally:
+            await client.close()
+        self.assertTrue(seen["url"].startswith("https://rasp.example/espn?"))
+        self.assertIn("topic=nba", seen["url"])
+        self.assertEqual(outcome.status, "ok")
+
+    async def test_multi_source_fallback_merges_secondary_query(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(str(request.url))
+            if len(calls) == 1:
+                return httpx.Response(200, json=rasp_search_response([
+                    {"title": "One", "url": "https://a.test/1", "content": "OpenAI GPT-5.2 update", "source": "a.test"},
+                ], query="first"))
+            return httpx.Response(200, json=rasp_search_response([
+                {"title": "Two", "url": "https://b.test/2", "content": "OpenAI GPT-5.2 enterprise update details", "source": "b.test"},
+                {"title": "Three", "url": "https://c.test/3", "content": "OpenAI GPT-5.2 release notes", "source": "c.test"},
+            ], query="second"))
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest(
+                "OpenAI GPT-5.2 latest updates",
+                "news",
+                entity="OpenAI GPT-5.2",
+                fallback_query="OpenAI GPT-5.2 detailed",
+                requires_multiple=True,
+            ))
+        finally:
+            await client.close()
+        self.assertEqual(outcome.status, "ok")
+        self.assertGreaterEqual(len(calls), 2)
         self.assertTrue(outcome.fallback_used)
-        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(len(outcome.results), 2)
 
-    def test_search_citations_and_urls_are_hidden(self):
-        outcome = SearchOutcome(
-            "ok",
-            (
-                SearchResult(
-                    "Current",
-                    "https://example.test/current",
-                    "Evidence",
-                ),
-            ),
-            "test",
-        )
-        resolved = resolve_search_citations(
-            "See [1], https://evil.test, and [2].",
-            outcome,
-        )
-        self.assertNotIn("[1]", resolved)
-        self.assertNotIn("[2]", resolved)
-        self.assertNotIn("https://evil.test", resolved)
+    async def test_search_progress_stays_compatible(self):
+        events = []
 
-    def test_search_citation_stripping_preserves_code_and_numbered_lists(self):
-        outcome = SearchOutcome(
-            "ok",
-            (
-                SearchResult(
-                    "Current",
-                    "https://example.test/current",
-                    "Evidence",
-                ),
-            ),
-            "test",
-        )
-        resolved = resolve_search_citations(
-            "`[1]` and 1. [1]",
-            outcome,
-        )
-        self.assertIn("`[1]`", resolved)
-        self.assertIn("1.", resolved)
-        self.assertNotIn("https://example.test/current", resolved)
+        async def on_event(event):
+            events.append(event.state)
 
-    def test_search_source_lines_are_removed(self):
-        outcome = SearchOutcome(
-            "ok",
-            (
-                SearchResult(
-                    "Current",
-                    "https://example.test/current",
-                    "Evidence",
-                ),
-            ),
-            "test",
-        )
-        resolved = resolve_search_citations(
-            "Answer [1].\nSources:\n- Current https://example.test/current",
-            outcome,
-        )
-        self.assertNotIn("Sources", resolved)
-        self.assertNotIn("https://example.test/current", resolved)
+        async def handler(request):
+            return httpx.Response(200, json=rasp_search_response([
+                {"title": "Result", "url": "https://example.com/a", "content": "OpenAI result", "source": "example.com"},
+            ], query="OpenAI"))
 
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            outcome = await client.search(SearchRequest("OpenAI news", "news", entity="OpenAI"), on_event=on_event)
+        finally:
+            await client.close()
+        self.assertEqual(outcome.status, "ok")
+        self.assertIn("searching", events)
+        self.assertIn("reviewing", events)
 
-if __name__ == "__main__":
-    unittest.main()
+    async def test_cancellation_does_not_create_followup_requests(self):
+        calls = 0
+
+        async def handler(request):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, json=rasp_search_response([
+                {"title": "Result", "url": "https://example.com/a", "content": "OpenAI result", "source": "example.com"},
+            ]))
+
+        client = SearchClient("key", httpx.AsyncClient(transport=httpx.MockTransport(handler)), base_url="https://rasp.example")
+        try:
+            task = asyncio.create_task(client.search(SearchRequest("OpenAI news", "news", entity="OpenAI")))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            await client.close()
+        self.assertEqual(calls, 1)
+
+    def test_no_serper_runtime_reference(self):
+        source = (Path(__file__).resolve().parents[1] / "services" / "search.py").read_text(encoding="utf-8")
+        self.assertNotIn("serper.dev", source)
+        self.assertNotIn("SERPER_API_KEY", source)

@@ -6,7 +6,8 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from urllib.parse import urlsplit
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -15,9 +16,9 @@ from services.intent import acknowledgement, request_body, skip_lookup
 
 logger = logging.getLogger(__name__)
 
-_SERPER_SEARCH_URL = "https://google.serper.dev/search"
-_SERPER_NEWS_URL = "https://google.serper.dev/news"
-_SERPER_RESULT_LIMIT = 10
+_DEFAULT_RASP_RESULT_LIMIT = 10
+_MAX_ARTICLE_FETCHES = 2
+_MAX_ARTICLE_CHARS = 1800
 
 _STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
@@ -55,6 +56,19 @@ _FOLLOW_UP_LOOKUP = re.compile(
 )
 
 
+_WEATHER_QUERY = re.compile(r"\b(?:weather|forecast|temperature|rain|snow|wind|humidity)\b", re.IGNORECASE)
+_SPORTS_SCORE_QUERY = re.compile(
+    r"\b(?:score|scores|result|results|live|match|matches|game|games|fixture|fixtures|standings|table|kick\s*off|lineup|lineups|leaderboard)\b",
+    re.IGNORECASE,
+)
+_SPORTS_SUBJECT = re.compile(
+    r"\b(?:nba|nfl|nhl|mlb|mls|ufc|mma|boxing|cricket|football|soccer|tennis|golf|f1|formula\s*1|rugby|olympics|premier\s+league|champions\s+league|la\s*liga|serie\s+a|bundesliga|ipl|world\s+cup|espn)\b",
+    re.IGNORECASE,
+)
+_ARXIV_QUERY = re.compile(r"\b(?:arxiv|preprint|scientific\s+paper|research\s+paper)\b", re.IGNORECASE)
+_REFERENCE_QUERY = re.compile(r"\b(?:wikipedia|definition|meaning|who\s+is|what\s+is|biography|world\s+bank|disease|medical|cve|vulnerability)\b", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class SearchRequest:
     query: str
@@ -64,6 +78,8 @@ class SearchRequest:
     requires_multiple: bool = False
     entity: str = ""
     intent: str = "general"
+    source_route: str = "search"
+    location: str = ""
 
 
 @dataclass(frozen=True)
@@ -75,6 +91,7 @@ class SearchResult:
     chunks: tuple = ()
     score: float = 0.0
     published_at: datetime | None = None
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -381,7 +398,7 @@ def _ask_terms(query):
 
 
 def _parse_published_at(item, content):
-    value = item.get("publishedDate") or item.get("date")
+    value = item.get("publishedDate") or item.get("published_at") or item.get("date") or item.get("timestamp")
     candidates = [value] if isinstance(value, str) else []
     candidates.extend(re.findall(
         r"\b(?:"
@@ -416,6 +433,23 @@ def _parse_published_at(item, content):
                 "year": timedelta(days=365 * amount),
             }[unit]
             return datetime.now(timezone.utc) - duration
+        cleaned = candidate.strip()
+        if cleaned:
+            iso = cleaned.replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(iso)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.astimezone(timezone.utc)
+            except ValueError:
+                pass
+            try:
+                parsed = parsedate_to_datetime(cleaned)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.astimezone(timezone.utc)
+            except (TypeError, ValueError, IndexError):
+                pass
         for pattern in (
             "%Y-%m-%d",
             "%B %d, %Y",
@@ -704,6 +738,7 @@ def _parse_results(data, request):
             chunks=_make_chunks(content, request),
             score=score,
             published_at=published_at,
+            source=_coerce_text(item.get("source")),
         )
         normalized = re.sub(r"\W+", " ", content.lower()).strip()
         duplicate = next(
@@ -737,93 +772,303 @@ def rank_search_results(data, request):
     return tuple(_parse_results(data, request))
 
 
-def _serper_results(data):
-    results = []
-    if not isinstance(data, dict):
-        return results
-    for key in ("organic", "news"):
-        items = data.get(key)
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict):
+
+def _coerce_text(value):
+    if isinstance(value, str):
+        text = " ".join(value.split()).strip()
+        return text
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _normalize_rasp_item(item, default_source=""):
+    if not isinstance(item, dict):
+        return None
+    title = _coerce_text(item.get("title") or item.get("headline") or item.get("name"))
+    url = _coerce_text(item.get("url") or item.get("link") or item.get("source_url"))
+    content = _coerce_text(
+        item.get("snippet")
+        or item.get("description")
+        or item.get("summary")
+        or item.get("content")
+    )
+    if not content:
+        raw_content = item.get("content")
+        if isinstance(raw_content, list):
+            parts = [_coerce_text(part) for part in raw_content[:3]]
+            content = " ".join(part for part in parts if part)
+    if not title and url:
+        title = url
+    if not title or not url:
+        return None
+    if not content:
+        content = title
+    published_at = _parse_published_at(item, content)
+    source = _coerce_text(item.get("source")) or default_source
+    result = {
+        "title": title,
+        "url": url,
+        "content": content,
+        "source": source,
+    }
+    # Preserve original date fields for downstream parsing/ranking.
+    for key in ("date", "timestamp", "publishedDate", "published_at"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
+    if published_at is not None:
+        result["published_at"] = published_at.isoformat()
+    return result
+
+
+def _normalize_rasp_results(data):
+    if isinstance(data, dict):
+        raw_items = data.get("items")
+        if isinstance(raw_items, list):
+            default_source = _coerce_text(data.get("source_type") or data.get("source"))
+            results = []
+            for item in raw_items:
+                normalized = _normalize_rasp_item(item, default_source=default_source)
+                if normalized is not None:
+                    results.append(normalized)
+            return results
+        title = _coerce_text(data.get("title") or data.get("query") or data.get("source_type") or "Result")
+        url = _coerce_text(data.get("source") or data.get("url") or data.get("link"))
+        parts = []
+        for key in ("description", "summary", "error"):
+            value = _coerce_text(data.get(key))
+            if value:
+                parts.append(value)
+        for key in ("location", "current", "match", "info", "daily", "forecast", "events", "groups", "categories", "data"):
+            value = data.get(key)
+            if value in (None, "", [], {}):
                 continue
-            content = item.get("snippet")
-            if not content:
-                highlighted = item.get("snippetHighlighted")
-                if isinstance(highlighted, list):
-                    content = " ".join(
-                        snippet
-                        for snippet in highlighted
-                        if isinstance(snippet, str)
-                    )
-            results.append({
-                "title": item.get("title"),
-                "url": item.get("link"),
-                "content": content,
-                "date": item.get("date"),
-            })
-    return results
+            if isinstance(value, (dict, list)):
+                try:
+                    rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    rendered = _coerce_text(value)
+            else:
+                rendered = _coerce_text(value)
+            if rendered:
+                parts.append(f"{key}: {rendered[:1200]}")
+        content = " ".join(parts).strip() or title
+        if url:
+            item = {"title": title, "url": url, "content": content[:4000], "source": _coerce_text(data.get("source_type") or "rasp")}
+            published = _coerce_text(data.get("date") or data.get("timestamp") or data.get("published_at"))
+            if published:
+                item["published_at"] = published
+            return [item]
+    return []
+
+
+def _looks_like_plain_error(payload_text):
+    text = (payload_text or "").strip().lower()
+    if not text:
+        return True
+    return any(marker in text for marker in (
+        "error", "blocked", "unavailable", "forbidden", "unauthorized",
+        "rate limit", "too many requests", "upstream",
+    ))
+
+
+def _extract_weather_location(query):
+    text = request_body(query)
+    patterns = (
+        r"\b(?:weather|forecast|temperature|rain|snow|wind|humidity)\s+(?:in|for|at)\s+(.+)$",
+        r"\b(?:in|for|at)\s+(.+?)\s+(?:weather|forecast|temperature|rain|snow|wind|humidity)\b",
+        r"^(.+?)\s+(?:weather|forecast|temperature)$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            location = re.sub(r"\s+", " ", match.group(1)).strip(" ?!.,;:")
+            location = re.sub(r"^(?:the|current|today's|todays)\s+", "", location, flags=re.IGNORECASE).strip()
+            if location:
+                return location
+    return ""
+
+
+def _espn_topic_for_query(query):
+    lowered = query.lower()
+    topics = [
+        ("cricket", "cricket"), ("nba", "nba"), ("nfl", "nfl"), ("nhl", "nhl"),
+        ("mlb", "mlb"), ("tennis", "tennis"), ("golf", "golf"), ("mma", "mma"),
+        ("ufc", "mma"), ("boxing", "boxing"), ("rugby", "rugby"), ("olympics", "olympics"),
+        ("f1", "f1"), ("formula 1", "f1"), ("formula one", "f1"),
+        ("soccer", "football"), ("football", "football"),
+    ]
+    for needle, topic in topics:
+        if needle in lowered:
+            return topic
+    return ""
+
+
+def _query_looks_like_weather(request):
+    return request.intent == "weather" or bool(_WEATHER_QUERY.search(request.query))
+
+
+def _query_looks_like_live_sports(request):
+    if request.intent != "sports" and not _SPORTS_SUBJECT.search(request.query):
+        return False
+    return bool(_SPORTS_SCORE_QUERY.search(request.query))
+
+
+def _query_looks_like_arxiv(request):
+    return bool(_ARXIV_QUERY.search(request.query))
+
+
+def _query_route(request):
+    query = request.query
+    if _query_looks_like_weather(request):
+        location = _extract_weather_location(query) or request.entity or query
+        return ("weather", {"search": location}, location)
+    if _query_looks_like_live_sports(request):
+        topic = _espn_topic_for_query(query)
+        params = {"search": query, "limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0}
+        if topic:
+            params["topic"] = topic
+        return ("espn", params, "")
+    if _query_looks_like_arxiv(request):
+        return ("arxiv", {"search": query, "limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0}, "")
+    return ("search", {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0, "query": query}, "")
+
+
+def _deadline_remaining(deadline):
+    return max(0.0, deadline - asyncio.get_running_loop().time())
+
+
+def _article_text(data):
+    if not isinstance(data, dict):
+        return ""
+    parts = []
+    title = _coerce_text(data.get("title"))
+    if title:
+        parts.append(title)
+    description = _coerce_text(data.get("description") or data.get("summary"))
+    if description:
+        parts.append(description)
+    content = data.get("content")
+    if isinstance(content, list):
+        for item in content:
+            text = _coerce_text(item)
+            if text:
+                parts.append(text)
+            if sum(len(part) for part in parts) >= _MAX_ARTICLE_CHARS:
+                break
+    elif isinstance(content, str):
+        text = _coerce_text(content)
+        if text:
+            parts.append(text)
+    combined = "\n".join(parts).strip()
+    if len(combined) > _MAX_ARTICLE_CHARS:
+        combined = combined[:_MAX_ARTICLE_CHARS].rstrip() + "..."
+    return combined
 
 
 class SearchClient:
     def __init__(
         self,
-        api_key,
+        api_key=None,
         http_client=None,
         deadline_seconds=SEARCH_DEADLINE_SECONDS,
+        base_url=None,
     ):
+        # Backward-compatible positional usage: SearchClient(api_key, http_client=...)
+        if base_url is None and isinstance(api_key, str) and api_key.startswith(("http://", "https://")):
+            base_url = api_key
+            api_key = None
         self.api_key = api_key
+        self.base_url = (base_url or "").rstrip("/")
         self.deadline_seconds = deadline_seconds
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
             timeout=httpx.Timeout(deadline_seconds, connect=10),
         )
 
+    def _headers(self):
+        if not self.api_key:
+            return {}
+        return {"X-API-Key": self.api_key}
+
+    def _url(self, path, query=None, params=None):
+        base = self.base_url.rstrip("/")
+        if path == "search":
+            encoded = quote(query or "", safe="")
+            url = f"{base}/search={encoded}"
+        elif path == "link":
+            encoded = quote(query or "", safe="")
+            url = f"{base}/link={encoded}"
+        else:
+            url = f"{base}/{path.lstrip('/')}"
+        if params:
+            request = httpx.Request("GET", url, params=params)
+            return str(request.url)
+        return url
+
     async def close(self):
         await self.http_client.aclose()
 
-    async def _search_once(self, query, request, deadline):
-        payload = {
-            "q": query,
-            "num": _SERPER_RESULT_LIMIT,
-        }
-        if request.time_range:
-            payload["tbs"] = f"qdr:{request.time_range[0]}"
+    async def _get_json(self, url, deadline):
+        remaining = _deadline_remaining(deadline)
+        if remaining <= 0:
+            return SearchOutcome("timeout", (), "")
         try:
             response = await asyncio.wait_for(
-                self.http_client.post(
-                    _SERPER_NEWS_URL
-                    if request.categories == "news"
-                    else _SERPER_SEARCH_URL,
-                    json=payload,
-                    headers={
-                        "X-API-KEY": self.api_key,
-                    },
-                ),
-                timeout=max(0.01, deadline - asyncio.get_running_loop().time()),
+                self.http_client.get(url, headers=self._headers()),
+                timeout=remaining,
             )
         except (asyncio.TimeoutError, httpx.TimeoutException):
-            return SearchOutcome("timeout", (), query)
+            return SearchOutcome("timeout", (), "")
         except httpx.RequestError:
-            return SearchOutcome("http", (), query)
+            return SearchOutcome("http", (), "")
 
         if response.status_code in {401, 403}:
-            return SearchOutcome("auth", (), query)
+            return SearchOutcome("auth", (), "")
+        if response.status_code == 429:
+            return SearchOutcome("rate_limited", (), "")
         if 300 <= response.status_code < 400:
-            return SearchOutcome("redirect", (), query)
+            return SearchOutcome("redirect", (), "")
         if response.status_code >= 400:
-            return SearchOutcome("http", (), query)
+            return SearchOutcome("http", (), "")
+
+        content_type = (response.headers.get("content-type") or "").lower()
+        body_text = response.text or ""
+        looks_json = "json" in content_type or body_text.lstrip().startswith(("{", "["))
+        if not looks_json:
+            return SearchOutcome("invalid_response", (), "")
         try:
             data = response.json()
         except (json.JSONDecodeError, ValueError):
-            return SearchOutcome("invalid_json", (), query)
-        results = tuple(
-            _parse_results({"results": _serper_results(data)}, request)
-        )
+            return SearchOutcome("invalid_json", (), "")
+        return data
+
+    async def _search_once(self, query, request, deadline):
+        route, params, location = _query_route(replace(request, query=query))
+        if route == "search":
+            url = self._url("search", query=query, params={"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0})
+        elif route == "weather":
+            url = self._url("weather", params={"search": location or query})
+        elif route == "espn":
+            url = self._url("espn", params=params)
+        elif route == "arxiv":
+            url = self._url("arxiv", params=params)
+        else:
+            url = self._url("search", query=query, params={"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0})
+
+        data = await self._get_json(url, deadline)
+        if isinstance(data, SearchOutcome):
+            return replace(data, query=query)
+
+        raw_results = _normalize_rasp_results(data)
+        results = tuple(_parse_results({"results": raw_results}, request))
         if results:
             return SearchOutcome("ok", results, query)
-        return SearchOutcome("empty", (), query)
+        if isinstance(data, dict) and (data.get("error") or data.get("items") == [] or data.get("count") == 0 or data.get("items") is not None or raw_results == []):
+            # No usable results / structured empty result.
+            return SearchOutcome("empty", (), query)
+        return SearchOutcome("invalid_response", (), query)
 
     async def _emit(self, on_event, event):
         if on_event is None:
@@ -835,6 +1080,52 @@ class SearchClient:
                 "Search progress callback failed (%s).",
                 type(error).__name__,
             )
+
+    async def _fetch_article(self, url, deadline):
+        if _deadline_remaining(deadline) <= 0:
+            return None
+        request_url = self._url("link", query=url)
+        data = await self._get_json(request_url, deadline)
+        if isinstance(data, SearchOutcome):
+            return None
+        text = _article_text(data)
+        return text or None
+
+    async def _enrich_with_articles(self, results, request, deadline, on_event):
+        if not results:
+            return results
+        candidates = []
+        for result in results[:_MAX_ARTICLE_FETCHES]:
+            if not result.url or not result.content:
+                continue
+            if len(result.content) >= 280 and not (request.requires_multiple or _DETAIL_SEEKING.search(request.query)):
+                continue
+            candidates.append(result)
+        if not candidates:
+            return results
+        await self._emit(on_event, SearchProgress("reviewing", result_count=len(results), domains=_domains(results)))
+        tasks = [asyncio.create_task(self._fetch_article(result.url, deadline)) for result in candidates]
+        try:
+            fetched = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+        by_url = {result.url: text for result, text in zip(candidates, fetched) if text}
+        if not by_url:
+            return results
+        enriched = []
+        for result in results:
+            article = by_url.get(result.url)
+            if not article:
+                enriched.append(result)
+                continue
+            merged = result.content
+            if article and article not in merged:
+                merged = (merged + "\n" + article).strip()
+            chunks = _make_chunks(merged, request) or result.chunks or (SearchChunk(merged[:_MAX_ARTICLE_CHARS]),)
+            enriched.append(replace(result, content=merged[:4000], chunks=chunks))
+        return tuple(enriched)
 
     async def search(self, request, on_event=None):
         started = time.perf_counter()
@@ -883,14 +1174,8 @@ class SearchClient:
                 request,
                 deadline,
             )
-            if (
-                fallback.status == "ok"
-                and len(fallback.results) > len(primary.results)
-            ):
-                merged = _merge_results(
-                    primary.results,
-                    fallback.results,
-                )
+            if fallback.status == "ok" and primary.status == "ok":
+                merged = _merge_results(primary.results, fallback.results)
                 primary = SearchOutcome(
                     "ok",
                     _select_results(merged, request),
@@ -906,13 +1191,9 @@ class SearchClient:
                     ),
                 )
             elif fallback.status == "ok":
-                merged = _merge_results(
-                    primary.results,
-                    fallback.results,
-                )
                 primary = SearchOutcome(
                     "ok",
-                    _select_results(merged, request),
+                    _select_results(fallback.results, request),
                     request.query,
                     fallback_used=True,
                 )
@@ -920,9 +1201,11 @@ class SearchClient:
                 primary = fallback
 
         if primary.status == "ok":
+            selected = _select_results(primary.results, request)
+            selected = await self._enrich_with_articles(selected, request, deadline, on_event)
             primary = SearchOutcome(
                 "ok",
-                _select_results(primary.results, request),
+                selected,
                 primary.query,
                 primary.fallback_used,
             )
@@ -940,12 +1223,20 @@ class SearchClient:
 def create_search_client():
     import os
 
-    api_key = os.environ.get("SERPER_API_KEY")
+    base_url = (os.environ.get("RASP_BASE_URL") or "").strip()
+    if not base_url:
+        raise ValueError(
+            "Required environment variable RASP_BASE_URL is not set."
+        )
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("RASP_BASE_URL must be an absolute http(s) URL.")
+    api_key = (os.environ.get("RASP_API_KEY") or "").strip()
     if not api_key:
         raise ValueError(
-            "Required environment variable SERPER_API_KEY is not set."
+            "Required environment variable RASP_API_KEY is not set."
         )
-    return SearchClient(api_key)
+    return SearchClient(api_key=api_key, base_url=base_url)
 
 
 def format_search_evidence(outcome):
@@ -1006,7 +1297,9 @@ def search_failure_message(outcome):
         "timeout": "the live search timed out",
         "empty": "the live search returned no usable results",
         "invalid_json": "the search service returned invalid data",
+        "invalid_response": "the search service returned an invalid response",
         "redirect": "the search service redirected unexpectedly",
+        "rate_limited": "the search service rate limit was reached",
         "http": "the search service was unavailable",
     }.get(outcome.status, "the live search failed")
     return (
