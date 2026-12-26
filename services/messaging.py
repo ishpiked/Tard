@@ -1181,6 +1181,9 @@ def format_search_progress(event):
         if event.domains:
             text += "\n" + ", ".join(event.domains)
         return text
+    if event.state == "researching":
+        label = event.query_label
+        return "Researching multiple angles" + (f"\n{label}" if label else "")
     if event.state == "crawling":
         text = f"Reading {event.result_count} page"
         if event.result_count != 1:

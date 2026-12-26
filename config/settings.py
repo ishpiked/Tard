@@ -171,6 +171,15 @@ SEARCH_FALLBACK_ENABLED = _bool_setting(
     "SEARCH_FALLBACK_ENABLED",
     True,
 )
+SEARCH_RESEARCH_ENABLED = _bool_setting(
+    "SEARCH_RESEARCH_ENABLED",
+    True,
+)
+SEARCH_RESEARCH_MAX_ANGLES = _int_setting(
+    "SEARCH_RESEARCH_MAX_ANGLES",
+    4,
+    2,
+)
 GUEST_STREAM_EDIT_ENABLED = _bool_setting(
     "GUEST_STREAM_EDIT_ENABLED",
     True,

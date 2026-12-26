@@ -18,9 +18,12 @@ from config.settings import (
     SEARCH_FALLBACK_ENABLED,
     SEARCH_MAX_CRAWL_PAGES,
     SEARCH_RASP_TIMEOUT_SECONDS,
+    SEARCH_RESEARCH_ENABLED,
+    SEARCH_RESEARCH_MAX_ANGLES,
 )
 from services.budget import check_input_budget
 from services.crawler import (
+    FallbackHit,
     WebCrawler,
     _TTLCache,
     bm25_select_sections,
@@ -29,6 +32,14 @@ from services.crawler import (
     run_fallback_providers,
 )
 from services.intent import acknowledgement, lookup_start, request_body, skip_lookup
+from services.reddit import create_reddit_client
+from services.research import (
+    plan_gap_angles,
+    plan_research_angles,
+    run_swarm_wave,
+    should_swarm_research,
+    summarize_research,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +173,7 @@ class SearchOutcome:
     results: tuple
     query: str
     fallback_used: bool = False
+    research_summary: object = None
 
 
 @dataclass(frozen=True)
@@ -935,6 +947,9 @@ class SearchClient:
         enable_direct_crawl=None,
         enable_fallbacks=None,
         crawler=None,
+        reddit_client=None,
+        enable_research=None,
+        max_research_angles=SEARCH_RESEARCH_MAX_ANGLES,
     ):
         # Backward-compatible positional usage: SearchClient(api_key, http_client=...)
         if base_url is None and isinstance(api_key, str) and api_key.startswith(("http://", "https://")):
@@ -956,6 +971,16 @@ class SearchClient:
         )
         self.enable_fallbacks = (
             (not injected_client) if enable_fallbacks is None else bool(enable_fallbacks)
+        )
+        self.enable_research = (
+            (self.enable_fallbacks and SEARCH_RESEARCH_ENABLED)
+            if enable_research is None
+            else bool(enable_research)
+        )
+        self.max_research_angles = max(2, int(max_research_angles))
+        self._owns_reddit = reddit_client is None and self.enable_fallbacks
+        self.reddit_client = reddit_client or (
+            create_reddit_client() if self.enable_fallbacks else None
         )
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
@@ -1028,6 +1053,8 @@ class SearchClient:
         closes = [self.http_client.aclose()]
         if self._owns_crawler and self.crawler is not None:
             closes.append(self.crawler.close())
+        if self._owns_reddit and self.reddit_client is not None:
+            closes.append(self.reddit_client.close())
         await asyncio.gather(*closes, return_exceptions=True)
 
     async def _get_json(self, url, deadline, *, route="unknown"):
@@ -1132,23 +1159,7 @@ class SearchClient:
             return None
         return _article_text(data), _parse_published_at(data)
 
-    async def _run_fallbacks(self, request, deadline, on_event):
-        if not self.enable_fallbacks or self.crawler is None:
-            return ()
-        remaining = _deadline_remaining(deadline)
-        if remaining <= 0.6:
-            return ()
-        await self._emit(on_event, SearchProgress("fallback"))
-        hits = await run_fallback_providers(
-            self.crawler.http_client,
-            request.query,
-            request.entity,
-            intent=request.intent,
-            categories=request.categories,
-            deadline=deadline,
-        )
-        if not hits:
-            return ()
+    def _hits_to_results(self, hits, request):
         parsed = []
         for hit in hits:
             item = {
@@ -1180,6 +1191,152 @@ class SearchClient:
                     tables=hit.extra_tables,
                 ))
         return tuple(_merge_results(parsed, ()))
+
+    async def _run_fallbacks(self, request, deadline, on_event):
+        if not self.enable_fallbacks or self.crawler is None:
+            return ()
+        remaining = _deadline_remaining(deadline)
+        if remaining <= 0.6:
+            return ()
+        await self._emit(on_event, SearchProgress("fallback"))
+        tasks = [run_fallback_providers(
+            self.crawler.http_client,
+            request.query,
+            request.entity,
+            intent=request.intent,
+            categories=request.categories,
+            deadline=deadline,
+        )]
+        if (
+            self.reddit_client is not None
+            and self.reddit_client.enabled
+            and re.search(r"\b(?:reddit|reviews?|opinions?|experiences?|people saying)\b", request.query, re.I)
+        ):
+            tasks.append(self.reddit_client.search(
+                request.entity or request.query, deadline, limit=4, fetch_comments=True,
+            ))
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        hits = []
+        for batch in batches:
+            if isinstance(batch, list):
+                hits.extend(batch)
+        if not hits:
+            return ()
+        return self._hits_to_results(hits, request)
+
+    async def _run_swarm_research(self, request, deadline, on_event, started):
+        """Execute multi-angle parallel research, optional gap wave, and quorum crawl."""
+        include_rasp = not self._rasp_circuit_open()
+        include_reddit = bool(self.reddit_client is not None and self.reddit_client.enabled)
+        angles = plan_research_angles(
+            request,
+            max_angles=self.max_research_angles,
+            include_rasp=include_rasp,
+            include_reddit=include_reddit,
+        )
+        if not angles:
+            return None
+        await self._emit(
+            on_event,
+            SearchProgress("researching", query_label=f"{len(angles)} angles"),
+        )
+
+        async def rasp_angle(angle_query, angle_deadline):
+            call_deadline = min(angle_deadline, asyncio.get_running_loop().time() + self.rasp_timeout_seconds)
+            outcome = await self._search_once(
+                angle_query,
+                request,
+                call_deadline,
+                "search",
+                {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0},
+            )
+            self._record_rasp_result(outcome.status)
+            if outcome.status != "ok":
+                return []
+            return [
+                FallbackHit(
+                    title=r.title,
+                    url=r.url,
+                    content=r.content,
+                    source=r.source or "rasp",
+                    published_at=r.published_at,
+                )
+                for r in outcome.results
+            ]
+
+        hits1, ok1, count1 = await run_swarm_wave(
+            angles,
+            http_client=self.crawler.http_client,
+            rasp_runner=rasp_angle,
+            reddit_client=self.reddit_client,
+            deadline=deadline,
+        )
+        all_hits = list(hits1)
+        succeeded = list(ok1)
+        angles_run = count1
+        wave2_used = False
+
+        # Adaptive Wave 2: fill coverage gaps if time permits.
+        if _deadline_remaining(deadline) >= 3.0:
+            gap_angles = plan_gap_angles(request, all_hits, include_reddit=include_reddit)
+            if gap_angles:
+                wave2_used = True
+                hits2, ok2, count2 = await run_swarm_wave(
+                    gap_angles,
+                    http_client=self.crawler.http_client,
+                    rasp_runner=rasp_angle,
+                    reddit_client=self.reddit_client,
+                    deadline=deadline,
+                )
+                all_hits.extend(hits2)
+                succeeded.extend(ok2)
+                angles_run += count2
+
+        if not all_hits:
+            return None
+
+        results = self._hits_to_results(all_hits, request)
+        if not results:
+            return None
+
+        # Prefer cross-domain + community diversity in final dossier.
+        select_limit = max(self.max_crawl_pages, 5)
+        selected = _select_results(results, request, limit=select_limit)
+        await self._emit(
+            on_event,
+            SearchProgress("reviewing", result_count=len(results), domains=_domains(selected)),
+        )
+        if self.enable_direct_crawl:
+            selected = await self._enrich_with_articles(selected, request, deadline, on_event)
+        if not selected:
+            return None
+
+        summary = summarize_research(
+            angles_run=angles_run,
+            succeeded_angles=succeeded,
+            results=selected,
+            wave2_used=wave2_used,
+            started_at=started,
+            reddit_configured=include_reddit,
+            query=request.query,
+        )
+        logger.info(
+            "Swarm research complete (angles=%s/%s, domains=%s, crawled=%s, wave2=%s, community=%s, duration_ms=%.1f).",
+            summary.angles_succeeded,
+            summary.angles_run,
+            summary.distinct_domains,
+            summary.crawled_pages,
+            summary.wave2_used,
+            summary.has_community,
+            summary.duration_ms,
+        )
+        return SearchOutcome(
+            "ok",
+            selected,
+            request.query,
+            fallback_used=True,
+            research_summary=summary,
+        )
 
     def _merge_crawled_page(self, result, page, request):
         published = page.published_at or result.published_at
@@ -1329,6 +1486,16 @@ class SearchClient:
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.deadline_seconds
+        if (
+            self.enable_research
+            and self.enable_fallbacks
+            and self.crawler is not None
+            and should_swarm_research(request)
+        ):
+            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started)
+            if swarm_outcome is not None and swarm_outcome.status == "ok":
+                self._query_cache.set(cache_key, swarm_outcome)
+                return swarm_outcome
         await self._emit(
             on_event,
             SearchProgress(
@@ -1469,6 +1636,8 @@ def create_search_client():
         max_crawl_pages=SEARCH_MAX_CRAWL_PAGES,
         enable_direct_crawl=SEARCH_CRAWL_ENABLED,
         enable_fallbacks=SEARCH_FALLBACK_ENABLED,
+        enable_research=SEARCH_RESEARCH_ENABLED,
+        max_research_angles=SEARCH_RESEARCH_MAX_ANGLES,
     )
 
 
@@ -1586,6 +1755,20 @@ def format_search_evidence(outcome, *, request=None):
         "Flag only the missing detail. An unknown publication date cannot establish recency.",
         f"Presentation intent ({intent}): {format_hint}",
     ]
+    summary = getattr(outcome, "research_summary", None)
+    if summary is not None:
+        research_meta = {
+            "angles_succeeded": getattr(summary, "angles_succeeded", 0),
+            "angles_run": getattr(summary, "angles_run", 0),
+            "distinct_domains": getattr(summary, "distinct_domains", 0),
+            "crawled_pages": getattr(summary, "crawled_pages", 0),
+            "has_community": getattr(summary, "has_community", False),
+            "covered_angles": list(getattr(summary, "covered_angles", ())),
+        }
+        gaps = list(getattr(summary, "gaps", ()))
+        if gaps:
+            research_meta["gaps"] = gaps
+        lines.append("Research coverage: " + json.dumps(research_meta, ensure_ascii=False))
     records = []
     publishers = {}
     for result in outcome.results[:5]:
