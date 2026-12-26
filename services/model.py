@@ -1,5 +1,6 @@
-import asyncio
+﻿import asyncio
 import logging
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,8 @@ from config.settings import (
     SYSTEM_PROMPT,
     TEMPERATURE,
     TOP_P,
+    MAX_PROVIDER_ATTEMPTS_PER_REQUEST,
+    MAX_OUTPUT_TOKENS_PER_REQUEST,
 )
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.profile import PROFILE_PHOTO_TOOL
@@ -41,6 +44,11 @@ _PROMPT_LOWER = SYSTEM_PROMPT.lower()
 _PROMPT_SPANS = frozenset(
     SYSTEM_PROMPT[i:i + _ECHO_SIZE].lower()
     for i in range(len(SYSTEM_PROMPT) - _ECHO_SIZE + 1)
+)
+
+BUDGET_LIMIT_MESSAGE = (
+    "I couldn't finish that response within the current limits. "
+    "Please try a shorter or more specific request."
 )
 
 
@@ -65,6 +73,100 @@ def _echoes_prompt(text):
 
 class EmptyStreamError(Exception):
     pass
+
+
+class GenerationBudgetExceeded(Exception):
+    """Raised when per-request provider/output budget is exhausted."""
+
+
+class GenerationBudget:
+    """Request-local cap for provider attempts and aggregate output tokens.
+
+    Output accounting is conservative: we estimate from streamed chars during the
+    request and reconcile with provider usage metadata when available. Provider
+    billing may still differ; this is a safety guard, not billing truth.
+    """
+
+    def __init__(self, max_attempts=None, max_output_tokens=None):
+        if max_attempts is None:
+            max_attempts = MAX_PROVIDER_ATTEMPTS_PER_REQUEST
+        if max_output_tokens is None:
+            max_output_tokens = MAX_OUTPUT_TOKENS_PER_REQUEST
+        self.max_attempts = max(1, int(max_attempts))
+        self.max_output_tokens = max(1, int(max_output_tokens))
+        self.attempts_used = 0
+        self.output_tokens_used = 0
+
+    def remaining_output_tokens(self):
+        return max(0, self.max_output_tokens - self.output_tokens_used)
+
+    def can_attempt(self):
+        return self.attempts_used < self.max_attempts and self.remaining_output_tokens() > 0
+
+    def begin_attempt(self):
+        if not self.can_attempt():
+            raise GenerationBudgetExceeded("Generation budget exhausted.")
+        self.attempts_used += 1
+
+    def reserve_max_tokens(self, requested):
+        return min(max(1, int(requested)), self.remaining_output_tokens() or 1)
+
+    def charge_output_text(self, text):
+        if not text:
+            return 0
+        tokens = max(1, math.ceil(len(text) / 4))
+        self.output_tokens_used += tokens
+        return tokens
+
+    def charge_output_tokens(self, tokens):
+        tokens = max(0, int(tokens))
+        self.output_tokens_used += tokens
+        return tokens
+
+    def would_exceed_output(self, additional_tokens):
+        return (self.output_tokens_used + max(0, int(additional_tokens))) > self.max_output_tokens
+
+
+class _StreamOutputTracker:
+    def __init__(self, budget):
+        self.budget = budget
+        self.estimated_tokens = 0
+        self.reported_completion_tokens = None
+
+    def _estimate_text(self, text):
+        if not text:
+            return 0
+        return max(1, math.ceil(len(text) / 4))
+
+    def note_text(self, text):
+        tokens = self._estimate_text(text)
+        if tokens <= 0:
+            return
+        if self.budget.would_exceed_output(self.estimated_tokens + tokens):
+            raise GenerationBudgetExceeded("Aggregate output budget exceeded.")
+        self.estimated_tokens += tokens
+
+    def note_usage(self, usage):
+        if usage is None:
+            return
+        value = getattr(usage, "completion_tokens", None)
+        if value is None and isinstance(usage, dict):
+            value = usage.get("completion_tokens")
+        if value is None:
+            return
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if value >= 0:
+            self.reported_completion_tokens = value
+
+    def finalize(self):
+        final_tokens = self.estimated_tokens
+        if self.reported_completion_tokens is not None:
+            final_tokens = max(final_tokens, self.reported_completion_tokens)
+        self.budget.charge_output_tokens(final_tokens)
+        return final_tokens
 
 
 class ModelClients:
@@ -135,24 +237,22 @@ def create_client():
     raise ValueError("Required environment variable MUNITO_API_KEY is not set.")
 
 
-def _request_settings(model, provider):
+def _request_settings(model, provider, *, max_tokens=None):
     settings = {
         "temperature": TEMPERATURE,
         "top_p": TOP_P,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": MAX_TOKENS if max_tokens is None else max_tokens,
     }
     if provider != "nvidia":
         return settings
+    extra_body = {}
     if model == STEP5_MODEL:
-        settings["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": True},
-        }
+        extra_body["chat_template_kwargs"] = {"enable_thinking": True}
     else:
-        settings["extra_body"] = {
-            "chat_template_kwargs": {
-                "enable_thinking": ENABLE_THINKING,
-            },
+        extra_body["chat_template_kwargs"] = {
+            "enable_thinking": ENABLE_THINKING,
         }
+    settings["extra_body"] = extra_body
     return settings
 
 
@@ -163,20 +263,34 @@ async def _stream_completion(
     provider,
     tools=None,
     on_text_delta=None,
+    budget=None,
 ):
+    if budget is None:
+        budget = GenerationBudget()
+    last_error = None
     for attempt in range(2):
-        result = await _stream_once(
-            messages,
-            client,
-            model,
-            provider,
-            tools,
-            on_text_delta,
-        )
+        if not budget.can_attempt():
+            break
+        try:
+            result = await _stream_once(
+                messages,
+                client,
+                model,
+                provider,
+                tools,
+                on_text_delta,
+                budget,
+            )
+        except EmptyStreamError as error:
+            last_error = error
+            continue
         answer, tool_calls, _ = result
         if answer.strip() or tool_calls:
             return result
-    raise EmptyStreamError("Chat API stream completed without content.")
+        last_error = EmptyStreamError("Chat API stream completed without content.")
+    if isinstance(last_error, Exception):
+        raise last_error
+    raise GenerationBudgetExceeded("Generation budget exhausted.")
 
 
 async def _stream_once(
@@ -186,20 +300,26 @@ async def _stream_once(
     provider,
     tools=None,
     on_text_delta=None,
+    budget=None,
 ):
+    if budget is None:
+        budget = GenerationBudget()
+    budget.begin_attempt()
+    max_tokens = budget.reserve_max_tokens(MAX_TOKENS)
+
     request = {
         "model": model,
         "messages": messages,
-        **_request_settings(model, provider),
+        **_request_settings(model, provider, max_tokens=max_tokens),
         "stream": True,
     }
     if tools:
         request["tools"] = tools
         request["tool_choice"] = "auto"
         if provider == "nvidia" and model == NEMOTRON_MODEL:
-            request["extra_body"]["chat_template_kwargs"][
-                "force_nonempty_content"
-            ] = True
+            request.setdefault("extra_body", {}).setdefault(
+                "chat_template_kwargs", {}
+            )["force_nonempty_content"] = True
 
     started_at = time.perf_counter()
     first_visible_text_at = None
@@ -210,61 +330,77 @@ async def _stream_once(
 
     guard = any(m.get("role") == "system" and m.get("content") == SYSTEM_PROMPT for m in messages)
     pending = ""
-    stream = await client.chat.completions.create(**request)
-    async for chunk in stream:
-        if not chunk.choices:
-            continue
-
-        choice = chunk.choices[0]
-        finish_reason = getattr(choice, "finish_reason", None)
-        if finish_reason:
-            finish_reasons.add(finish_reason)
-
-        delta = choice.delta
-        reasoning = getattr(delta, "reasoning_content", None)
-        if isinstance(reasoning, str) and reasoning:
-            reasoning_events += 1
-
-        content = getattr(delta, "content", None)
-        streamed_calls = getattr(delta, "tool_calls", None)
-        if isinstance(content, str) and content:
-            if first_visible_text_at is None:
-                first_visible_text_at = time.perf_counter()
-            answer_parts.append(content)
-            pending += content
-            if guard and _echoes_prompt(pending):
-                if hasattr(stream, "close"):
-                    await stream.close()
-                return "I keep my internal instructions private.", [], first_visible_text_at
-            ready = _safe_prefix(pending) if guard else len(pending)
-            if on_text_delta is not None and ready:
-                await on_text_delta(pending[:ready])
-            pending = pending[ready:]
-
-        if not streamed_calls:
-            continue
-        for streamed_call in streamed_calls:
-            index = getattr(streamed_call, "index", None)
-            if not isinstance(index, int):
+    output = _StreamOutputTracker(budget)
+    stream = None
+    try:
+        stream = await client.chat.completions.create(**request)
+        async for chunk in stream:
+            output.note_usage(getattr(chunk, "usage", None))
+            if not chunk.choices:
                 continue
-            call = tool_calls.setdefault(
-                index,
-                {
-                    "id": "",
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
-                },
-            )
-            call_id = getattr(streamed_call, "id", None)
-            if isinstance(call_id, str):
-                call["id"] += call_id
-            function = getattr(streamed_call, "function", None)
-            if function is None:
+
+            choice = chunk.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            if finish_reason:
+                finish_reasons.add(finish_reason)
+
+            delta = choice.delta
+            reasoning = getattr(delta, "reasoning_content", None)
+            if isinstance(reasoning, str) and reasoning:
+                reasoning_events += 1
+                output.note_text(reasoning)
+
+            content = getattr(delta, "content", None)
+            streamed_calls = getattr(delta, "tool_calls", None)
+            if isinstance(content, str) and content:
+                output.note_text(content)
+                if first_visible_text_at is None:
+                    first_visible_text_at = time.perf_counter()
+                answer_parts.append(content)
+                pending += content
+                if guard and _echoes_prompt(pending):
+                    if hasattr(stream, "close"):
+                        await stream.close()
+                    return "I keep my internal instructions private.", [], first_visible_text_at
+                ready = _safe_prefix(pending) if guard else len(pending)
+                if on_text_delta is not None and ready:
+                    await on_text_delta(pending[:ready])
+                pending = pending[ready:]
+
+            if not streamed_calls:
                 continue
-            for field in ("name", "arguments"):
-                value = getattr(function, field, None)
-                if isinstance(value, str):
-                    call["function"][field] += value
+            for streamed_call in streamed_calls:
+                output.note_usage(getattr(streamed_call, "usage", None))
+                index = getattr(streamed_call, "index", None)
+                if not isinstance(index, int):
+                    continue
+                call = tool_calls.setdefault(
+                    index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                call_id = getattr(streamed_call, "id", None)
+                if isinstance(call_id, str):
+                    call["id"] += call_id
+                    output.note_text(call_id)
+                function = getattr(streamed_call, "function", None)
+                if function is None:
+                    continue
+                for field in ("name", "arguments"):
+                    value = getattr(function, field, None)
+                    if isinstance(value, str) and value:
+                        call["function"][field] += value
+                        output.note_text(value)
+    finally:
+        output.finalize()
+        if stream is not None and hasattr(stream, "close"):
+            try:
+                await stream.close()
+            except Exception:
+                pass
 
     finished_at = time.perf_counter()
     if first_visible_text_at is not None:
@@ -323,6 +459,8 @@ def _retry_after(error):
 
 
 def _error_kind(error, capability=None):
+    if isinstance(error, GenerationBudgetExceeded):
+        return "budget", 0.0
     if isinstance(error, EmptyStreamError):
         return "model", 0.0
     if isinstance(error, openai.APIStatusError):
@@ -393,7 +531,10 @@ async def _run_attempts(
     on_text_delta,
     on_text_reset,
     pipeline_started,
+    budget=None,
 ):
+    if budget is None:
+        budget = GenerationBudget()
     attempts = _attempts(client, capability)
     if not attempts:
         raise ValueError("No inference provider is configured.")
@@ -411,6 +552,9 @@ async def _run_attempts(
     attempted_nvidia = False
 
     for index, (provider, model, provider_client) in enumerate(attempts):
+        if not budget.can_attempt():
+            last_error = GenerationBudgetExceeded("Generation budget exhausted.")
+            break
         if provider == "nvidia":
             attempted_nvidia = True
             deadline = overall_deadline
@@ -437,6 +581,7 @@ async def _run_attempts(
                     provider,
                     tools,
                     on_text_delta,
+                    budget,
                 ),
                 timeout=remaining,
             )
@@ -445,6 +590,8 @@ async def _run_attempts(
             kind, retry_after = _error_kind(error, capability)
             if kind == "surface":
                 raise
+            if kind == "budget":
+                break
 
             if (
                 capability == "image"
@@ -473,7 +620,7 @@ async def _run_attempts(
                 _MODEL_COOLDOWN_UNTIL[
                     ("munito", model)
                 ] = time.perf_counter() + cooldown
-                if retry_after > 0 and retry_after <= retry_remaining:
+                if retry_after > 0 and retry_after <= retry_remaining and budget.can_attempt():
                     await asyncio.sleep(retry_after)
             else:
                 fallback_reason = "Munito model unavailable"
@@ -483,6 +630,9 @@ async def _run_attempts(
                     raise
                 continue
 
+            if not budget.can_attempt():
+                last_error = GenerationBudgetExceeded("Generation budget exhausted.")
+                break
             if on_text_reset is not None:
                 await on_text_reset()
             continue
@@ -497,7 +647,11 @@ async def _run_attempts(
         return result
 
     if last_error is not None:
+        if isinstance(last_error, GenerationBudgetExceeded):
+            return (BUDGET_LIMIT_MESSAGE, [], None)
         raise last_error
+    if not budget.can_attempt():
+        return (BUDGET_LIMIT_MESSAGE, [], None)
     raise ValueError("No inference attempt completed.")
 
 
@@ -514,6 +668,7 @@ async def generate_answer(
     if not allowed:
         raise InputBudgetExceeded("Input budget exceeded.")
     pipeline_started = time.perf_counter()
+    budget = GenerationBudget()
     has_image = any(
         isinstance(message.get("content"), list)
         and any(part.get("type") == "image_url" for part in message["content"])
@@ -536,6 +691,7 @@ async def generate_answer(
         on_text_delta,
         on_text_reset,
         pipeline_started,
+        budget,
     )
     answer, tool_calls, first_visible_text_at = result
     if not tool_calls or tool_handler is None:
@@ -567,6 +723,10 @@ async def generate_answer(
         function = call["function"]
         if not call["id"] or not function["name"] or not function["arguments"]:
             raise ValueError("Model returned an incomplete function call.")
+
+    if not budget.can_attempt():
+        logger.info("Generation budget exhausted before tool follow-up.")
+        return BUDGET_LIMIT_MESSAGE
 
     if on_text_reset is not None:
         await on_text_reset()
@@ -611,6 +771,9 @@ async def generate_answer(
     allowed, _ = check_input_budget(followup_messages)
     if not allowed:
         raise InputBudgetExceeded("Input budget exceeded.")
+    if not budget.can_attempt():
+        logger.info("Generation budget exhausted before follow-up provider call.")
+        return BUDGET_LIMIT_MESSAGE
     result = await _run_attempts(
         followup_messages,
         client,
@@ -619,6 +782,7 @@ async def generate_answer(
         on_text_delta,
         on_text_reset,
         pipeline_started,
+        budget,
     )
     answer, _, first_visible_text_at = result
     finished_at = time.perf_counter()
