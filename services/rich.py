@@ -208,45 +208,57 @@ _CODE_INTENT = re.compile(r"\b(?:code|program|script|function|api|install|comman
 _COMPARE_INTENT = re.compile(r"\b(?:compare|comparison|versus|vs\.?|difference|benchmark|options?)\b", re.I)
 _MATH_INTENT = re.compile(r"\b(?:equation|calculate|derivative|integral|formula|math|solve)\b|[=^_{}\\]", re.I)
 _DETAIL_INTENT = re.compile(r"\b(?:explain|steps|guide|troubleshoot|research|report|detailed|why)\b", re.I)
+_SEARCH_INTENT = re.compile(
+    r"\b(?:latest|current(?:ly)?|recent(?:ly)?|today|news|headlines?|price|prices|cost|weather|"
+    r"forecast|score|scores|standings|release|update|updates|search|look up|find|verify|fact[ -]?check|"
+    r"who is|what happened|trending|breaking|arxiv|papers?)\b",
+    re.I,
+)
 
 
-def presentation_guidance(text: str, chat_type: str = "private") -> str:
+def presentation_guidance(text: str, chat_type: str = "private", *, search_intent: str | None = None) -> str:
     """Return a small Telegram-specific rendering guide for this request."""
     body = (text or "").strip()
     details = []
     if _CODE_INTENT.search(body):
         details.append(
             "For code, preserve exact literals and indentation. Use inline code for identifiers "
-            "and fenced blocks with a language only for multiline code."
+            "and fenced blocks with a language only for multiline code. Use :::warning for gotchas."
         )
-    if _COMPARE_INTENT.search(body):
+    if _COMPARE_INTENT.search(body) or search_intent == "comparison":
         details.append(
             "For a useful comparison, state the recommendation first and use a compact native "
-            "Markdown table only when rows share the same criteria."
+            "Markdown table only when rows share the same criteria. Wrap styled comparison tables "
+            "in :::table bordered striped compact Caption ... ::: when a caption helps."
         )
     if _MATH_INTENT.search(body):
         details.append(
-            "For real mathematics, use inline $...$ or display $$...$$ LaTeX. Keep formulas "
-            "raw inside the delimiters; do not invent numeric timestamps or coordinates."
+            "For real mathematics, use inline $...$ or display $$...$$ LaTeX, and ~sub~ or ^sup^ "
+            "for concise chemical or unit notation. Keep formulas raw inside delimiters; do not "
+            "invent numeric timestamps or coordinates."
         )
     if _DETAIL_INTENT.search(body):
         details.append(
-            "For a longer explanation, use semantic headings, ordered steps, and optional "
-            ":::details blocks only for secondary depth. Keep the direct answer visible first."
+            "For a longer explanation, use semantic headings, ordered steps, :::note or :::tip "
+            "callouts for key takeaways, and :::details blocks for secondary depth. Keep the direct "
+            "answer visible first."
+        )
+    if search_intent or _SEARCH_INTENT.search(body):
+        details.append(
+            "Web result layout: lead with the answer, use **bold** headline bullets for roundups, "
+            "compact tables (<=4 cols, inline cells only) for comparisons/specs/scores/forecasts, "
+            "==mark== for key numbers or dates, :::note/:::warning for caveats or conflicts, "
+            ":::details for depth, and :::footer for a recency note without URLs."
         )
     room = "private chat" if chat_type == "private" else "group chat"
     guide = (
-        f"Telegram presentation context ({room}): write semantic Rich Markdown for the native "
-        "renderer. Keep greetings, banter, short facts, and simple answers as plain paragraphs. "
-        "Use **bold**, *italic*, ~~strike~~, ==mark==, ||spoilers||, and code only when each "
-        "meaning fits. Use headings, lists, block quotes, tables, and LaTeX only when they make "
-        "this answer easier to scan. Underline, subscript, superscript, localized time, anchors, "
-        "and references are available when the task needs them. Do not emit raw HTML for ordinary "
-        "answers. Do not include links, URLs, source lists, or citation markers unless the user "
-        "explicitly asked for a link. Never invent custom emoji IDs, timestamps, citations, "
-        "coordinates, media URLs, or button actions. No verified custom emoji, media, map, or "
-        "callback action is supplied for this request. Do not use buttons. "
-        "A table or rich block is a tool, not a quota."
+        f"Telegram rich ({room}, 32k chars/500 blocks/16 depth): keep simple chat plain. "
+        "Inline: **bold**, ++underline++, ~~strike~~, ==mark==, ~sub~, ^sup^, ||spoiler||, `code`, $math$. "
+        "Blocks: # headings, lists/- [x] tasks, Term+: Def, > quote, :::quote Author, :::expandable, "
+        ":::aside Author (centered pull quote), :::note/:::tip/:::warning (callout), "
+        ":::details [open] Title, :::table bordered striped compact Caption (or Table: Caption), "
+        "fenced code, $$math$$, :::footer. No raw HTML, URLs, buttons, media, emoji, italics, "
+        "or invented emoji IDs/timestamps."
     )
     if details:
         guide += " " + " ".join(details)

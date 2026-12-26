@@ -1181,6 +1181,15 @@ def format_search_progress(event):
         if event.domains:
             text += "\n" + ", ".join(event.domains)
         return text
+    if event.state == "crawling":
+        text = f"Reading {event.result_count} page"
+        if event.result_count != 1:
+            text += "s"
+        if event.domains:
+            text += "\n" + ", ".join(event.domains)
+        return text
+    if event.state == "fallback":
+        return "Checking additional sources"
     if event.state == "retrying":
         return "Trying a broader query"
     return ""

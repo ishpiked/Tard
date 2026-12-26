@@ -351,6 +351,9 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_personal_and_editing_turns_reach_model_without_search(self):
         examples = (
             ("I got some bad news", "listening"),
+            ("I got some good news", "celebration"),
+            ("I finally cleared the raid", "celebration"),
+            ("I just got rejected", "listening"),
             ("I just need to vent", "listening"),
             ("Please check my grammar", "editing"),
             ("@tardbot rewrite this: today's headlines", "editing"),

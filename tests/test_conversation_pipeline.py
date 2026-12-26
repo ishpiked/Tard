@@ -357,7 +357,7 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Do not emit arbitrary HTML", SYSTEM_PROMPT)
         self.assertIn("Never use dashes", SYSTEM_PROMPT)
         self.assertIn("Never invent custom emoji IDs", SYSTEM_PROMPT)
-        self.assertIn("Render Markdown italics", SYSTEM_PROMPT)
+        self.assertIn("No emoji, italics, buttons or media embeds", SYSTEM_PROMPT)
 
     def test_code_tags_are_escaped_and_malformed_markup_stays_readable(self):
         code = format_answer('```html\n<div>& "text"</div>\n```')

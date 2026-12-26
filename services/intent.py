@@ -20,11 +20,18 @@ _EDIT = re.compile(
     r"write (?:me )?(?:a |an )?(?:reply|message|poem|joke|story|caption|email))\b",
     re.I,
 )
+_CELEBRATION = re.compile(
+    r"^(?:(?:i|we) (?:just )?(?:got|have|heard|received) (?:some |really )?"
+    r"(?:good|great|amazing) news|(?:i |we )?(?:just |finally )?(?:got (?:the job|promoted|accepted)|"
+    r"passed (?:my|the) (?:exam|test|interview)|won (?:my|our|the) (?:first )?(?:game|match|tournament))|"
+    r"(?:i |we )?finally (?:did it|made it|beat|cleared|finished|shipped|ranked up))\b", re.I,
+)
 _LISTEN = re.compile(
-    r"^(?:i (?:just )?(?:got|have|heard|received) (?:some |really )?(?:bad|awful|terrible|good) news|"
+    r"^(?:i (?:just )?(?:got|have|heard|received) (?:some |really )?(?:bad|awful|terrible) news|"
     r"i (?:just )?(?:need|want) to vent|can i vent|just listen|"
     r"i(?:'m| am) (?:really |so )?(?:overwhelmed|exhausted|heartbroken|lonely)|"
-    r"i (?:don't|do not) want advice|bas suno)\b", re.I,
+    r"i (?:don't|do not) want advice|bas suno|(?:i|we) (?:just )?(?:got rejected|"
+    r"lost (?:my|our) job|failed (?:my|the) exam))\b", re.I,
 )
 _CORRECTION = re.compile(
     r"^(?:(?:no|nope|nah|nahi)[, ]+)?(?:i meant|i mean\b|that's not what i meant|"
@@ -69,6 +76,8 @@ def conversation_cue(text):
         return "editing"
     if _LISTEN.match(body):
         return "listening"
+    if _CELEBRATION.match(body):
+        return "celebration"
     if _CORRECTION.match(body):
         return "correction"
     if acknowledgement(text):
@@ -83,7 +92,7 @@ def lookup_declined(text):
 def skip_lookup(text):
     if lookup_declined(text):
         return True
-    return conversation_cue(text) in {"editing", "listening", "acknowledgement"}
+    return conversation_cue(text) in {"editing", "listening", "acknowledgement", "celebration"}
 
 
 def lookup_start(masked):

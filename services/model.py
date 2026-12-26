@@ -330,7 +330,12 @@ async def _stream_once(
     reasoning_events = 0
     finish_reasons = set()
 
-    guard = any(m.get("role") == "system" and m.get("content") == SYSTEM_PROMPT for m in messages)
+    # Chat and Guest Mode append per-request presentation guidance.
+    guard = any(
+        m.get("role") == "system" and isinstance(m.get("content"), str)
+        and m["content"].startswith(SYSTEM_PROMPT)
+        for m in messages
+    )
     pending = ""
     output = _StreamOutputTracker(budget)
     stream = None
