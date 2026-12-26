@@ -1,9 +1,10 @@
-import asyncio
+﻿import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bot import MAX_CONCURRENT_UPDATES, build_application
+from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.start import start
 from services.queue import UserRequestQueue
@@ -163,6 +164,205 @@ class UserRequestQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submitted["user_id"], 18)
         generate.assert_awaited_once()
 
+    async def test_single_user_flood_is_rejected_immediately(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=2,
+            max_pending_global=10,
+            max_queue_wait_seconds=10,
+        )
+        release = asyncio.Event()
+        started = []
+
+        async def job(name):
+            started.append(name)
+            await release.wait()
+
+        self.assertTrue(await queue.submit(1, lambda: job("first")))
+        await asyncio.sleep(0)  # let worker dequeue/start the first job
+        self.assertTrue(await queue.submit(1, lambda: job("queued-1")))
+        self.assertTrue(await queue.submit(1, lambda: job("queued-2")))
+
+        rejected = False
+
+        async def rejected_job():
+            nonlocal rejected
+            rejected = True
+
+        began = asyncio.get_running_loop().time()
+        accepted = await queue.submit(1, rejected_job)
+        elapsed = asyncio.get_running_loop().time() - began
+
+        self.assertFalse(accepted)
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(queue.pending_count_for_user(1), 2)
+        self.assertEqual(queue.pending_count(), 2)
+
+        release.set()
+        await queue.wait_idle()
+        await queue.close()
+
+        self.assertFalse(rejected)
+        self.assertEqual(started, ["first", "queued-1", "queued-2"])
+
+    async def test_multi_user_flood_respects_global_limit(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=2,
+            max_pending_global=3,
+            max_queue_wait_seconds=10,
+        )
+        release = asyncio.Event()
+        started = []
+
+        async def job(name):
+            started.append(name)
+            await release.wait()
+
+        self.assertTrue(await queue.submit(1, lambda: job("u1-active")))
+        await asyncio.sleep(0)  # let worker dequeue/start the active job
+        self.assertTrue(await queue.submit(1, lambda: job("u1-pending")))
+        self.assertTrue(await queue.submit(2, lambda: job("u2-pending")))
+        self.assertTrue(await queue.submit(3, lambda: job("u3-pending")))
+
+        accepted = await queue.submit(4, lambda: job("u4-rejected"))
+        self.assertFalse(accepted)
+        self.assertEqual(queue.pending_count(), 3)
+
+        release.set()
+        await queue.wait_idle()
+        await queue.close()
+
+        self.assertNotIn("u4-rejected", started)
+        self.assertEqual(len(started), 4)
+
+    async def test_stale_request_expires_without_running(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=2,
+            max_pending_global=10,
+            max_queue_wait_seconds=0.05,
+        )
+        release = asyncio.Event()
+        ran = []
+        cancelled = asyncio.Event()
+
+        async def blocker():
+            ran.append("blocker")
+            await release.wait()
+
+        async def stale():
+            ran.append("stale")
+
+        self.assertTrue(await queue.submit(1, blocker))
+        self.assertTrue(await queue.submit(1, stale, on_cancel=cancelled.set))
+
+        await asyncio.sleep(0.08)
+        release.set()
+        await queue.wait_idle()
+        await queue.close()
+
+        self.assertEqual(ran, ["blocker"])
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(queue.pending_count(), 0)
+
+    async def test_expired_request_cancellation_runs_once(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=2,
+            max_pending_global=10,
+            max_queue_wait_seconds=0.05,
+        )
+        release = asyncio.Event()
+        cancel_count = 0
+
+        async def blocker():
+            await release.wait()
+
+        def on_cancel():
+            nonlocal cancel_count
+            cancel_count += 1
+
+        await queue.submit(1, blocker)
+        await queue.submit(1, lambda: None, on_cancel=on_cancel)
+        await asyncio.sleep(0.08)
+        release.set()
+        await queue.wait_idle()
+        await queue.close()
+
+        self.assertEqual(cancel_count, 1)
+
+    async def test_recovery_after_overload(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=1,
+            max_pending_global=1,
+            max_queue_wait_seconds=10,
+        )
+        release = asyncio.Event()
+        ran = []
+
+        async def blocker():
+            ran.append("blocker")
+            await release.wait()
+
+        async def later():
+            ran.append("later")
+
+        self.assertTrue(await queue.submit(1, blocker))
+        await asyncio.sleep(0)  # let worker dequeue/start the blocker
+        self.assertTrue(await queue.submit(2, blocker))
+        self.assertFalse(await queue.submit(3, later))
+        self.assertEqual(queue.pending_count(), 1)
+
+        release.set()
+        await queue.wait_idle()
+
+        self.assertTrue(await queue.submit(3, later))
+        await queue.wait_idle()
+        await queue.close()
+
+        self.assertEqual(ran, ["blocker", "blocker", "later"])
+
+    async def test_shutdown_cleans_pending_without_running_callbacks(self):
+        queue = UserRequestQueue(
+            interval_seconds=0,
+            max_concurrent=1,
+            max_pending_per_user=3,
+            max_pending_global=10,
+            max_queue_wait_seconds=10,
+        )
+        release = asyncio.Event()
+        started = []
+        cancel_counts = {"a": 0, "b": 0}
+
+        async def blocker():
+            started.append("blocker")
+            await release.wait()
+
+        def cancel_a():
+            cancel_counts["a"] += 1
+
+        def cancel_b():
+            cancel_counts["b"] += 1
+
+        await queue.submit(1, blocker)
+        await queue.submit(1, lambda: started.append("a"), on_cancel=cancel_a)
+        await queue.submit(1, lambda: started.append("b"), on_cancel=cancel_b)
+
+        while "blocker" not in started:
+            await asyncio.sleep(0)
+        await queue.close()
+
+        self.assertEqual(started, ["blocker"])
+        self.assertEqual(cancel_counts, {"a": 1, "b": 1})
+        self.assertEqual(queue.pending_count(), 0)
+
 
 class ApplicationConcurrencyTests(unittest.TestCase):
     def test_update_processor_uses_the_configured_concurrency(self):
@@ -193,6 +393,94 @@ class StartHandlerQueueTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0][0], 41)
+
+    async def test_start_rejects_when_queue_is_saturated(self):
+        class FakeQueue:
+            async def submit(self, user_id, callback, **kwargs):
+                return False
+
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=41),
+            message=message,
+        )
+        context = SimpleNamespace(
+            application=SimpleNamespace(
+                bot_data={"user_request_queue": FakeQueue()}
+            )
+        )
+        with patch("handlers.start.is_addressed", new=AsyncMock(return_value=True)):
+            await start(update, context)
+
+        message.reply_text.assert_awaited_once()
+
+
+class ChatHandlerQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_rejects_when_queue_is_saturated(self):
+        class FakeQueue:
+            async def submit(self, user_id, callback, **kwargs):
+                return False
+
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            guest_message=None,
+            effective_user=SimpleNamespace(id=41),
+            effective_message=message,
+        )
+        context = SimpleNamespace(
+            application=SimpleNamespace(
+                bot_data={"user_request_queue": FakeQueue()}
+            )
+        )
+        with patch("handlers.chat.is_addressed", new=AsyncMock(return_value=True)):
+            await chat(update, context)
+
+        message.reply_text.assert_awaited_once()
+
+
+class GuestQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overloaded_guest_does_not_run_generation_inline(self):
+        events = []
+
+        class FakeQueue:
+            async def submit(self, user_id, callback, *, on_cancel=None):
+                events.append("queued")
+                return False
+
+        async def answer(*args, **kwargs):
+            events.append("answered")
+            return SimpleNamespace(inline_message_id="inline-id")
+
+        edit = SimpleNamespace(
+            run=AsyncMock(),
+            finish=AsyncMock(),
+        )
+        message = SimpleNamespace(
+            guest_query_id="guest-query",
+            text="hello",
+            caption=None,
+        )
+        update = SimpleNamespace(
+            update_id=1,
+            guest_message=message,
+            effective_user=SimpleNamespace(id=18),
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(username="tardbot"),
+            application=SimpleNamespace(bot_data={"user_request_queue": FakeQueue()}),
+        )
+
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", True),
+            patch("handlers.guest.answer_guest_query", side_effect=answer),
+            patch("handlers.guest.GuestEditStream", return_value=edit),
+            patch("handlers.guest._generate_guest", new=AsyncMock()) as generate,
+        ):
+            await guest_chat(update, context)
+
+        self.assertEqual(events, ["answered", "queued"])
+        edit.finish.assert_awaited_once()
+        generate.assert_not_awaited()
 
 
 if __name__ == "__main__":

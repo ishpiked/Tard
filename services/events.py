@@ -37,16 +37,20 @@ class GroupEventQueue:
         max_batch_size=12,
         duplicate_window_seconds=3.0,
         max_seen_events=8192,
+        max_pending_per_scope=32,
     ):
         if debounce_seconds < 0:
             raise ValueError("debounce_seconds cannot be negative.")
         if max_batch_size < 1:
             raise ValueError("max_batch_size must be at least one.")
+        if max_pending_per_scope < 1:
+            raise ValueError("max_pending_per_scope must be at least one.")
         self.request_queue = request_queue
         self.debounce_seconds = debounce_seconds
         self.max_batch_size = max_batch_size
         self.duplicate_window_seconds = duplicate_window_seconds
         self.max_seen_events = max_seen_events
+        self.max_pending_per_scope = max_pending_per_scope
         self._groups = {}
         self._delayed = set()
         self._seen_events = OrderedDict()
@@ -112,6 +116,8 @@ class GroupEventQueue:
 
         scope_key = (chat_id, scope_id or 0)
         state = self._groups.setdefault(scope_key, _GroupState())
+        if len(state.pending) >= self.max_pending_per_scope:
+            return False
         state.pending.append(_QueuedEvent(
             stable_key,
             kind,
@@ -158,7 +164,7 @@ class GroupEventQueue:
                     deliver,
                 )
                 if not accepted:
-                    logger.warning("Group event skipped during shutdown.")
+                    logger.warning("Group event skipped because the request queue was unavailable or saturated.")
         except asyncio.CancelledError:
             raise
         except Exception as error:

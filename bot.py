@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT_UPDATES = 64
 MAX_CONCURRENT_REQUESTS = 16
+MAX_PENDING_REQUESTS_PER_USER = 3
+MAX_PENDING_REQUESTS_GLOBAL = 128
+MAX_REQUEST_QUEUE_WAIT_SECONDS = 60.0
 USER_REQUEST_INTERVAL_SECONDS = 5.0
 ALLOWED_UPDATES = [
     "message",
@@ -133,6 +136,9 @@ async def _initialize(application):
     application.bot_data["user_request_queue"] = UserRequestQueue(
         interval_seconds=USER_REQUEST_INTERVAL_SECONDS,
         max_concurrent=MAX_CONCURRENT_REQUESTS,
+        max_pending_per_user=MAX_PENDING_REQUESTS_PER_USER,
+        max_pending_global=MAX_PENDING_REQUESTS_GLOBAL,
+        max_queue_wait_seconds=MAX_REQUEST_QUEUE_WAIT_SECONDS,
     )
     application.bot_data["group_event_queue"] = GroupEventQueue(
         application.bot_data["user_request_queue"],

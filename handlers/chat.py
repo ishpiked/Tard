@@ -121,7 +121,7 @@ async def chat(
         request_queue = context.application.bot_data.get("user_request_queue")
         user_id = getattr(getattr(update, "effective_user", None), "id", None)
         if request_queue is not None and user_id is not None:
-            await request_queue.submit(
+            queued = await request_queue.submit(
                 user_id,
                 lambda: chat(
                     update,
@@ -131,6 +131,10 @@ async def chat(
                     _received_monotonic=_received_monotonic,
                 ),
             )
+            if not queued:
+                await update.effective_message.reply_text(
+                    "I'm busy right now. Please try again in a moment."
+                )
             return
 
     current_text = update.effective_message.text or update.effective_message.caption or ""

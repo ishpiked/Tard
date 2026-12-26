@@ -424,13 +424,30 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Without an editable placeholder, answer the still-open query immediately.
     request_queue = context.application.bot_data.get("user_request_queue")
     user_id = getattr(getattr(update, "effective_user", None), "id", None)
-    if edit_stream is not None and request_queue is not None and user_id is not None:
-        if await request_queue.submit(
-            user_id,
-            run_generation,
-            on_cancel=stop_edit_stream,
-        ):
+    if request_queue is not None and user_id is not None:
+        if edit_stream is not None:
+            queued = await request_queue.submit(
+                user_id,
+                run_generation,
+                on_cancel=stop_edit_stream,
+            )
+            if queued:
+                return
+            await edit_stream.finish(
+                "I'm busy right now. Please try again in a moment."
+            )
+            await edit_task
             return
+        queued = await request_queue.submit(user_id, run_generation)
+        if queued:
+            return
+        await answer_guest_query(
+            update,
+            context,
+            "I'm busy right now. Please try again in a moment.",
+            plain=True,
+        )
+        return
 
     await run_generation()
 

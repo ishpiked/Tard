@@ -18,10 +18,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
         request_queue = context.application.bot_data.get("user_request_queue")
         user_id = getattr(getattr(update, "effective_user", None), "id", None)
         if request_queue is not None and user_id is not None:
-            await request_queue.submit(
+            queued = await request_queue.submit(
                 user_id,
                 lambda: start(update, context, _queued=True),
             )
+            if not queued:
+                await update.message.reply_text(
+                    "I'm busy right now. Please try again in a moment."
+                )
             return
 
     try:
