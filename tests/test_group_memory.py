@@ -359,7 +359,147 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         payload = json.loads(reply["content"])
         self.assertEqual(payload["messages"], [])
-        self.assertIn("Use only when", GROUP_MEMORY_TOOL["function"]["description"])
+        self.assertIn("current topic", GROUP_MEMORY_TOOL["function"]["description"].lower())
+        self.assertNotIn("scope", GROUP_MEMORY_TOOL["function"]["parameters"]["properties"])
+
+    async def test_forged_group_scope_cannot_cross_topics(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(
+            10, 21, "Ari", "TOPIC_A secret plan", topic=101,
+        ))
+        await self.store.store_message(self.record(
+            11, 21, "Ari", "TOPIC_B secret plan", topic=202,
+        ))
+
+        # Forged model arg attempts to widen scope / override ids.
+        result = await self.store.retrieve(-100, 101, {
+            "mode": "recent",
+            "scope": "group",
+            "chat_id": -999,
+            "thread_id": 202,
+        })
+        self.assertEqual(result["scope"], "topic")
+        self.assertEqual([m["text"] for m in result["messages"]], ["TOPIC_A secret plan"])
+
+        search = await self.store.retrieve(-100, 101, {
+            "mode": "search",
+            "query": "secret plan",
+            "scope": "group",
+            "chat_id": -999,
+            "thread_id": 202,
+        })
+        self.assertEqual(search["scope"], "topic")
+        self.assertEqual([m["text"] for m in search["messages"]], ["TOPIC_A secret plan"])
+
+        tool_reply = await retrieve_group_memory_tool(
+            {
+                "name": "retrieve_group_memory",
+                "arguments": json.dumps({
+                    "mode": "search",
+                    "query": "secret plan",
+                    "scope": "group",
+                    "chat_id": -999,
+                    "thread_id": 202,
+                }),
+            },
+            self.store,
+            -100,
+            101,
+        )
+        payload = json.loads(tool_reply["content"])
+        self.assertEqual(payload["scope"], "topic")
+        self.assertEqual([m["text"] for m in payload["messages"]], ["TOPIC_A secret plan"])
+
+    async def test_search_and_fallback_do_not_cross_topics_with_overlapping_ids(self):
+        await self.store.set_enabled(-100, True, 7)
+        # Overlapping sender IDs and search terms across topics; message IDs
+        # differ because Telegram message_id is unique within a chat.
+        await self.store.store_message(self.record(
+            55, 77, "Sam", "alpha overlap token", topic=11, username="sam",
+        ))
+        await self.store.store_message(self.record(
+            155, 77, "Sam", "alpha overlap token", topic=22, username="sam",
+        ))
+        # Topic 22 has an extra match that must never leak into topic 11.
+        await self.store.store_message(self.record(
+            156, 77, "Sam", "alpha only topic22", topic=22, username="sam",
+        ))
+
+        topic11 = await self.store.retrieve(-100, 11, {
+            "mode": "search",
+            "query": "alpha overlap",
+            "speaker": "Sam",
+            "scope": "group",
+        })
+        self.assertEqual([m["text"] for m in topic11["messages"]], ["alpha overlap token"])
+        self.assertTrue(all(m["thread_id"] == 11 for m in topic11["messages"]))
+
+        # Force fallback path (no FTS) and ensure isolation still holds.
+        self.store.fts_available = False
+        topic11_fallback = await self.store.retrieve(-100, 11, {
+            "mode": "search",
+            "query": "alpha",
+            "scope": "group",
+        })
+        self.assertTrue(all(m["thread_id"] == 11 for m in topic11_fallback["messages"]))
+        self.assertNotIn("alpha only topic22", [m["text"] for m in topic11_fallback["messages"]])
+
+    async def test_reply_parent_expansion_does_not_cross_topics(self):
+        await self.store.set_enabled(-100, True, 7)
+        # Overlapping sender IDs and reply ids across topics; message IDs remain unique per chat.
+        await self.store.store_message(self.record(
+            200, 1, "Pat", "parent in topic22", topic=22,
+        ))
+        await self.store.store_message(self.record(
+            201, 2, "Lee", "reply in topic22", topic=22, reply=200,
+        ))
+        await self.store.store_message(self.record(
+            300, 1, "Pat", "parent in topic11", topic=11,
+        ))
+        await self.store.store_message(self.record(
+            301, 2, "Lee", "reply in topic11", topic=11, reply=300,
+        ))
+
+        result = await self.store.retrieve(-100, 11, {
+            "mode": "search",
+            "query": "reply in topic11",
+            "scope": "group",
+        })
+        texts = [m["text"] for m in result["messages"]]
+        self.assertIn("reply in topic11", texts)
+        self.assertIn("parent in topic11", texts)
+        self.assertNotIn("parent in topic22", texts)
+        self.assertNotIn("reply in topic22", texts)
+        self.assertTrue(all(m["thread_id"] == 11 for m in result["messages"]))
+
+    async def test_missing_thread_id_is_scoped_not_global(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(1, 1, "A", "general topic", topic=0))
+        await self.store.store_message(self.record(2, 2, "B", "forum topic", topic=99))
+
+        # Missing/None thread id must not search every topic.
+        result = await self.store.retrieve(-100, None, {"mode": "recent", "scope": "group"})
+        self.assertEqual([m["text"] for m in result["messages"]], ["general topic"])
+
+        by_tool = await retrieve_group_memory_tool(
+            {"name": "retrieve_group_memory", "arguments": json.dumps({
+                "mode": "search", "query": "topic", "scope": "group",
+            })},
+            self.store,
+            -100,
+            None,
+        )
+        payload = json.loads(by_tool["content"])
+        self.assertEqual([m["text"] for m in payload["messages"]], ["general topic"])
+
+    async def test_non_forum_group_memory_still_works(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(1, 1, "A", "hello there", topic=0))
+        await self.store.store_message(self.record(2, 2, "B", "second line", topic=0))
+        recent = await self.store.retrieve(-100, 0, {"mode": "recent"})
+        self.assertEqual([m["text"] for m in recent["messages"]], ["hello there", "second line"])
+        search = await self.store.retrieve(-100, 0, {"mode": "search", "query": "hello"})
+        self.assertEqual([m["text"] for m in search["messages"]], ["hello there"])
 
 
 class GroupMemoryCommandTests(unittest.IsolatedAsyncioTestCase):

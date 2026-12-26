@@ -48,9 +48,9 @@ GROUP_MEMORY_TOOL = {
             "current Telegram group. Choose recent for broad discussion, or "
             "search for a remembered claim, person, joke, event, or reply. "
             "Do not call for greetings or unrelated standalone tasks. "
-            "Default to the current forum topic; choose group scope only when "
-            "the user clearly refers across topics. Speaker is an exact known "
-            "display name or username, not a guess."
+            "Only messages from the current group and current topic are "
+            "available. Speaker is an exact known display name or username, "
+            "not a guess."
         ),
         "parameters": {
             "type": "object",
@@ -64,7 +64,6 @@ GROUP_MEMORY_TOOL = {
                     "type": "string",
                     "description": "Optional exact participant name or username.",
                 },
-                "scope": {"type": "string", "enum": ["topic", "group"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 8},
             },
             "required": ["mode"],
@@ -412,47 +411,41 @@ class GroupMemoryStore:
         return True
 
     async def recent(self, chat_id, thread_id=0, *, scope="topic", limit=8):
+        # Scope is ignored; retrieval is always constrained to the trusted
+        # chat_id and thread_id to prevent cross-topic/cross-chat access.
         if not self.available:
             return []
         return await asyncio.to_thread(
             self._recent,
             chat_id,
             int(thread_id or 0),
-            scope,
             max(1, min(int(limit), 8)),
         )
 
-    def _recent(self, chat_id, thread_id, scope, limit):
+    def _recent(self, chat_id, thread_id, limit):
         now = time.time()
         with self._connect() as db:
             self._purge(db, chat_id, now)
-            if scope == "group":
-                rows = db.execute(
-                    "SELECT * FROM group_messages WHERE chat_id=? "
-                    "ORDER BY timestamp DESC, id DESC LIMIT ?",
-                    (chat_id, limit),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
-                    "ORDER BY timestamp DESC, id DESC LIMIT ?",
-                    (chat_id, thread_id, limit),
-                ).fetchall()
+            rows = db.execute(
+                "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                (chat_id, thread_id, limit),
+            ).fetchall()
         return [self._public_record(row) for row in reversed(rows)]
 
     async def retrieve(self, chat_id, thread_id, arguments):
         if not self.available or not await self.is_enabled(chat_id):
             return {"available": False, "messages": []}
         mode = arguments.get("mode")
-        scope = arguments.get("scope", "topic")
-        if scope not in {"topic", "group"}:
-            scope = "topic"
+        # Topic isolation is enforced from trusted Telegram context only.
+        # Model/user-provided scope arguments are intentionally ignored.
+        scope = "topic"
+        thread_id = int(thread_id or 0)
         limit = max(1, min(int(arguments.get("limit", 8)), 8))
         if mode == "recent":
             messages = await self.recent(
                 chat_id,
                 thread_id,
-                scope=scope,
                 limit=limit,
             )
             retrieval_source = "recent"
@@ -462,10 +455,9 @@ class GroupMemoryStore:
             messages, retrieval_source = await asyncio.to_thread(
                 self._search,
                 chat_id,
-                int(thread_id or 0),
+                thread_id,
                 query,
                 speaker,
-                scope,
                 limit,
             )
         else:
@@ -478,13 +470,10 @@ class GroupMemoryStore:
             "messages": messages,
         }
 
-    def _search(self, chat_id, thread_id, query, speaker, scope, limit):
+    def _search(self, chat_id, thread_id, query, speaker, limit):
         words = [word for word in _WORDS.findall(query) if word.casefold() not in _STOP_WORDS]
-        where = ["m.chat_id=?"]
-        params = [chat_id]
-        if scope != "group":
-            where.append("m.thread_id=?")
-            params.append(thread_id)
+        where = ["m.chat_id=?", "m.thread_id=?"]
+        params = [chat_id, thread_id]
         if speaker:
             exact = speaker.lstrip("@").casefold()
             where.append("(lower(m.display_name)=? OR lower(m.username)=?)")
@@ -519,11 +508,8 @@ class GroupMemoryStore:
             retrieval_source = "text_fallback" if use_fallback else "full_text"
             if not hits:
                 retrieval_source = "recent_fallback"
-                recent_where = ["chat_id=?"]
-                recent_params = [chat_id]
-                if scope != "group":
-                    recent_where.append("thread_id=?")
-                    recent_params.append(thread_id)
+                recent_where = ["chat_id=?", "thread_id=?"]
+                recent_params = [chat_id, thread_id]
                 if speaker:
                     recent_where.append("(lower(display_name)=? OR lower(username)=?)")
                     recent_params.extend((speaker.lstrip("@").casefold(),) * 2)
@@ -542,21 +528,17 @@ class GroupMemoryStore:
                     continue
                 expanded.add(row["id"])
                 if row["reply_to_message_id"] is not None:
-                    parent_query = "SELECT * FROM group_messages WHERE chat_id=? AND telegram_message_id=?"
-                    parent_params = [chat_id, row["reply_to_message_id"]]
-                    if scope != "group":
-                        parent_query += " AND thread_id=?"
-                        parent_params.append(thread_id)
-                    parent = db.execute(parent_query, parent_params).fetchone()
+                    parent = db.execute(
+                        "SELECT * FROM group_messages WHERE chat_id=? "
+                        "AND thread_id=? AND telegram_message_id=?",
+                        (chat_id, thread_id, row["reply_to_message_id"]),
+                    ).fetchone()
                     if parent:
                         rows[parent["id"]] = parent
                         pending.append((parent, depth + 1))
-                replies_query = (
-                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
-                    "AND reply_to_message_id=? ORDER BY timestamp LIMIT 4"
-                )
                 replies = db.execute(
-                    replies_query,
+                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
+                    "AND reply_to_message_id=? ORDER BY timestamp LIMIT 4",
                     (chat_id, row["thread_id"], row["telegram_message_id"]),
                 ).fetchall()
                 rows.update({item["id"]: item for item in replies})
