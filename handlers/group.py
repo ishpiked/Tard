@@ -119,123 +119,165 @@ async def _submit(context, payload, event_key, *, dedup_key=None):
 
 
 async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    change = update.my_chat_member
-    if change is None or not _is_group(change.chat):
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("group_bot_added", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
         return
-    if (_is_member(change.old_chat_member)
-            or not _is_member(change.new_chat_member)):
-        return
+    try:
+        change = update.my_chat_member
+        if change is None or not _is_group(change.chat):
+            return
+        if (_is_member(change.old_chat_member)
+                or not _is_member(change.new_chat_member)):
+            return
 
-    bot_user = getattr(change.new_chat_member, "user", None)
-    if bot_user is None or bot_user.id != getattr(context.bot, "id", None):
-        return
+        bot_user = getattr(change.new_chat_member, "user", None)
+        if bot_user is None or bot_user.id != getattr(context.bot, "id", None):
+            return
 
-    chat = change.chat
-    actor = _identity(change.from_user)
-    if actor is not None:
-        actor = {
-            "display_name": actor["display_name"],
-            "username": actor["username"],
+        chat = change.chat
+        actor = _identity(change.from_user)
+        if actor is not None:
+            actor = {
+                "display_name": actor["display_name"],
+                "username": actor["username"],
+            }
+        payload = {
+            "intent": GROUP_ARRIVAL,
+            "chat_id": chat.id,
+            "group_name": _group_title(chat),
+            "thread_id": None,
+            "added_by": actor,
+            "members": [],
+            "discussion": await _recent_discussion(context, chat.id, None),
+            "source_message": None,
         }
-    payload = {
-        "intent": GROUP_ARRIVAL,
-        "chat_id": chat.id,
-        "group_name": _group_title(chat),
-        "thread_id": None,
-        "added_by": actor,
-        "members": [],
-        "discussion": await _recent_discussion(context, chat.id, None),
-        "source_message": None,
-    }
-    await _submit(
-        context,
-        payload,
-        ("bot-membership", update.update_id),
-    )
-
-
-async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    change = update.chat_member
-    if change is None or not _is_group(change.chat):
-        return
-    if (_is_member(change.old_chat_member)
-            or not _is_member(change.new_chat_member)):
-        return
-
-    member = _identity(getattr(change.new_chat_member, "user", None))
-    if (member is None or getattr(change.new_chat_member.user, "is_bot", False)
-            or member["user_id"] == getattr(context.bot, "id", None)):
-        return
-
-    chat = change.chat
-    payload = {
-        "intent": MEMBER_ARRIVAL,
-        "chat_id": chat.id,
-        "group_name": _group_title(chat),
-        "thread_id": None,
-        "added_by": None,
-        "members": [member],
-        "discussion": await _recent_discussion(context, chat.id, None),
-        "source_message": None,
-    }
-    event_key = ("member-status", update.update_id, member["user_id"])
-    dedup_key = ("member", member["user_id"])
-    queue = context.application.bot_data.get("group_event_queue")
-    if queue is not None:
-        # The corresponding service message carries the actual forum topic.
-        # Give it a moment to arrive before using this topicless fallback.
-        queue.defer(
-            lambda: _submit(
-                context,
-                payload,
-                event_key,
-                dedup_key=dedup_key,
-            ),
-            delay_seconds=MEMBER_STATUS_FALLBACK_SECONDS,
-        )
-    else:
         await _submit(
             context,
             payload,
-            event_key,
-            dedup_key=dedup_key,
+            ("bot-membership", update.update_id),
         )
+    except BaseException:
+        if claim is not None:
+            claim.release()
+        raise
+    else:
+        if claim is not None:
+            claim.commit()
 
 
-async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    chat = update.effective_chat
-    if message is None or chat is None or not _is_group(chat):
+async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("group_member_status", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
         return
+    try:
+        change = update.chat_member
+        if change is None or not _is_group(change.chat):
+            return
+        if (_is_member(change.old_chat_member)
+                or not _is_member(change.new_chat_member)):
+            return
 
-    discussion = await _recent_discussion(
-        context,
-        chat.id,
-        getattr(message, "message_thread_id", None),
-    )
-    for user in getattr(message, "new_chat_members", ()) or ():
-        member = _identity(user)
-        if (member is None or getattr(user, "is_bot", False)
+        member = _identity(getattr(change.new_chat_member, "user", None))
+        if (member is None or getattr(change.new_chat_member.user, "is_bot", False)
                 or member["user_id"] == getattr(context.bot, "id", None)):
-            continue
+            return
 
-        thread_id = getattr(message, "message_thread_id", None)
+        chat = change.chat
         payload = {
             "intent": MEMBER_ARRIVAL,
             "chat_id": chat.id,
             "group_name": _group_title(chat),
-            "thread_id": thread_id,
+            "thread_id": None,
             "added_by": None,
             "members": [member],
-            "discussion": discussion,
-            "source_message": message,
+            "discussion": await _recent_discussion(context, chat.id, None),
+            "source_message": None,
         }
-        await _submit(
+        event_key = ("member-status", update.update_id, member["user_id"])
+        dedup_key = ("member", member["user_id"])
+        queue = context.application.bot_data.get("group_event_queue")
+        if queue is not None:
+            # The corresponding service message carries the actual forum topic.
+            # Give it a moment to arrive before using this topicless fallback.
+            queue.defer(
+                lambda: _submit(
+                    context,
+                    payload,
+                    event_key,
+                    dedup_key=dedup_key,
+                ),
+                delay_seconds=MEMBER_STATUS_FALLBACK_SECONDS,
+            )
+        else:
+            await _submit(
+                context,
+                payload,
+                event_key,
+                dedup_key=dedup_key,
+            )
+    except BaseException:
+        if claim is not None:
+            claim.release()
+        raise
+    else:
+        if claim is not None:
+            claim.commit()
+
+
+async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("group_new_members", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
+        return
+    try:
+        message = update.effective_message
+        chat = update.effective_chat
+        if message is None or chat is None or not _is_group(chat):
+            return
+
+        discussion = await _recent_discussion(
             context,
-            payload,
-            ("member-message", message.message_id, member["user_id"]),
-            dedup_key=("member", member["user_id"]),
+            chat.id,
+            getattr(message, "message_thread_id", None),
         )
+        for user in getattr(message, "new_chat_members", ()) or ():
+            member = _identity(user)
+            if (member is None or getattr(user, "is_bot", False)
+                    or member["user_id"] == getattr(context.bot, "id", None)):
+                continue
+
+            thread_id = getattr(message, "message_thread_id", None)
+            payload = {
+                "intent": MEMBER_ARRIVAL,
+                "chat_id": chat.id,
+                "group_name": _group_title(chat),
+                "thread_id": thread_id,
+                "added_by": None,
+                "members": [member],
+                "discussion": discussion,
+                "source_message": message,
+            }
+            await _submit(
+                context,
+                payload,
+                ("member-message", message.message_id, member["user_id"]),
+                dedup_key=("member", member["user_id"]),
+            )
+    except BaseException:
+        if claim is not None:
+            claim.release()
+        raise
+    else:
+        if claim is not None:
+            claim.commit()
 
 
 def _member_tokens(answer, members):

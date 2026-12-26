@@ -31,6 +31,7 @@ from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
 from services.budget import RequestBudgets
+from services.dedupe import UpdateDedupe
 from services.model import create_client
 from services.queue import UserRequestQueue
 from services.events import GroupEventQueue
@@ -145,6 +146,7 @@ async def _initialize(application):
         application.bot_data["user_request_queue"],
     )
     application.bot_data["request_budgets"] = RequestBudgets()
+    application.bot_data["update_dedupe"] = UpdateDedupe()
     group_memory_store = GroupMemoryStore()
     try:
         fts_available = await group_memory_store.initialize()

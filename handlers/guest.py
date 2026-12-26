@@ -359,104 +359,174 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Received guest update without a guest query identifier.")
         return
 
-    received_at = time.perf_counter()
-
-    if (
-        guest_message.text
-        and re.match(
-            r"^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)",
-            guest_message.text,
-        )
-    ):
-        request_text = (
-            "Write only a brief, casual greeting. Do not mention commands, "
-            "handlers, features, or how the bot works."
-        )
-    else:
-        request_text = guest_request_text(guest_message)
-
-    if not request_text.strip() and request_image(guest_message):
-        request_text = "(The latest message only mentions the bot.)"
-    if not request_text.strip() and not any(reply_context(guest_message).values()):
-        logger.warning("Guest update did not contain usable text.")
-        await answer_guest_query(
-            update,
-            context,
-            "I could not read a text message to answer.",
-        )
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("guest", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
         return
 
-    edit_stream = None
-    edit_task = None
+    received_at = time.perf_counter()
+    owned = True
+    try:
+        if (
+            guest_message.text
+            and re.match(
+                r"^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)",
+                guest_message.text,
+            )
+        ):
+            request_text = (
+                "Write only a brief, casual greeting. Do not mention commands, "
+                "handlers, features, or how the bot works."
+            )
+        else:
+            request_text = guest_request_text(guest_message)
 
-    if GUEST_STREAM_EDIT_ENABLED:
-        try:
-            logger.info("Guest placeholder send (elapsed_ms=%.1f).",
-                        (time.perf_counter() - received_at) * 1000)
-            sent_guest = await answer_guest_query(
+        if not request_text.strip() and request_image(guest_message):
+            request_text = "(The latest message only mentions the bot.)"
+        if not request_text.strip() and not any(reply_context(guest_message).values()):
+            logger.warning("Guest update did not contain usable text.")
+            try:
+                await answer_guest_query(
+                    update,
+                    context,
+                    "I could not read a text message to answer.",
+                )
+            except Exception:
+                if claim is not None:
+                    claim.release()
+                    owned = False
+                return
+            return
+
+        edit_stream = None
+        edit_task = None
+
+        if GUEST_STREAM_EDIT_ENABLED:
+            try:
+                logger.info("Guest placeholder send (elapsed_ms=%.1f).",
+                            (time.perf_counter() - received_at) * 1000)
+                sent_guest = await answer_guest_query(
+                    update,
+                    context,
+                    "Thinking...",
+                    plain=True,
+                )
+            except BadRequest:
+                # Telegram explicitly rejected the placeholder. The query was unused.
+                logger.warning("Guest placeholder rejected. Trying final delivery only.")
+            except Exception as error:
+                logger.warning(
+                    "Guest placeholder unconfirmed (reason=%s, cause=%s).",
+                    type(error).__name__, type(error.__cause__).__name__,
+                )
+                if claim is not None:
+                    claim.release()
+                    owned = False
+                return
+            else:
+                inline_id = getattr(sent_guest, "inline_message_id", None)
+                if not inline_id:
+                    logger.error("Guest reply acknowledged without an editable ID.")
+                    if claim is not None:
+                        claim.release()
+                        owned = False
+                    return
+                edit_stream = GuestEditStream(context.bot, inline_id)
+                edit_task = asyncio.create_task(edit_stream.run())
+
+        async def stop_edit_stream():
+            if edit_task and not edit_task.done():
+                edit_task.cancel()
+                await asyncio.gather(edit_task, return_exceptions=True)
+
+        async def run_generation():
+            try:
+                await _generate_guest(update, context, request_text, edit_stream, edit_task)
+            finally:
+                await stop_edit_stream()
+
+        # Guest queries must be acknowledged before they wait in the per-user queue.
+        # Without an editable placeholder, answer the still-open query immediately.
+        request_queue = context.application.bot_data.get("user_request_queue")
+        user_id = getattr(getattr(update, "effective_user", None), "id", None)
+        if request_queue is not None and user_id is not None:
+            if edit_stream is not None:
+                async def _queued_generation():
+                    try:
+                        await run_generation()
+                    except BaseException:
+                        if claim is not None:
+                            claim.release()
+                        raise
+                    else:
+                        if claim is not None:
+                            claim.commit()
+
+                async def _cancel_generation():
+                    try:
+                        await stop_edit_stream()
+                    finally:
+                        if claim is not None:
+                            claim.release()
+
+                queued = await request_queue.submit(
+                    user_id,
+                    _queued_generation,
+                    on_cancel=_cancel_generation,
+                )
+                if queued:
+                    owned = False
+                    return
+                if claim is not None:
+                    claim.commit()
+                    owned = False
+                await edit_stream.finish(
+                    "I'm busy right now. Please try again in a moment."
+                )
+                await edit_task
+                return
+
+            async def _queued_generation_plain():
+                try:
+                    await run_generation()
+                except BaseException:
+                    if claim is not None:
+                        claim.release()
+                    raise
+                else:
+                    if claim is not None:
+                        claim.commit()
+
+            async def _cancel_plain():
+                if claim is not None:
+                    claim.release()
+
+            queued = await request_queue.submit(user_id, _queued_generation_plain, on_cancel=_cancel_plain)
+            if queued:
+                owned = False
+                return
+            if claim is not None:
+                claim.commit()
+                owned = False
+            await answer_guest_query(
                 update,
                 context,
-                "Thinking...",
+                "I'm busy right now. Please try again in a moment.",
                 plain=True,
             )
-        except BadRequest:
-            # Telegram explicitly rejected the placeholder. The query was unused.
-            logger.warning("Guest placeholder rejected. Trying final delivery only.")
-        except Exception as error:
-            logger.warning(
-                "Guest placeholder unconfirmed (reason=%s, cause=%s).",
-                type(error).__name__, type(error.__cause__).__name__,
-            )
             return
-        else:
-            inline_id = getattr(sent_guest, "inline_message_id", None)
-            if not inline_id:
-                logger.error("Guest reply acknowledged without an editable ID.")
-                return
-            edit_stream = GuestEditStream(context.bot, inline_id)
-            edit_task = asyncio.create_task(edit_stream.run())
 
-    async def stop_edit_stream():
-        if edit_task and not edit_task.done():
-            edit_task.cancel()
-            await asyncio.gather(edit_task, return_exceptions=True)
-
-    async def run_generation():
-        try:
-            await _generate_guest(update, context, request_text, edit_stream, edit_task)
-        finally:
-            await stop_edit_stream()
-
-    # Guest queries must be acknowledged before they wait in the per-user queue.
-    # Without an editable placeholder, answer the still-open query immediately.
-    request_queue = context.application.bot_data.get("user_request_queue")
-    user_id = getattr(getattr(update, "effective_user", None), "id", None)
-    if request_queue is not None and user_id is not None:
-        if edit_stream is not None:
-            queued = await request_queue.submit(
-                user_id,
-                run_generation,
-                on_cancel=stop_edit_stream,
-            )
-            if queued:
-                return
-            await edit_stream.finish(
-                "I'm busy right now. Please try again in a moment."
-            )
-            await edit_task
-            return
-        queued = await request_queue.submit(user_id, run_generation)
-        if queued:
-            return
-        await answer_guest_query(
-            update,
-            context,
-            "I'm busy right now. Please try again in a moment.",
-            plain=True,
-        )
-        return
-
-    await run_generation()
+        await run_generation()
+    except BaseException:
+        if owned and claim is not None:
+            claim.release()
+            owned = False
+        raise
+    finally:
+        if owned and claim is not None:
+            claim.commit()
 
 
 async def _generate_guest(update, context, request_text, edit_stream, edit_task):

@@ -52,97 +52,111 @@ def _clear_in_memory_context(context, chat_id):
 
 
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    message = update.effective_message
-    store = context.application.bot_data.get("group_memory_store")
-    if chat is None or not _group_chat(chat):
-        await message.reply_text("Group memory controls are available inside a group.")
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("memory", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
         return
-    if store is None or not store.available:
-        await message.reply_text("Group memory storage is unavailable right now.")
-        return
-
-    action = context.args[0].casefold() if context.args else "status"
-    if action in {"on", "enable", "enabled"}:
-        if not await _is_admin(update, context):
-            await message.reply_text("Only a group admin can change memory settings.")
-            return
-        try:
-            was_enabled = await store.is_enabled(chat.id)
-            await store.set_enabled(
-                chat.id,
-                True,
-                update.effective_user.id,
-                start_after_message_id=getattr(message, "message_id", None),
-            )
-        except Exception as error:
-            logger.warning("Group memory command failed (%s).", type(error).__name__)
-            await message.reply_text("Group memory storage is unavailable right now.")
-            return
-        if was_enabled:
-            await message.reply_text("Group memory is already on.")
-        else:
-            await message.reply_text(
-                "Group memory is on. From now on, messages Telegram delivers to me "
-                "in this group may be saved for up to "
-                f"{GROUP_MEMORY_RETENTION_DAYS} days, with a limit of "
-                f"{GROUP_MEMORY_MAX_MESSAGES} messages. I will retrieve them only "
-                "when earlier group context helps answer a request. Nothing from "
-                "before now is imported. Use /memory off to pause collection or "
-                "/memory clear to erase saved group context."
-            )
-        return
-
-    if action in {"off", "disable", "disabled"}:
-        if not await _is_admin(update, context):
-            await message.reply_text("Only a group admin can change memory settings.")
-            return
-        try:
-            await store.set_enabled(chat.id, False, update.effective_user.id)
-        except Exception as error:
-            logger.warning("Group memory command failed (%s).", type(error).__name__)
-            await message.reply_text("Group memory storage is unavailable right now.")
-            return
-        await message.reply_text(
-            "Group memory collection is paused. Existing saved messages remain "
-            "until retention expires; /memory clear erases them now."
-        )
-        return
-
-    if action == "clear":
-        if not await _is_admin(update, context):
-            await message.reply_text("Only a group admin can clear group memory.")
-            return
-        try:
-            await store.clear(chat.id)
-        except Exception as error:
-            logger.warning("Group memory command failed (%s).", type(error).__name__)
-            await message.reply_text("Group memory storage is unavailable right now.")
-            return
-        _clear_in_memory_context(context, chat.id)
-        await message.reply_text(
-            "Saved group messages and Tard's group conversation context are cleared. "
-            "The current on/off setting is unchanged."
-        )
-        return
-
-    if action not in {"status", "help"}:
-        await message.reply_text("Use /memory, /memory on, /memory off, or /memory clear.")
-        return
-
     try:
-        status = await store.status(chat.id)
-    except Exception as error:
-        logger.warning("Group memory command failed (%s).", type(error).__name__)
-        await message.reply_text("Group memory storage is unavailable right now.")
-        return
-    state = "on" if status["enabled"] else "off"
-    await message.reply_text(
-        f"Group memory is {state}. It stores only messages Telegram delivers to me, "
-        f"for up to {GROUP_MEMORY_RETENTION_DAYS} days and {GROUP_MEMORY_MAX_MESSAGES} "
-        "messages. Admins can use /memory on, /memory off, and /memory clear. "
-        "Telegram privacy settings can limit which group messages I receive."
-    )
+        chat = update.effective_chat
+        message = update.effective_message
+        store = context.application.bot_data.get("group_memory_store")
+        if chat is None or not _group_chat(chat):
+            await message.reply_text("Group memory controls are available inside a group.")
+            return
+        if store is None or not store.available:
+            await message.reply_text("Group memory storage is unavailable right now.")
+            return
+
+        action = context.args[0].casefold() if context.args else "status"
+        if action in {"on", "enable", "enabled"}:
+            if not await _is_admin(update, context):
+                await message.reply_text("Only a group admin can change memory settings.")
+                return
+            try:
+                was_enabled = await store.is_enabled(chat.id)
+                await store.set_enabled(
+                    chat.id,
+                    True,
+                    update.effective_user.id,
+                    start_after_message_id=getattr(message, "message_id", None),
+                )
+            except Exception as error:
+                logger.warning("Group memory command failed (%s).", type(error).__name__)
+                await message.reply_text("Group memory storage is unavailable right now.")
+                return
+            if was_enabled:
+                await message.reply_text("Group memory is already on.")
+            else:
+                await message.reply_text(
+                    "Group memory is on. From now on, messages Telegram delivers to me "
+                    "in this group may be saved for up to "
+                    f"{GROUP_MEMORY_RETENTION_DAYS} days, with a limit of "
+                    f"{GROUP_MEMORY_MAX_MESSAGES} messages. I will retrieve them only "
+                    "when earlier group context helps answer a request. Nothing from "
+                    "before now is imported. Use /memory off to pause collection or "
+                    "/memory clear to erase saved group context."
+                )
+            return
+
+        if action in {"off", "disable", "disabled"}:
+            if not await _is_admin(update, context):
+                await message.reply_text("Only a group admin can change memory settings.")
+                return
+            try:
+                await store.set_enabled(chat.id, False, update.effective_user.id)
+            except Exception as error:
+                logger.warning("Group memory command failed (%s).", type(error).__name__)
+                await message.reply_text("Group memory storage is unavailable right now.")
+                return
+            await message.reply_text(
+                "Group memory collection is paused. Existing saved messages remain "
+                "until retention expires; /memory clear erases them now."
+            )
+            return
+
+        if action == "clear":
+            if not await _is_admin(update, context):
+                await message.reply_text("Only a group admin can clear group memory.")
+                return
+            try:
+                await store.clear(chat.id)
+            except Exception as error:
+                logger.warning("Group memory command failed (%s).", type(error).__name__)
+                await message.reply_text("Group memory storage is unavailable right now.")
+                return
+            _clear_in_memory_context(context, chat.id)
+            await message.reply_text(
+                "Saved group messages and Tard's group conversation context are cleared. "
+                "The current on/off setting is unchanged."
+            )
+            return
+
+        if action not in {"status", "help"}:
+            await message.reply_text("Use /memory, /memory on, /memory off, or /memory clear.")
+            return
+
+        try:
+            status = await store.status(chat.id)
+        except Exception as error:
+            logger.warning("Group memory command failed (%s).", type(error).__name__)
+            await message.reply_text("Group memory storage is unavailable right now.")
+            return
+        state = "on" if status["enabled"] else "off"
+        await message.reply_text(
+            f"Group memory is {state}. It stores only messages Telegram delivers to me, "
+            f"for up to {GROUP_MEMORY_RETENTION_DAYS} days and {GROUP_MEMORY_MAX_MESSAGES} "
+            "messages. Admins can use /memory on, /memory off, and /memory clear. "
+            "Telegram privacy settings can limit which group messages I receive."
+        )
+    except BaseException:
+        if claim is not None:
+            claim.release()
+        raise
+    else:
+        if claim is not None:
+            claim.commit()
 
 
 async def ingest_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -150,14 +164,22 @@ async def ingest_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     message = update.message or update.edited_message
     if message is None or not _group_chat(message.chat):
         return
-    is_edited = update.edited_message is not None
-    if is_edited:
-        remember_group_activity(update, context)
 
-    store = context.application.bot_data.get("group_memory_store")
-    if store is None or not store.available:
+    bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    dedupe = bot_data.get("update_dedupe")
+    update_id = getattr(update, "update_id", None)
+    claim = dedupe.claim(("group_memory_ingest", update_id)) if dedupe is not None and update_id is not None else None
+    if dedupe is not None and update_id is not None and claim is None:
         return
+
+    is_edited = update.edited_message is not None
     try:
+        if is_edited:
+            remember_group_activity(update, context)
+
+        store = context.application.bot_data.get("group_memory_store")
+        if store is None or not store.available:
+            return
         if not await store.is_enabled(message.chat.id):
             return
 
@@ -184,4 +206,14 @@ async def ingest_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         record["ingested_at"] = time.time()
         await store.store_message(record)
     except Exception as error:
+        if claim is not None:
+            claim.release()
         logger.warning("Group message ingestion failed (%s).", type(error).__name__)
+        return
+    except BaseException:
+        if claim is not None:
+            claim.release()
+        raise
+    else:
+        if claim is not None:
+            claim.commit()
