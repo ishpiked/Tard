@@ -93,12 +93,28 @@ class GroupMemoryStore:
         self.available = False
         self.fts_available = False
         self._enabled_cache = {}
+        self._chat_state = {}
 
     def _connect(self):
         connection = sqlite3.connect(self.path, timeout=5)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=5000")
         return connection
+
+    def _chat_state_for(self, chat_id):
+        state = self._chat_state.get(chat_id)
+        if state is None:
+            state = {"generation": 0, "lock": asyncio.Lock()}
+            self._chat_state[chat_id] = state
+        return state
+
+    def _generation(self, chat_id):
+        return self._chat_state_for(chat_id)["generation"]
+
+    def _bump_generation(self, chat_id):
+        state = self._chat_state_for(chat_id)
+        state["generation"] += 1
+        return state["generation"]
 
     async def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -302,7 +318,16 @@ class GroupMemoryStore:
     async def clear(self, chat_id):
         if not self.available:
             raise RuntimeError("Group memory storage is unavailable.")
-        await asyncio.to_thread(self._clear, chat_id)
+        state = self._chat_state_for(chat_id)
+        async with state["lock"]:
+            previous = state["generation"]
+            state["generation"] = previous + 1
+            try:
+                await asyncio.to_thread(self._clear, chat_id)
+            except BaseException:
+                # No successful clear committed; restore generation.
+                state["generation"] = previous
+                raise
 
     def _clear(self, chat_id):
         with self._connect() as db:
@@ -323,7 +348,14 @@ class GroupMemoryStore:
     async def store_message(self, record):
         if not self.available:
             return False
-        return await asyncio.to_thread(self._store_message, record)
+        chat_id = record.get("chat_id")
+        state = self._chat_state_for(chat_id)
+        submitted_generation = state["generation"]
+        async with state["lock"]:
+            # A write that crossed a clear boundary must not be reinserted.
+            if submitted_generation != state["generation"]:
+                return False
+            return await asyncio.to_thread(self._store_message, record)
 
     def _store_message(self, record):
         chat_id = record["chat_id"]
@@ -436,6 +468,7 @@ class GroupMemoryStore:
     async def retrieve(self, chat_id, thread_id, arguments):
         if not self.available or not await self.is_enabled(chat_id):
             return {"available": False, "messages": []}
+        generation = self._generation(chat_id)
         mode = arguments.get("mode")
         # Topic isolation is enforced from trusted Telegram context only.
         # Model/user-provided scope arguments are intentionally ignored.
@@ -463,6 +496,14 @@ class GroupMemoryStore:
         else:
             messages = []
             retrieval_source = "none"
+        if generation != self._generation(chat_id):
+            logger.info("Group memory retrieval discarded due to concurrent clear.")
+            return {
+                "available": False,
+                "messages": [],
+                "scope": scope,
+                "stale": True,
+            }
         return {
             "available": True,
             "scope": scope,
@@ -688,9 +729,17 @@ async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id):
         return {"content": '{"available": false, "messages": []}'}
     if not isinstance(arguments, dict):
         return {"content": '{"available": false, "messages": []}'}
+    generation = store._generation(chat_id) if store is not None else None
     try:
         result = await store.retrieve(chat_id, thread_id, arguments)
     except Exception as error:
         logger.warning("Group memory retrieval failed (%s).", type(error).__name__)
         result = {"available": False, "messages": []}
+    # Final guard: never hand stale pre-clear memory to the model.
+    if (
+        generation is not None
+        and store is not None
+        and store._generation(chat_id) != generation
+    ):
+        result = {"available": False, "messages": [], "scope": "topic", "stale": True}
     return {"content": json.dumps(result, ensure_ascii=False)}

@@ -2,6 +2,7 @@ import asyncio
 import json
 import json
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -500,6 +501,167 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["text"] for m in recent["messages"]], ["hello there", "second line"])
         search = await self.store.retrieve(-100, 0, {"mode": "search", "query": "hello"})
         self.assertEqual([m["text"] for m in search["messages"]], ["hello there"])
+
+    async def test_retrieval_racing_with_clear_does_not_return_stale_rows(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(1, 1, "A", "sensitive topic memory", topic=7))
+
+        original = self.store._recent
+        started = threading.Event()
+        release = threading.Event()
+
+        def paused_recent(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            started.set()
+            release.wait(timeout=5)
+            return rows
+
+        self.store._recent = paused_recent
+        task = asyncio.create_task(
+            self.store.retrieve(-100, 7, {"mode": "recent"})
+        )
+        await asyncio.to_thread(started.wait, 5)
+        clear_task = asyncio.create_task(self.store.clear(-100))
+        # Let clear bump generation and wait on the per-chat lock while retrieve is in flight.
+        await asyncio.sleep(0)
+        release.set()
+        result = await task
+        await clear_task
+
+        self.assertEqual(result["messages"], [])
+        self.assertFalse(result.get("available", True))
+
+    async def test_tool_handler_rechecks_generation_before_returning_memory(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(1, 1, "A", "sensitive topic memory", topic=7))
+
+        original = self.store._recent
+        started = threading.Event()
+        release = threading.Event()
+
+        def paused_recent(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            started.set()
+            release.wait(timeout=5)
+            return rows
+
+        self.store._recent = paused_recent
+        task = asyncio.create_task(
+            retrieve_group_memory_tool(
+                {"name": "retrieve_group_memory", "arguments": json.dumps({"mode": "recent"})},
+                self.store,
+                -100,
+                7,
+            )
+        )
+        await asyncio.to_thread(started.wait, 5)
+        clear_task = asyncio.create_task(self.store.clear(-100))
+        await asyncio.sleep(0)
+        release.set()
+        response = await task
+        await clear_task
+        payload = json.loads(response["content"])
+        self.assertEqual(payload["messages"], [])
+
+    async def test_write_submitted_before_clear_is_not_reinserted(self):
+        await self.store.set_enabled(-100, True, 7)
+
+        original = self.store._store_message
+        started = threading.Event()
+        release = threading.Event()
+
+        def paused_store(record):
+            # Pause before touching DB to simulate an in-flight write.
+            started.set()
+            release.wait(timeout=5)
+            return original(record)
+
+        self.store._store_message = paused_store
+        write_task = asyncio.create_task(
+            self.store.store_message(self.record(99, 9, "Zed", "pre-clear message", topic=7))
+        )
+        await asyncio.to_thread(started.wait, 5)
+
+        clear_task = asyncio.create_task(self.store.clear(-100))
+        await asyncio.sleep(0)
+        release.set()
+        write_result = await write_task
+        await clear_task
+
+        # The write either was dropped due to clear boundary or was removed by clear;
+        # it must not remain after clear.
+        self.assertIn(write_result, (True, False))
+        self.assertEqual(await self.store.recent(-100, 7), [])
+
+        # Legitimate post-clear message is stored.
+        self.assertTrue(await self.store.store_message(
+            self.record(100, 9, "Zed", "post-clear message", topic=7)
+        ))
+        self.assertEqual([m["text"] for m in await self.store.recent(-100, 7)], ["post-clear message"])
+
+    async def test_write_waiting_during_clear_is_dropped_then_post_clear_write_succeeds(self):
+        await self.store.set_enabled(-100, True, 7)
+
+        original_clear = self.store._clear
+        clear_started = threading.Event()
+        release_clear = threading.Event()
+
+        def paused_clear(chat_id):
+            clear_started.set()
+            release_clear.wait(timeout=5)
+            return original_clear(chat_id)
+
+        self.store._clear = paused_clear
+        clear_task = asyncio.create_task(self.store.clear(-100))
+        await asyncio.to_thread(clear_started.wait, 5)
+
+        # Submitted while clear is in progress; should not be reinserted after clear.
+        pending_write = asyncio.create_task(
+            self.store.store_message(self.record(1, 1, "A", "during-clear", topic=7))
+        )
+        await asyncio.sleep(0)
+        release_clear.set()
+        await clear_task
+        self.assertFalse(await pending_write)
+
+        self.assertTrue(await self.store.store_message(
+            self.record(2, 1, "A", "after-clear", topic=7)
+        ))
+        self.assertEqual([m["text"] for m in await self.store.recent(-100, 7)], ["after-clear"])
+
+    async def test_concurrent_clears_leave_state_consistent(self):
+        await self.store.set_enabled(-100, True, 7)
+        await self.store.store_message(self.record(1, 1, "A", "one", topic=7))
+
+        original_clear = self.store._clear
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        lock = threading.Lock()
+
+        def paused_clear(chat_id):
+            nonlocal calls
+            with lock:
+                calls += 1
+                should_pause = calls == 1
+            if should_pause:
+                started.set()
+                release.wait(timeout=5)
+            return original_clear(chat_id)
+
+        self.store._clear = paused_clear
+        first = asyncio.create_task(self.store.clear(-100))
+        await asyncio.to_thread(started.wait, 5)
+        second = asyncio.create_task(self.store.clear(-100))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+
+        self.assertTrue(await self.store.is_enabled(-100))
+        self.assertEqual(await self.store.recent(-100, 7), [])
+        # Post-clear storage still works.
+        self.assertTrue(await self.store.store_message(self.record(2, 2, "B", "fresh", topic=7)))
+        self.assertEqual([m["text"] for m in await self.store.recent(-100, 7)], ["fresh"])
 
 
 class GroupMemoryCommandTests(unittest.IsolatedAsyncioTestCase):
