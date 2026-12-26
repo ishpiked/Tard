@@ -30,6 +30,7 @@ from handlers.start import start
 from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
+from services.budget import RequestBudgets
 from services.model import create_client
 from services.queue import UserRequestQueue
 from services.events import GroupEventQueue
@@ -143,6 +144,7 @@ async def _initialize(application):
     application.bot_data["group_event_queue"] = GroupEventQueue(
         application.bot_data["user_request_queue"],
     )
+    application.bot_data["request_budgets"] = RequestBudgets()
     group_memory_store = GroupMemoryStore()
     try:
         fts_available = await group_memory_store.initialize()

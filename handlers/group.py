@@ -10,6 +10,7 @@ from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
+from services.budget import BUDGET_EXCEEDED_MESSAGE, InputBudgetExceeded
 from services.formatting import format_answer
 from services.intent import GROUP_ARRIVAL, MEMBER_ARRIVAL
 from services.group_memory import store_assistant_reply
@@ -343,11 +344,21 @@ async def generate_group_event_response(events, context):
             + json.dumps(metadata, ensure_ascii=False),
         },
     ]
+    budgets = context.application.bot_data.get("request_budgets")
+    if budgets is not None and not budgets.allow(
+        chat_id=event.get("chat_id"),
+    ):
+        logger.info("Group event skipped due to request budget.")
+        return
+
     try:
         answer = await generate_answer(
             messages,
             context.application.bot_data["model_client"],
         )
+    except InputBudgetExceeded:
+        logger.info("Group event skipped due to input budget.")
+        return
     except Exception as error:
         log_generation_error(error)
         logger.warning("Group event response could not be generated.")

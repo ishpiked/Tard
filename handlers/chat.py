@@ -9,6 +9,13 @@ from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
 from services.addressing import is_addressed
+from services.budget import (
+    BUDGET_EXCEEDED_MESSAGE,
+    INPUT_TOO_LARGE_MESSAGE,
+    InputBudgetExceeded,
+    check_input_budget,
+    input_too_large,
+)
 from services.conversation import (
     conversation_version,
     conversation_history,
@@ -139,6 +146,16 @@ async def chat(
 
     current_text = update.effective_message.text or update.effective_message.caption or ""
     chat_started = _received_at
+    if input_too_large(current_text):
+        await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
+        return
+    budgets = context.application.bot_data.get("request_budgets")
+    if budgets is not None and not budgets.allow(
+        user_id=getattr(update.effective_user, "id", None),
+        chat_id=getattr(update.effective_chat, "id", None),
+    ):
+        await update.effective_message.reply_text(BUDGET_EXCEEDED_MESSAGE)
+        return
     lock = conversation_lock(context, update, per_user=True)
     async with lock:
         previous = pending_image(update, context, scope_key(update), current_text)
@@ -221,6 +238,10 @@ async def chat(
                 or (update.effective_chat.type == ChatType.PRIVATE
                     and photo_followup(intent_text, prior_messages))
             )
+            allowed_input, _ = check_input_budget(messages)
+            if not allowed_input:
+                await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
+                return
             search_request = None
             if not photo_needed and (not media or explicit_lookup(intent_text)):
                 search_request = build_search_request(intent_text, lookup_history(history, update, context))
@@ -372,6 +393,9 @@ async def chat(
                 if preview_task is not None:
                     preview_task.cancel()
                     preview_task.add_done_callback(_observe_background_task)
+        except InputBudgetExceeded:
+            await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
+            return
         except ImageUnavailable as error:
             await update.effective_message.reply_text(str(error))
             return

@@ -28,6 +28,7 @@ from config.settings import (
     TEMPERATURE,
     TOP_P,
 )
+from services.budget import InputBudgetExceeded, check_input_budget
 from services.profile import PROFILE_PHOTO_TOOL
 
 logger = logging.getLogger(__name__)
@@ -509,6 +510,9 @@ async def generate_answer(
     on_text_delta=None,
     on_text_reset=None,
 ):
+    allowed, _ = check_input_budget(messages)
+    if not allowed:
+        raise InputBudgetExceeded("Input budget exceeded.")
     pipeline_started = time.perf_counter()
     has_image = any(
         isinstance(message.get("content"), list)
@@ -604,6 +608,9 @@ async def generate_answer(
             })
 
     followup_messages.extend(image_messages)
+    allowed, _ = check_input_budget(followup_messages)
+    if not allowed:
+        raise InputBudgetExceeded("Input budget exceeded.")
     result = await _run_attempts(
         followup_messages,
         client,

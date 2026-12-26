@@ -6,6 +6,7 @@ from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
 from services.addressing import is_addressed
+from services.budget import BUDGET_EXCEEDED_MESSAGE, INPUT_TOO_LARGE_MESSAGE, InputBudgetExceeded
 from services.messaging import send_answer
 from services.model import generate_answer, log_generation_error
 from services.user import user_message
@@ -27,6 +28,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
                     "I'm busy right now. Please try again in a moment."
                 )
             return
+
+    budgets = context.application.bot_data.get("request_budgets")
+    if budgets is not None and not budgets.allow(
+        user_id=getattr(update.effective_user, "id", None),
+        chat_id=getattr(update.effective_chat, "id", None),
+    ):
+        await update.message.reply_text(BUDGET_EXCEEDED_MESSAGE)
+        return
 
     try:
         _, message_context = await asyncio.gather(
@@ -55,6 +64,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
             return
 
         await send_answer(update.message, answer, context.bot)
+    except InputBudgetExceeded:
+        await update.message.reply_text(INPUT_TOO_LARGE_MESSAGE)
     except Exception as error:
         log_generation_error(error)
         await update.message.reply_text("Something went wrong. Try again.")

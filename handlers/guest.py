@@ -15,6 +15,13 @@ from config.settings import (
     GUEST_STREAM_EDIT_ENABLED,
     SYSTEM_PROMPT,
 )
+from services.budget import (
+    BUDGET_EXCEEDED_MESSAGE,
+    INPUT_TOO_LARGE_MESSAGE,
+    InputBudgetExceeded,
+    check_input_budget,
+    input_too_large,
+)
 from services.conversation import (
     latest_request_text,
     reply_context,
@@ -453,6 +460,26 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _generate_guest(update, context, request_text, edit_stream, edit_task):
+    if input_too_large(request_text):
+        answer = INPUT_TOO_LARGE_MESSAGE
+        if edit_stream is not None:
+            await edit_stream.finish(answer)
+            await edit_task
+        else:
+            await answer_guest_query(update, context, answer, plain=True)
+        return
+    budgets = context.application.bot_data.get("request_budgets")
+    if budgets is not None and not budgets.allow(
+        user_id=getattr(update.effective_user, "id", None),
+        chat_id=getattr(update.effective_chat, "id", None),
+    ):
+        if edit_stream is not None:
+            await edit_stream.finish(BUDGET_EXCEEDED_MESSAGE)
+            await edit_task
+        else:
+            await answer_guest_query(update, context, BUDGET_EXCEEDED_MESSAGE, plain=True)
+        return
+
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
     media = request_image(guest)
@@ -533,6 +560,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             )
         if search_outcome is not None and search_outcome.status == "ok":
             answer = resolve_search_citations(answer, search_outcome)
+    except InputBudgetExceeded:
+        answer = INPUT_TOO_LARGE_MESSAGE
     except ImageUnavailable as error:
         answer = str(error)
     except Exception as error:
