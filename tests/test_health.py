@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import os
 import signal
 import unittest
@@ -24,6 +24,24 @@ async def _request_health(port):
     headers, body = response.split(b"\r\n\r\n", 1)
     status = int(headers.split(b"\r\n", 1)[0].split()[1])
     return status, headers, body
+
+
+async def _raw_exchange(port, payload, read_response=True):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(payload)
+    await writer.drain()
+    data = b""
+    if read_response:
+        try:
+            data = await asyncio.wait_for(reader.read(), timeout=1)
+        except Exception:
+            data = b""
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:
+        pass
+    return data
 
 
 class HealthTests(unittest.TestCase):
@@ -108,3 +126,146 @@ class HealthTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PORT must be an integer"):
                 _port_from_environment()
             self.assertTrue(_is_render_environment())
+
+
+class HealthServerSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.application = SimpleNamespace(
+            running=False,
+            updater=SimpleNamespace(running=False),
+        )
+        self.server = None
+
+    async def asyncTearDown(self):
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+
+    async def start(self, **kwargs):
+        self.server = await health.start_health_server(
+            self.application,
+            "127.0.0.1",
+            0,
+            **kwargs,
+        )
+        return self.server.sockets[0].getsockname()[1]
+
+    async def test_oversized_request_line_is_rejected_safely(self):
+        port = await self.start(max_connections=4)
+        payload = b"GET /" + (b"a" * 9000) + b" HTTP/1.1\r\nHost: x\r\n\r\n"
+        response = await _raw_exchange(port, payload)
+        self.assertTrue(response.startswith(b"HTTP/1.1 400 "))
+
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+
+    async def test_oversized_headers_are_rejected_safely(self):
+        port = await self.start(max_connections=4)
+        payload = b"GET /healthz HTTP/1.1\r\n" + (b"X-A: b\r\n" * 200) + b"\r\n"
+        response = await _raw_exchange(port, payload)
+        self.assertTrue(response.startswith(b"HTTP/1.1 431 "))
+
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+
+    async def test_malformed_header_line_is_rejected(self):
+        port = await self.start(max_connections=4)
+        payload = b"GET /healthz HTTP/1.1\r\nHost localhost\r\n\r\n"
+        response = await _raw_exchange(port, payload)
+        self.assertTrue(response.startswith(b"HTTP/1.1 400 "))
+
+    async def test_slow_client_times_out_and_releases_slot(self):
+        port = await self.start(max_connections=1)
+        with patch.object(health, "_REQUEST_TIMEOUT_SECONDS", 0.05):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET /healthz HTTP/1.1\r\n")
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=1)
+            writer.close()
+            await writer.wait_closed()
+        self.assertTrue(response.startswith(b"HTTP/1.1 408 "))
+
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+        self.assertEqual(self.server._tard_health_permit._value, 1)
+
+    async def test_excess_connections_are_rejected_immediately(self):
+        port = await self.start(max_connections=1)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_handler(reader, writer, application):
+            started.set()
+            await release.wait()
+
+        with patch("runtime.health._handle_health_request", side_effect=slow_handler):
+            blocker_reader, blocker_writer = await asyncio.open_connection("127.0.0.1", port)
+            blocker_writer.write(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            await blocker_writer.drain()
+            await asyncio.wait_for(started.wait(), timeout=1)
+
+            began = asyncio.get_running_loop().time()
+            rejected = await _raw_exchange(port, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            elapsed = asyncio.get_running_loop().time() - began
+
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(rejected, b"")
+
+            release.set()
+            blocker_writer.close()
+            try:
+                await blocker_writer.wait_closed()
+            except Exception:
+                pass
+
+        await asyncio.sleep(0)
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+        self.assertEqual(self.server._tard_health_permit._value, 1)
+
+    async def test_disconnect_during_request_does_not_leak_slot(self):
+        port = await self.start(max_connections=1)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /hea")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.05)
+
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+        self.assertEqual(self.server._tard_health_permit._value, 1)
+
+    async def test_malformed_requests_do_not_leak_slots(self):
+        port = await self.start(max_connections=1)
+        bad_requests = [
+            b"\xff\xfe\x00\r\n\r\n",
+            b"BAD\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nBad Header\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\n" + b"A" * 9000,
+        ]
+        for payload in bad_requests:
+            await _raw_exchange(port, payload)
+
+        status, _, body = await _request_health(port)
+        self.assertEqual((status, body), (503, b"not ready\n"))
+        self.assertEqual(self.server._tard_health_permit._value, 1)
+
+    async def test_normal_request_still_fast_and_minimal(self):
+        port = await self.start(max_connections=4)
+        self.application.running = True
+        self.application.updater.running = True
+        started = asyncio.get_running_loop().time()
+        status, headers, body = await _request_health(port)
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertEqual((status, body), (200, b"ok\n"))
+        self.assertIn(b"Cache-Control: no-store", headers)
+        self.assertIn(b"Connection: close", headers)
+        self.assertLess(elapsed, 1.0)
+        self.assertNotIn(b"Traceback", headers + body)
+
+    async def test_connection_limit_configuration(self):
+        with patch.dict(os.environ, {"HEALTH_MAX_CONCURRENT_CONNECTIONS": "2"}):
+            port = await self.start()
+        self.assertEqual(self.server._tard_health_max_connections, 2)
+        self.assertEqual(self.server._tard_health_permit._value, 2)

@@ -1,12 +1,52 @@
-import asyncio
+﻿import asyncio
 import logging
+import os
 import signal
 
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT_SECONDS = 2
 _MAX_HEADER_BYTES = 8192
+_MAX_REQUEST_LINE_BYTES = 8192
 _MAX_HEADER_LINES = 32
+_DEFAULT_MAX_CONCURRENT_CONNECTIONS = 32
+
+
+def _max_concurrent_connections():
+    value = os.environ.get("HEALTH_MAX_CONCURRENT_CONNECTIONS")
+    if value is None:
+        return _DEFAULT_MAX_CONCURRENT_CONNECTIONS
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise ValueError(
+            "HEALTH_MAX_CONCURRENT_CONNECTIONS must be an integer."
+        ) from error
+    if parsed < 1:
+        raise ValueError(
+            "HEALTH_MAX_CONCURRENT_CONNECTIONS must be at least 1."
+        )
+    return parsed
+
+
+def _try_acquire(permit):
+    if permit.locked():
+        return False
+    # No await between the check and decrement, so this is atomic on the
+    # event loop and rejects excess connections immediately.
+    permit._value -= 1
+    return True
+
+
+async def _close_writer(writer):
+    try:
+        writer.close()
+    except Exception:
+        return
+    try:
+        await writer.wait_closed()
+    except Exception:
+        return
 
 
 async def _handle_health_request(reader, writer, application):
@@ -21,43 +61,52 @@ async def _handle_health_request(reader, writer, application):
             reader.readline(),
             timeout=max(0, deadline - loop.time()),
         )
-        parts = request_line.decode("ascii").strip().split()
-        if len(parts) != 3 or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
-            raise ValueError("Malformed HTTP request line.")
-
-        header_bytes = 0
-        headers_complete = False
-        for _ in range(_MAX_HEADER_LINES):
-            line = await asyncio.wait_for(
-                reader.readline(),
-                timeout=max(0, deadline - loop.time()),
-            )
-            header_bytes += len(line)
-            if header_bytes > _MAX_HEADER_BYTES:
-                status, reason, body = 431, "Request Header Fields Too Large", b""
-                break
-            if line in {b"\r\n", b"\n"}:
-                headers_complete = True
-                break
-            if not line:
-                break
+        if not request_line:
+            return
+        if len(request_line) > _MAX_REQUEST_LINE_BYTES or not request_line.endswith(b"\n"):
+            status, reason, body = 400, "Bad Request", b""
         else:
-            status, reason, body = 431, "Request Header Fields Too Large", b""
+            parts = request_line.decode("ascii", errors="strict").strip().split()
+            if len(parts) != 3 or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
+                raise ValueError("Malformed HTTP request line.")
 
-        if status == 400 and headers_complete:
-            method, target, _ = parts
-            if method != "GET":
-                status, reason, body = 405, "Method Not Allowed", b""
-            elif target.split("?", 1)[0] != "/healthz":
-                status, reason, body = 404, "Not Found", b""
-            elif _is_ready(application):
-                status, reason, body = 200, "OK", b"ok\n"
+            header_bytes = 0
+            headers_complete = False
+            for _ in range(_MAX_HEADER_LINES):
+                line = await asyncio.wait_for(
+                    reader.readline(),
+                    timeout=max(0, deadline - loop.time()),
+                )
+                header_bytes += len(line)
+                if header_bytes > _MAX_HEADER_BYTES:
+                    status, reason, body = 431, "Request Header Fields Too Large", b""
+                    break
+                if line in {b"\r\n", b"\n"}:
+                    headers_complete = True
+                    break
+                if not line:
+                    break
+                if b":" not in line:
+                    raise ValueError("Malformed HTTP header line.")
             else:
-                status, reason, body = 503, "Service Unavailable", b"not ready\n"
-    except asyncio.TimeoutError:
+                status, reason, body = 431, "Request Header Fields Too Large", b""
+
+            if status == 400 and headers_complete:
+                method, target, _ = parts
+                if method != "GET":
+                    status, reason, body = 405, "Method Not Allowed", b""
+                elif target.split("?", 1)[0] != "/healthz":
+                    status, reason, body = 404, "Not Found", b""
+                elif _is_ready(application):
+                    status, reason, body = 200, "OK", b"ok\n"
+                else:
+                    status, reason, body = 503, "Service Unavailable", b"not ready\n"
+    except (asyncio.TimeoutError, TimeoutError):
         status, reason, body = 408, "Request Timeout", b""
-    except (UnicodeDecodeError, ValueError):
+    except (asyncio.LimitOverrunError, asyncio.IncompleteReadError, UnicodeDecodeError, ValueError):
         status, reason, body = 400, "Bad Request", b""
+    except (ConnectionError, EOFError):
+        return
 
     response = (
         f"HTTP/1.1 {status} {reason}\r\n"
@@ -67,20 +116,14 @@ async def _handle_health_request(reader, writer, application):
         f"Content-Length: {len(body)}\r\n"
         "\r\n"
     ).encode("ascii") + body
-    writer.write(response)
     try:
+        writer.write(response)
         await asyncio.wait_for(writer.drain(), timeout=_REQUEST_TIMEOUT_SECONDS)
-    except (ConnectionError, asyncio.TimeoutError):
-        pass
+    except Exception:
+        return
     finally:
-        writer.close()
-        try:
-            await asyncio.wait_for(
-                writer.wait_closed(),
-                timeout=_REQUEST_TIMEOUT_SECONDS,
-            )
-        except (ConnectionError, asyncio.TimeoutError):
-            pass
+        # The outer handler closes the writer.
+        pass
 
 
 def _is_ready(application):
@@ -93,17 +136,39 @@ def _is_ready(application):
     )
 
 
-async def start_health_server(application, host, port):
+async def start_health_server(application, host, port, *, max_connections=None):
+    if max_connections is None:
+        max_connections = _max_concurrent_connections()
+    if not isinstance(max_connections, int) or max_connections < 1:
+        raise ValueError("max_connections must be at least 1.")
+    permit = asyncio.Semaphore(max_connections)
+
     async def handle(reader, writer):
-        await _handle_health_request(reader, writer, application)
+        if not _try_acquire(permit):
+            await _close_writer(writer)
+            return
+        try:
+            await _handle_health_request(reader, writer, application)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Keep the health listener alive and never leak internal details.
+            logger.warning("Health request handling failed.")
+        finally:
+            try:
+                await _close_writer(writer)
+            finally:
+                permit.release()
 
     server = await asyncio.start_server(
         handle,
         host=host,
         port=port,
-        limit=_MAX_HEADER_BYTES,
+        limit=max(_MAX_REQUEST_LINE_BYTES, _MAX_HEADER_BYTES),
     )
     bound_port = server.sockets[0].getsockname()[1]
+    server._tard_health_permit = permit
+    server._tard_health_max_connections = max_connections
     logger.info("Health listener started (host=%s, port=%s).", host, bound_port)
     return server
 
