@@ -295,14 +295,36 @@ _SPORTS_LEAGUES = (
     (re.compile(r"\bmls\b", re.I),
      "MLS", "soccer", "usa.1", "https://www.espn.com/soccer/standings/_/league/usa.1"),
     (re.compile(r"\bnba\b", re.I),
-     "NBA", "nba", "nba", "https://www.espn.com/nba/standings"),
+     "NBA", "basketball", "nba", "https://www.espn.com/nba/standings"),
     (re.compile(r"\bnfl\b", re.I),
-     "NFL", "nfl", "nfl", "https://www.espn.com/nfl/standings"),
+     "NFL", "football", "nfl", "https://www.espn.com/nfl/standings"),
     (re.compile(r"\bnhl\b", re.I),
-     "NHL", "nhl", "nhl", "https://www.espn.com/nhl/standings"),
+     "NHL", "hockey", "nhl", "https://www.espn.com/nhl/standings"),
     (re.compile(r"\bmlb\b", re.I),
-     "MLB", "mlb", "mlb", "https://www.espn.com/mlb/standings"),
+     "MLB", "baseball", "mlb", "https://www.espn.com/mlb/standings"),
 )
+
+
+_MARKET_OVERVIEW_PATTERN = re.compile(
+    r"\b(?:crypto\s+market|crypto\s+stats|global\s+crypto|altcoin\s+market|trending\s+crypto|"
+    r"trending\s+coins?|stock\s+market|market\s+stats|market\s+overview|markets?\s+today|"
+    r"trending\s+stocks?|top\s+movers?|market\s+cap\s+today|how(?:'s|\s+is)\s+the\s+market)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_market_overview_query(query: str) -> str | None:
+    """Return 'crypto', 'stocks', or 'both' for broad market stats/overview requests."""
+    q = (query or "").strip()
+    if not q or not _MARKET_OVERVIEW_PATTERN.search(q):
+        return None
+    is_crypto = bool(re.search(r"\b(?:crypto|coin|coins|altcoin|btc\s+dominance|defi)\b", q, re.I))
+    is_stocks = bool(re.search(r"\b(?:stock|stocks|equit(?:y|ies)|wall\s+street|indices|index)\b", q, re.I))
+    if is_crypto and not is_stocks:
+        return "crypto"
+    if is_stocks and not is_crypto:
+        return "stocks"
+    return "both"
 
 
 _CRYPTO_TOKENS = {
@@ -441,8 +463,8 @@ _FOOTBALL_CLUBS = (
 )
 _MARKET_PRICE_HINT = re.compile(
     r"\b(?:price|prices|pricing|worth|cost|costs|market\s*cap|mcap|spot|ticker|"
-    r"exchange\s+rate|trading\s+at|trade\s+at|value\s+of|how\s+much\s+is|"
-    r"stock\s+price|share\s+price|crypto|coin|token)\b",
+    r"exchange\s+rate|trading\s+at|trade\s+at|trading\s+value|market\s+stats?|live\s+value|"
+    r"value\s+of|how\s+much\s+is|stock|stocks|stock\s+price|share\s+price|crypto|coin|token)\b",
     re.IGNORECASE,
 )
 
@@ -2083,7 +2105,9 @@ _QUERY_CONVERSATIONAL_PREFIX = re.compile(
     r"^(?:(?:(?:hey|hi|yo|ok(?:ay)?|alright|bro|bruh|dude|pls|plz|please)[,\s]+)|(?:man,\s+))*"
     r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?"
     r"(?:tell\s+me|find(?:\s+me)?|check|look\s+up|search(?:\s+(?:the\s+web|online))?(?:\s+for)?|"
-    r"give\s+me|gimme|show\s+me|summarize|explain)\s+)?",
+    r"get(?:\s+me)?|fetch(?:\s+me)?|grab(?:\s+me)?|bring(?:\s+me)?|pull\s+up|"
+    r"give\s+me|gimme|show\s+me|summarize|explain)\s+|"
+    r"(?:get|fetch|grab|bring|send)\s+me\s+|pull\s+up\s+)?",
     re.IGNORECASE,
 )
 _QUERY_QUESTION_PREFIX = re.compile(
@@ -2141,6 +2165,7 @@ _NEWS_SECTION_QUERY = {
     "news": "top world news today",
     "technology": "latest technology news today",
     "business": "latest business news today",
+    "crypto": "latest crypto news today",
     "science": "latest science news today",
     "india": "latest India news today",
     "asia": "latest Asia news today",
@@ -2151,15 +2176,17 @@ _NEWS_SECTION_QUERY = {
     "cricket": "latest cricket news today",
 }
 _GENERIC_NEWS_TOKENS = frozenset({
-    "news", "headline", "headlines", "latest", "most", "very", "today", "todays",
+    "news", "headline", "headlines", "story", "stories", "daily", "feed",
+    "latest", "most", "very", "today", "todays",
     "day", "current", "currently", "recent", "recently", "breaking", "top",
     "big", "major", "update", "updates", "world", "global", "international",
     "globe", "around", "across", "roundup", "recap", "summary", "summarize",
-    "overview", "gimme", "give", "tell", "show", "me", "some", "any", "the",
+    "overview", "gimme", "give", "tell", "show", "get", "fetch", "grab",
+    "bring", "pull", "up", "send", "me", "some", "any", "the",
     "a", "an", "of", "in", "on", "for", "and", "what", "whats", "is", "are",
     "happening", "happened", "going", "good", "new", "right", "now", "please",
-    "quick", "short", "brief", "tech", "technology", "business", "science",
-    "sport", "sports", "india", "uk", "us", "usa", "asia", "football", "cricket",
+    "quick", "short", "brief", "tech", "technology", "business", "crypto",
+    "science", "sport", "sports", "india", "uk", "us", "usa", "asia", "football", "cricket",
     "can", "could", "would", "you", "pls", "plz", "hey", "yo", "bro", "just",
 }) | _CASUAL_VOCATIVES
 
@@ -3401,6 +3428,103 @@ async def fetch_sports_standings_fallback(
     return [hit] if hit else []
 
 
+def _format_scoreboard_events(label: str, events: list, url: str) -> FallbackHit | None:
+    if not isinstance(events, list) or not events:
+        return None
+    now = datetime.now(timezone.utc)
+    rows: list[tuple[datetime | None, str, str, str]] = []
+    lines: list[str] = [f"Live & upcoming {label} scoreboard/schedule:"]
+    for ev in events[:12]:
+        if not isinstance(ev, dict):
+            continue
+        ev_date = _parse_date(ev.get("date"))
+        name = _clean_ws(str(ev.get("name") or ev.get("shortName") or ""))
+        comps = ev.get("competitions") or []
+        comp = comps[0] if comps and isinstance(comps[0], dict) else {}
+        status_obj = ((comp.get("status") or {}).get("type") or {})
+        status_txt = _clean_ws(str(status_obj.get("shortDetail") or status_obj.get("detail") or status_obj.get("description") or ""))
+        state = str(status_obj.get("state") or "").lower()
+        competitors = comp.get("competitors") or []
+        score_parts = []
+        if competitors and state in {"in", "post"}:
+            for c in competitors[:2]:
+                if isinstance(c, dict):
+                    cname = _clean_ws(str((c.get("team") or c.get("athlete") or {}).get("shortDisplayName")
+                                          or (c.get("team") or c.get("athlete") or {}).get("displayName") or ""))
+                    sc = c.get("score")
+                    if isinstance(sc, dict):
+                        sc = sc.get("displayValue")
+                    if cname and sc not in (None, ""):
+                        score_parts.append(f"{cname} {sc}")
+        match_str = " vs ".join(score_parts) if score_parts else name
+        if not match_str:
+            continue
+        ds = ev_date.strftime("%Y-%m-%d %H:%M UTC") if ev_date else "TBD"
+        status_col = status_txt or ("Live" if state == "in" else ("Final" if state == "post" else "Scheduled"))
+        rows.append((ev_date, match_str, status_col, label))
+        lines.append(f"- {ds}: {match_str} ({status_col})")
+    if not rows:
+        return None
+    table = "\n".join([
+        "| Date (UTC) | Match | Status / Score | Competition |",
+        "| --- | --- | --- | --- |",
+        *[f"| {d.strftime('%Y-%m-%d %H:%M UTC') if d else 'TBD'} | {m} | {s} | {c} |" for d, m, s, c in rows[:10]],
+    ])
+    lines.append(table)
+    return FallbackHit(
+        title=f"{label} Live Scores & Upcoming Fixtures"[:240],
+        url=url,
+        content="\n".join(lines)[:3000],
+        source="espn_scoreboard",
+        published_at=now,
+        extra_tables=(table,),
+    )
+
+
+async def fetch_sports_scoreboard_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch live scores, recent results, and upcoming fixtures from ESPN's public scoreboard API."""
+    q = (query or "").strip()
+    targets: list[tuple[str, str, str, str]] = []
+    league = detect_sports_league(q)
+    if league is not None:
+        targets.append(league)
+    elif re.search(r"\b(?:f1|formula\s*1|formula\s+one)\b", q, re.I):
+        targets.append(("Formula 1", "racing", "f1", "https://www.espn.com/f1/schedule"))
+    elif re.search(r"\b(?:cricket|ipl)\b", q, re.I):
+        targets.append(("Cricket", "cricket", "8048", "https://www.espncricinfo.com/live-cricket-score"))
+    elif re.search(r"\b(?:football|soccer)\b", q, re.I):
+        targets.extend([
+            ("Premier League", "soccer", "eng.1", "https://www.espn.com/soccer/scoreboard/_/league/eng.1"),
+            ("La Liga", "soccer", "esp.1", "https://www.espn.com/soccer/scoreboard/_/league/esp.1"),
+            ("Serie A", "soccer", "ita.1", "https://www.espn.com/soccer/scoreboard/_/league/ita.1"),
+            ("UEFA Champions League", "soccer", "uefa.champions", "https://www.espn.com/soccer/scoreboard/_/league/uefa.champions"),
+        ])
+    else:
+        targets.extend([
+            ("Premier League", "soccer", "eng.1", "https://www.espn.com/soccer/scoreboard/_/league/eng.1"),
+            ("La Liga", "soccer", "esp.1", "https://www.espn.com/soccer/scoreboard/_/league/esp.1"),
+            ("NBA", "basketball", "nba", "https://www.espn.com/nba/scoreboard"),
+            ("NFL", "football", "nfl", "https://www.espn.com/nfl/scoreboard"),
+        ])
+
+    async def load_one(label: str, sport: str, code: str, url: str) -> FallbackHit | None:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        api_url = f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{code}/scoreboard"
+        data = await _safe_get_json(client, api_url, None, timeout=min(4.5, rem))
+        if not isinstance(data, dict):
+            return None
+        return _format_scoreboard_events(label, data.get("events") or [], url)
+
+    results = await asyncio.gather(*(load_one(*t) for t in targets[:4]), return_exceptions=True)
+    return [hit for hit in results if isinstance(hit, FallbackHit)]
+
+
 _ESPN_TEAMS_CACHE = _TTLCache(max_entries=32, ttl_seconds=3600.0)
 
 
@@ -3833,6 +3957,148 @@ async def _fetch_yahoo_finance_price(
     )
 
 
+async def fetch_market_overview_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch broad crypto and equity market stats and trending movers from keyless APIs."""
+    scope = detect_market_overview_query(query) or "both"
+    now = datetime.now(timezone.utc)
+    tasks = []
+
+    async def load_crypto_global():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client, "https://api.coingecko.com/api/v3/global", None, timeout=min(4.0, rem),
+        )
+        g = (data or {}).get("data") if isinstance(data, dict) else None
+        if not isinstance(g, dict):
+            return None
+        mcap_usd = (g.get("total_market_cap") or {}).get("usd")
+        vol_usd = (g.get("total_volume") or {}).get("usd")
+        chg24 = g.get("market_cap_change_percentage_24h_usd")
+        dom = g.get("market_cap_percentage") or {}
+        btc_dom = dom.get("btc")
+        eth_dom = dom.get("eth")
+        active = g.get("active_cryptocurrencies")
+        if mcap_usd is None:
+            return None
+        mcap_s = f"${mcap_usd / 1e12:,.2f}T" if mcap_usd >= 1e12 else f"${mcap_usd:,.0f}"
+        vol_s = f"${vol_usd / 1e9:,.2f}B" if isinstance(vol_usd, (int, float)) and vol_usd >= 1e9 else (f"${vol_usd:,.0f}" if isinstance(vol_usd, (int, float)) else "n/a")
+        chg_s = f"{chg24:+.2f}%" if isinstance(chg24, (int, float)) else "n/a"
+        btc_s = f"{btc_dom:.1f}%" if isinstance(btc_dom, (int, float)) else "n/a"
+        eth_s = f"{eth_dom:.1f}%" if isinstance(eth_dom, (int, float)) else "n/a"
+        table = "\n".join([
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Total Market Cap | {mcap_s} |",
+            f"| 24h Market Cap Change | {chg_s} |",
+            f"| 24h Volume | {vol_s} |",
+            f"| BTC Dominance | {btc_s} |",
+            f"| ETH Dominance | {eth_s} |",
+        ])
+        active_note = f", {active:,} active coins" if isinstance(active, int) else ""
+        return FallbackHit(
+            title=f"Global Crypto Market Stats: {mcap_s} ({chg_s})",
+            url="https://www.coingecko.com/en/global-charts",
+            content=(
+                f"Global crypto market cap {mcap_s} ({chg_s} 24h), 24h volume {vol_s}, "
+                f"BTC dominance {btc_s}, ETH dominance {eth_s}{active_note}.\n{table}"
+            )[:2200],
+            source="coingecko_global",
+            published_at=now,
+            extra_tables=(table,),
+        )
+
+    async def load_crypto_trending():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client, "https://api.coingecko.com/api/v3/search/trending", None, timeout=min(4.0, rem),
+        )
+        coins = (data or {}).get("coins") if isinstance(data, dict) else None
+        if not isinstance(coins, list) or not coins:
+            return None
+        rows = []
+        lines = ["Trending cryptocurrencies (CoinGecko):"]
+        for entry in coins[:7]:
+            item = (entry or {}).get("item") if isinstance(entry, dict) else None
+            if not isinstance(item, dict):
+                continue
+            name = _clean_ws(str(item.get("name") or ""))
+            sym = _clean_ws(str(item.get("symbol") or "")).upper()
+            rank = item.get("market_cap_rank") or "-"
+            price = ((item.get("data") or {}).get("price"))
+            price_s = f"${price:,.4f}" if isinstance(price, (int, float)) and price < 10 else (f"${price:,.2f}" if isinstance(price, (int, float)) else "n/a")
+            if name and sym:
+                rows.append(f"| {name} ({sym}) | #{rank} | {price_s} |")
+                lines.append(f"- {name} ({sym}): rank #{rank}, price {price_s}")
+        if not rows:
+            return None
+        table = "\n".join(["| Coin | Rank | Price |", "| --- | --- | --- |", *rows])
+        return FallbackHit(
+            title="Trending Crypto Movers (CoinGecko)",
+            url="https://www.coingecko.com/en/highlights/trending-crypto",
+            content=("\n".join(lines) + "\n" + table)[:2200],
+            source="coingecko_trending",
+            published_at=now,
+            extra_tables=(table,),
+        )
+
+    async def load_stocks_overview():
+        indices = (
+            ("^GSPC", "S&P 500"),
+            ("^IXIC", "NASDAQ Composite"),
+            ("^DJI", "Dow Jones"),
+            ("^NSEI", "NIFTY 50"),
+        )
+        quotes = await asyncio.gather(
+            *(_fetch_yahoo_finance_price(client, sym, lbl, deadline) for sym, lbl in indices),
+            return_exceptions=True,
+        )
+        return [q for q in quotes if isinstance(q, FallbackHit)]
+
+    async def load_stocks_trending():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client, "https://query1.finance.yahoo.com/v1/finance/trending/US", None, timeout=min(4.0, rem),
+        )
+        result = ((data or {}).get("finance") or {}).get("result") if isinstance(data, dict) else None
+        quotes = (result[0].get("quotes") if isinstance(result, list) and result and isinstance(result[0], dict) else None)
+        if not isinstance(quotes, list) or not quotes:
+            return None
+        syms = [str(q.get("symbol") or "").strip() for q in quotes[:10] if isinstance(q, dict) and q.get("symbol")]
+        if not syms:
+            return None
+        return FallbackHit(
+            title="Trending US Stocks (Yahoo Finance)",
+            url="https://finance.yahoo.com/markets/stocks/trending/",
+            content="Trending US stock tickers on Yahoo Finance: " + ", ".join(syms) + ".",
+            source="yahoo_trending",
+            published_at=now,
+        )
+
+    if scope in {"crypto", "both"}:
+        tasks.extend([load_crypto_global(), load_crypto_trending()])
+    if scope in {"stocks", "both"}:
+        tasks.extend([load_stocks_overview(), load_stocks_trending()])
+
+    batches = await asyncio.gather(*tasks, return_exceptions=True)
+    hits: list[FallbackHit] = []
+    for item in batches:
+        if isinstance(item, FallbackHit):
+            hits.append(item)
+        elif isinstance(item, list):
+            hits.extend(item)
+    return hits
+
+
 async def fetch_crypto_market_fallback(
     client: httpx.AsyncClient,
     query: str,
@@ -3841,6 +4107,8 @@ async def fetch_crypto_market_fallback(
     """Fetch live crypto, stock, index, commodity, or FX market data from keyless APIs."""
     market = detect_market_query(query)
     if market is None:
+        if detect_market_overview_query(query) is not None:
+            return await fetch_market_overview_fallback(client, query, deadline)
         return []
     kind = market["kind"]
     if kind == "fx":
@@ -4757,7 +5025,7 @@ async def fetch_searxng_fallback(
     limit: int = 8,
 ) -> tuple[list[FallbackHit], dict]:
     """Query a configured SearXNG/TardXNG JSON endpoint with health & coverage metadata."""
-    meta = {"configured": False, "ok": False, "unresponsive_engines": ()}
+    meta = {"configured": False, "ok": False, "status_code": None, "unresponsive_engines": ()}
     root = (base_url or "").strip().rstrip("/")
     if not root or not is_safe_public_url(root) or not (query or "").strip():
         return [], meta
@@ -4772,7 +5040,32 @@ async def fetch_searxng_fallback(
     }
     if time_range in {"day", "week", "month", "year"}:
         params["time_range"] = time_range
-    data = await _safe_get_json(client, f"{root}/search", params, timeout=min(5.0, remaining))
+    timeout = min(5.0, remaining)
+    try:
+        resp = await asyncio.wait_for(
+            client.get(f"{root}/search", params=params, timeout=timeout),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError) as error:
+        logger.warning("SearXNG request failed (error_type=%s).", type(error).__name__)
+        return [], meta
+    meta["status_code"] = resp.status_code
+    if resp.status_code != 200:
+        logger.warning(
+            "SearXNG rejected JSON search (status=%s, content_type=%s).",
+            resp.status_code,
+            (resp.headers.get("content-type") or "")[:40],
+        )
+        return [], meta
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "json" not in content_type and not (resp.text or "").lstrip().startswith("{"):
+        logger.warning("SearXNG returned non-JSON response (content_type=%s).", content_type[:40])
+        return [], meta
+    try:
+        data = resp.json()
+    except (ValueError, RecursionError):
+        logger.warning("SearXNG returned invalid JSON.")
+        return [], meta
     if not isinstance(data, dict):
         return [], meta
     raw_results = data.get("results")
@@ -4819,35 +5112,57 @@ async def run_fallback_providers(
     deadline: float,
 ) -> list[FallbackHit]:
     """Run intent-appropriate keyless public sources concurrently across diverse domains."""
-    search_q = condense_search_query(query, entity)
+    search_q = condense_search_query(query, entity, intent=intent, categories=categories)
     tasks = []
+    team_info = detect_sports_team(query)
+    league_info = detect_sports_league(query)
+    wants_standings = bool(re.search(r"\b(?:standings?|table|points?|rank(?:ing|ings)?|top\s+of|stats?|scorers?|leaders?)\b", query, re.I))
+    wants_fixtures_or_scores = bool(re.search(
+        r"\b(?:next|upcoming|fixture|fixtures|schedule|schedules|match|matches|game|games|"
+        r"score|scores|live|result|results|playing|winning|tonight|today|kick\s*off|race|races|grand\s+prix)\b",
+        query, re.I,
+    ))
     if intent == "weather":
         tasks.append(fetch_weather_fallback(client, entity or search_q, deadline))
-    elif intent == "market" or detect_market_query(query) is not None:
-        tasks.append(fetch_crypto_market_fallback(client, query, deadline))
-        tasks.append(fetch_bing_news_rss_fallback(client, f"{entity or search_q} price", deadline, limit=6))
-        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} price", deadline, section="business", limit=6))
-        tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=detect_news_section(query), limit=5))
-    elif intent == "sports" and detect_sports_league(query):
-        tasks.append(fetch_sports_standings_fallback(client, query, deadline))
-        tasks.append(fetch_bing_news_rss_fallback(client, f"{entity or search_q} standings", deadline, limit=6))
-        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} standings", deadline, section="football" if detect_news_section(query) == "football" else "sport", limit=5))
-        tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=detect_news_section(query), limit=5))
-    elif detect_sports_team(query) is not None:
-        team_name = detect_sports_team(query)[0]
+    elif intent == "market" or detect_market_query(query) is not None or detect_market_overview_query(query) is not None:
+        if detect_market_query(query) is not None:
+            tasks.append(fetch_crypto_market_fallback(client, query, deadline))
+        if detect_market_overview_query(query) is not None or detect_market_query(query) is None:
+            tasks.append(fetch_market_overview_fallback(client, query, deadline))
+        mkt_q = f"{entity or search_q} price" if detect_market_query(query) is not None else search_q
+        mkt_sec = detect_news_section(query)
+        tasks.append(fetch_bing_news_rss_fallback(client, mkt_q, deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, mkt_q, deadline, section=mkt_sec if mkt_sec in {"crypto", "business"} else "business", limit=6))
+        tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=mkt_sec if mkt_sec in {"crypto", "business"} else "business", limit=5))
+    elif team_info is not None and (intent == "sports" or categories == "news" or wants_fixtures_or_scores or wants_standings):
+        team_name = team_info[0]
         tasks.append(fetch_sports_team_fallback(client, query, deadline))
-        tasks.append(fetch_bing_news_rss_fallback(client, f"{team_name} football fixture schedule", deadline, limit=6))
-        tasks.append(fetch_google_news_rss_fallback(client, f"{team_name} football fixture", deadline, section="football", limit=6))
+        if league_info is not None and wants_standings:
+            tasks.append(fetch_sports_standings_fallback(client, league_info[0], deadline))
+        team_q = f"{team_name} fixture schedule" if wants_fixtures_or_scores else f"{team_name} news"
+        tasks.append(fetch_bing_news_rss_fallback(client, team_q, deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, team_q, deadline, section="football", limit=6))
         tasks.append(fetch_publisher_rss_fallback(client, team_name, deadline, section="football", limit=6))
+    elif intent == "sports" or (league_info is not None and (wants_standings or wants_fixtures_or_scores)):
+        sports_sec = "football" if detect_news_section(query) == "football" else "sport"
+        if league_info is not None and wants_standings:
+            tasks.append(fetch_sports_standings_fallback(client, league_info[0], deadline))
+        if wants_fixtures_or_scores or (league_info is None):
+            tasks.append(fetch_sports_scoreboard_fallback(client, query, deadline))
+        sports_q = f"{league_info[0]} {search_q}" if (league_info and league_info[0].lower() not in search_q.lower()) else (search_q or (league_info[0] if league_info else "sports scores"))
+        tasks.append(fetch_bing_news_rss_fallback(client, sports_q, deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, sports_q, deadline, section=sports_sec, limit=6))
+        tasks.append(fetch_publisher_rss_fallback(client, league_info[0] if league_info else search_q, deadline, section=sports_sec, limit=5))
     elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
         tasks.append(fetch_arxiv_fallback(client, entity or search_q, deadline))
         tasks.append(fetch_openalex_fallback(client, entity or search_q, deadline, limit=4))
         tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=2))
     elif categories == "news":
         section = detect_news_section(query)
+        news_q = entity or search_q
         tasks.append(fetch_bbc_rss_fallback(client, entity or "", deadline, section=section, limit=7))
         tasks.append(fetch_google_news_rss_fallback(client, entity or "", deadline, section=section, limit=7))
-        tasks.append(fetch_bing_news_rss_fallback(client, entity or search_q, deadline, limit=7))
+        tasks.append(fetch_bing_news_rss_fallback(client, news_q, deadline, limit=7))
         tasks.append(fetch_publisher_rss_fallback(client, entity or "", deadline, section=section, limit=7))
         if section == "technology":
             tasks.append(fetch_tech_rss_fallback(client, entity or "", deadline, limit=6))

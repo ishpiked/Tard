@@ -848,6 +848,136 @@ class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
             "Hi\n\nDone",
         )
 
+    def test_headlines_sports_fixtures_markets_and_query_preservation(self):
+        # Conversational lead-ins must route headlines/news instead of dropping to None.
+        for text, expected_entity in (
+            ("get me some top headlines of the day", ""),
+            ("grab me today's top headlines", ""),
+            ("pull up the latest news", ""),
+            ("fetch me world news", ""),
+            ("bring me breaking news", ""),
+            ("give me some top stories today", ""),
+            ("get me latest AI news", "AI"),
+        ):
+            with self.subTest(text=text):
+                req = build_search_request(text, allow_optional=True)
+                self.assertIsNotNone(req, f"Expected search request for: {text}")
+                self.assertEqual(req.categories, "news")
+                self.assertEqual(req.time_range, "day")
+                self.assertEqual(req.entity, expected_entity)
+                self.assertFalse(req.optional)
+
+        # Team fixture mentioning a league must route to sports_team + scoreboard, NEVER standings('Barcelona').
+        barca = build_search_request("when's barcelona's next la liga match?", allow_optional=True)
+        self.assertEqual((barca.intent, barca.entity, barca.optional), ("sports", "Barcelona", False))
+        barca_angles = plan_research_angles(barca, max_angles=8, include_rasp=False)
+        self.assertIn("sports_team", {a.kind for a in barca_angles})
+        self.assertIn("scoreboard", {a.kind for a in barca_angles})
+        self.assertNotIn("standings", {a.kind for a in barca_angles})
+
+        # "vs" with sports score intent stays sports, not Wikipedia comparison.
+        clasico = build_search_request("barcelona vs real madrid score", allow_optional=True)
+        self.assertEqual(clasico.intent, "sports")
+        clasico_angles = plan_research_angles(clasico, max_angles=8, include_rasp=False)
+        self.assertIn("sports_team", {a.kind for a in clasico_angles})
+        self.assertNotIn("wiki", {a.kind for a in clasico_angles if a.name in {"side_a", "side_b"}})
+
+        # Live scores / upcoming league matches route to scoreboard.
+        for text in ("nba scores today", "upcoming la liga matches", "live football scores right now", "when is the next f1 race?"):
+            with self.subTest(text=text):
+                req = build_search_request(text, allow_optional=True)
+                self.assertEqual(req.intent, "sports")
+                self.assertIn("scoreboard", {a.kind for a in plan_research_angles(req, max_angles=8, include_rasp=False)})
+        f1 = build_search_request("when is the next f1 race?", allow_optional=True)
+        self.assertEqual(f1.entity, "Formula 1")
+
+        # Market stats for specific assets vs broad market overview.
+        btc_stats = build_search_request("get me market stats for bitcoin", allow_optional=True)
+        self.assertEqual((btc_stats.intent, btc_stats.entity), ("market", "Bitcoin (BTC)"))
+        self.assertIn("market", {a.kind for a in plan_research_angles(btc_stats, max_angles=6, include_rasp=False)})
+
+        nvda = build_search_request("how is nvidia stock doing today?", allow_optional=True)
+        self.assertEqual((nvda.intent, nvda.entity), ("market", "NVIDIA (NVDA)"))
+
+        crypto_ov = build_search_request("crypto market stats today", allow_optional=True)
+        self.assertEqual(crypto_ov.intent, "market")
+        self.assertIn("market_overview", {a.kind for a in plan_research_angles(crypto_ov, max_angles=6, include_rasp=False)})
+
+        stock_ov = build_search_request("how's the stock market today?", allow_optional=True)
+        self.assertEqual(stock_ov.intent, "market")
+        self.assertIn("market_overview", {a.kind for a in plan_research_angles(stock_ov, max_angles=6, include_rasp=False)})
+
+        # Release notes route to technical with clean entity, not generic news.
+        fastapi = build_search_request("latest release notes for fastapi", allow_optional=True)
+        self.assertEqual((fastapi.intent, fastapi.entity), ("technical", "fastapi"))
+
+        # Personal questions stay offline.
+        self.assertIsNone(build_search_request("do you remember me?", allow_optional=True))
+        self.assertIsNone(build_search_request("what do you think about me?", allow_optional=True))
+
+    async def test_scoreboard_market_overview_and_searxng_status_logging(self):
+        from services.crawler import (
+            fetch_market_overview_fallback,
+            fetch_searxng_fallback,
+            fetch_sports_scoreboard_fallback,
+        )
+
+        async def handler(request):
+            host = request.url.host
+            path = request.url.path
+            if host == "site.api.espn.com" and path.endswith("/basketball/nba/scoreboard"):
+                return httpx.Response(200, json={"events": [{
+                    "name": "Boston Celtics at Los Angeles Lakers",
+                    "date": "2026-12-27T20:00Z",
+                    "competitions": [{
+                        "status": {"type": {"state": "in", "shortDetail": "Q3 5:12"}},
+                        "competitors": [
+                            {"team": {"shortDisplayName": "Lakers"}, "score": "88"},
+                            {"team": {"shortDisplayName": "Celtics"}, "score": "84"},
+                        ],
+                    }],
+                }]})
+            if host == "api.coingecko.com" and path == "/api/v3/global":
+                return httpx.Response(200, json={"data": {
+                    "total_market_cap": {"usd": 3_420_000_000_000},
+                    "total_volume": {"usd": 115_000_000_000},
+                    "market_cap_change_percentage_24h_usd": 2.15,
+                    "market_cap_percentage": {"btc": 54.2, "eth": 14.8},
+                    "active_cryptocurrencies": 15200,
+                }})
+            if host == "api.coingecko.com" and path == "/api/v3/search/trending":
+                return httpx.Response(200, json={"coins": [{
+                    "item": {"name": "Solana", "symbol": "sol", "market_cap_rank": 5, "data": {"price": 182.5}},
+                }]})
+            if host == "searx.example":
+                return httpx.Response(429, text="Too Many Requests", headers={"content-type": "text/html"})
+            return httpx.Response(404)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            sb = await fetch_sports_scoreboard_fallback(http, "nba scores today", deadline)
+            self.assertEqual(len(sb), 1)
+            self.assertEqual(sb[0].source, "espn_scoreboard")
+            self.assertIn("Lakers 88 vs Celtics 84", sb[0].content)
+            self.assertIn("Q3 5:12", sb[0].content)
+
+            ov = await fetch_market_overview_fallback(http, "crypto market stats today", deadline)
+            sources = {h.source for h in ov}
+            self.assertIn("coingecko_global", sources)
+            self.assertIn("coingecko_trending", sources)
+            glob = next(h for h in ov if h.source == "coingecko_global")
+            self.assertIn("$3.42T", glob.content)
+            self.assertIn("54.2%", glob.content)
+
+            with self.assertLogs("services.crawler", level="WARNING") as logs:
+                sx_hits, sx_meta = await fetch_searxng_fallback(http, "https://searx.example", "barcelona", deadline)
+            self.assertEqual(sx_hits, [])
+            self.assertEqual(sx_meta["status_code"], 429)
+            self.assertTrue(any("429" in line for line in logs.output))
+        finally:
+            await http.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()

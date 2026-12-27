@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from services.crawler import (
     FallbackHit,
     condense_search_query,
+    detect_market_overview_query,
     detect_market_query,
     detect_news_section,
     detect_sports_league,
@@ -32,10 +33,12 @@ from services.crawler import (
     fetch_github_fallback,
     fetch_google_news_rss_fallback,
     fetch_hn_fallback,
+    fetch_market_overview_fallback,
     fetch_mdn_fallback,
     fetch_openalex_fallback,
     fetch_package_fallback,
     fetch_publisher_rss_fallback,
+    fetch_sports_scoreboard_fallback,
     fetch_sports_standings_fallback,
     fetch_sports_team_fallback,
     fetch_stackexchange_fallback,
@@ -286,26 +289,48 @@ def plan_research_angles(
         angles.append(ResearchAngle(name=name, query=q, kind=kind, recent=recent, section=section))
 
     market = detect_market_query(query)
+    market_overview = detect_market_overview_query(query)
     team = detect_sports_team(query)
+    league = detect_sports_league(query)
     section = detect_news_section(query)
+    wants_standings = bool(re.search(
+        r"\b(?:standings?|table|points?|rank(?:ing|ings)?|top\s+of|stats?|scorers?|leaders?)\b",
+        query, re.I,
+    ))
+    wants_fixtures_or_scores = bool(re.search(
+        r"\b(?:next|upcoming|fixture|fixtures|schedule|schedules|match|matches|game|games|"
+        r"score|scores|live|result|results|playing|winning|tonight|today|kick\s*off|race|races|grand\s+prix)\b",
+        query, re.I,
+    ))
 
     # Intent-specific specialist angles with multi-query & multi-domain expansion.
-    if intent == "market" or market is not None:
-        market_label = (market or {}).get("label") or topic
-        market_sym = (market or {}).get("symbol") or ""
-        clean_label = re.sub(r"[()]", "", market_label).strip()
-        news_q = f"{clean_label} price" if clean_label else f"{topic} price"
-        if market and market["kind"] == "crypto" and market_sym and market_sym.lower() not in news_q.lower():
-            news_q = f"{clean_label} {market_sym} price"
-        mkt_section = "crypto" if (market and market["kind"] in {"crypto", "crypto_or_stock"}) else "business"
-        add("market_live", query, "market", recent=True)
-        add("bing_market", news_q, "bing_news", recent=True)
-        add("gnews_market", news_q, "gnews", recent=True, section=mkt_section)
-        add("publisher_market", market_sym or topic, "publisher_rss", recent=True, section=mkt_section)
-        if include_rasp:
-            add("web_core", f"{news_q} today", "rasp")
-        add("yahoo_market", news_q, "yahoo_news", recent=True)
-        add("ddg_market", clean_label, "ddg")
+    if intent == "market" or market is not None or market_overview is not None:
+        if market is not None:
+            market_label = market.get("label") or topic
+            market_sym = market.get("symbol") or ""
+            clean_label = re.sub(r"[()]", "", market_label).strip()
+            news_q = f"{clean_label} price" if clean_label else f"{topic} price"
+            if market["kind"] == "crypto" and market_sym and market_sym.lower() not in news_q.lower():
+                news_q = f"{clean_label} {market_sym} price"
+            mkt_section = "crypto" if market["kind"] in {"crypto", "crypto_or_stock"} else "business"
+            add("market_live", query, "market", recent=True)
+            add("bing_market", news_q, "bing_news", recent=True)
+            add("gnews_market", news_q, "gnews", recent=True, section=mkt_section)
+            add("publisher_market", market_sym or topic, "publisher_rss", recent=True, section=mkt_section)
+            if include_rasp:
+                add("web_core", f"{news_q} today", "rasp")
+            add("yahoo_market", news_q, "yahoo_news", recent=True)
+            add("ddg_market", clean_label, "ddg")
+        else:
+            mkt_section = "crypto" if market_overview == "crypto" else "business"
+            news_q = core or "global financial markets today"
+            add("market_overview", query, "market_overview", recent=True)
+            add("bing_market", news_q, "bing_news", recent=True)
+            add("gnews_market", news_q, "gnews", recent=True, section=mkt_section)
+            add("publisher_market", "" if market_overview else topic, "publisher_rss", recent=True, section=mkt_section)
+            if include_rasp:
+                add("web_core", news_q, "rasp")
+            add("yahoo_market", news_q, "yahoo_news", recent=True)
     elif intent == "comparison":
         pair = _comparison_subjects(query)
         if pair:
@@ -343,29 +368,47 @@ def plan_research_angles(
         add("bing_research", core, "bing_news")
         if include_reddit:
             add("reddit_discussion", core, "reddit")
-    elif intent == "sports" and detect_sports_league(query):
-        sports_sec = "football" if section == "football" else "sport"
-        add("standings_live", topic, "standings", recent=True)
-        add("bing_sports", f"{topic} standings table", "bing_news", recent=True)
-        add("sports_news", f"{topic} standings", "gnews", recent=True, section=sports_sec)
-        add("publisher_sports", topic, "publisher_rss", recent=True, section=sports_sec)
-        if include_rasp:
-            add("web_core", f"{topic} standings table", "rasp")
-        add("yahoo_sports", f"{topic} standings", "yahoo_news", recent=True)
-        add("background", topic, "wiki")
-    elif team is not None and (intent == "sports" or categories == "news" or re.search(r"\b(?:fixture|fixtures|match|matches|schedule|lineup|score|news|transfer)\b", query, re.I)):
+    elif team is not None and (intent == "sports" or categories == "news" or wants_fixtures_or_scores or wants_standings):
         team_name = team[0]
-        team_q = f"{team_name} football fixture schedule" if re.search(r"\b(?:fixture|fixtures|match|matches|schedule|next|kick\s*off)\b", query, re.I) else f"{team_name} football news"
+        team_q = (
+            f"{team_name} football fixture schedule"
+            if wants_fixtures_or_scores
+            else f"{team_name} football news"
+        )
         add("team_live", query, "sports_team", recent=True)
+        if league is not None and wants_standings:
+            add("standings_live", league[0], "standings", recent=True)
+        elif league is not None and wants_fixtures_or_scores:
+            add("scoreboard_live", query, "scoreboard", recent=True)
         add("bing_team", team_q, "bing_news", recent=True)
         add("gnews_team", team_q, "gnews", recent=True, section="football")
         add("publisher_team", team_name, "publisher_rss", recent=True, section="football")
         if include_rasp:
-            add("web_core", team_q, "rasp")
+            add("web_core", core or team_q, "rasp")
         add("yahoo_team", f"{team_name} football", "yahoo_news", recent=True)
         add("background", team_name, "wiki")
+    elif intent == "sports" or (league is not None and (wants_standings or wants_fixtures_or_scores)):
+        sports_sec = "football" if section == "football" else "sport"
+        league_label = league[0] if league is not None else ""
+        if league is not None and wants_standings:
+            add("standings_live", league_label, "standings", recent=True)
+        if wants_fixtures_or_scores or league is None:
+            add("scoreboard_live", query, "scoreboard", recent=True)
+        news_q = (
+            f"{league_label} standings table"
+            if (league is not None and wants_standings and not wants_fixtures_or_scores)
+            else (core or league_label or "live sports scores")
+        )
+        add("bing_sports", news_q, "bing_news", recent=True)
+        add("sports_news", league_label if (league is not None and wants_standings and not wants_fixtures_or_scores) else news_q, "gnews", recent=True, section=sports_sec)
+        add("publisher_sports", league_label or topic, "publisher_rss", recent=True, section=sports_sec)
+        if include_rasp:
+            add("web_core", news_q, "rasp")
+        add("yahoo_sports", news_q, "yahoo_news", recent=True)
+        if league_label:
+            add("background", league_label, "wiki")
     elif categories == "news" or intent == "news":
-        # Always pass the real entity/topic query to news search feeds instead of blanking it!
+        # Preserve actual topic query words when present; keep empty only for generic roundups.
         feed_q = entity or ""
         search_q = entity or core
         if include_rasp:
@@ -799,12 +842,20 @@ async def run_swarm_wave_detailed(
                     hits = await fetch_sports_standings_fallback(
                         http_client, angle.query, deadline,
                     )
+                elif angle.kind == "scoreboard":
+                    hits = await fetch_sports_scoreboard_fallback(
+                        http_client, angle.query, deadline,
+                    )
                 elif angle.kind == "sports_team":
                     hits = await fetch_sports_team_fallback(
                         http_client, angle.query, deadline,
                     )
                 elif angle.kind == "market":
                     hits = await fetch_crypto_market_fallback(
+                        http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "market_overview":
+                    hits = await fetch_market_overview_fallback(
                         http_client, angle.query, deadline,
                     )
                 elif angle.kind == "bing_news":

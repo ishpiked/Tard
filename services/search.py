@@ -34,6 +34,7 @@ from services.crawler import (
     _TTLCache,
     bm25_select_sections,
     condense_search_query,
+    detect_market_overview_query,
     detect_market_query,
     detect_news_section,
     detect_sports_league,
@@ -104,7 +105,8 @@ _TIME_SENSITIVE_NEWS = re.compile(
     re.IGNORECASE,
 )
 _NEWS_CATEGORY = re.compile(
-    r"\b(?:news|headlines?|anything\s+happened|what\s+happened\s+in)\b",
+    r"\b(?:news|headlines?|top\s+stories|daily\s+brief(?:ing)?|today(?:'s)?\s+stories|"
+    r"anything\s+happened|what\s+happened\s+in)\b",
     re.IGNORECASE,
 )
 _WORLD_NEWS = re.compile(
@@ -146,7 +148,7 @@ _SPORTS_SCORE_QUERY = re.compile(
     r"schedule|schedules|calendar|upcoming|standing|standings|table|table\s+top|"
     r"top\s+of\s+the\s+table|points?\s+table|league\s+table|leader|leaders|kick\s*off|"
     r"lineup|lineups|leaderboard|stat|stats|statistics|scorers?|assists?|goals?|"
-    r"rankings?|form|golden\s+boot)\b",
+    r"rankings?|form|golden\s+boot|race|races|grand\s+prix|gp|playing|winning|tonight)\b",
     re.IGNORECASE,
 )
 _SPORTS_SUBJECT = re.compile(
@@ -471,7 +473,8 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
     public_question = re.sub(
         r"^(?:(?:hey|hi|yo|bro|bruh|dude|pls|plz|please)[,\s]+)*"
         r"(?:"
-        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:tell|give|show|send|gimme)(?:\s+me)?"
+        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:tell|give|show|send|gimme|get|fetch|grab|bring|find|check)(?:\s+me)?"
+        r"|(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?pull\s+up"
         r"|(?:do|did)\s+you\s+(?:have|got|know|see|get)"
         r"|have\s+you\s+(?:got|seen)"
         r"|you\s+(?:got|have|know|seen)"
@@ -500,7 +503,9 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
     if (_AUTOMATIC_SEARCH.search(masked) or _NEWS_CATEGORY.search(masked)
             or _ARXIV_QUERY.search(masked) or weather
             or detect_market_query(masked) is not None
-            or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None) and _SPORTS_SCORE_QUERY.search(masked))
+            or detect_market_overview_query(masked) is not None
+            or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None or detect_sports_league(masked) is not None)
+                and _SPORTS_SCORE_QUERY.search(masked))
             or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
         direct_req = _make_request(body)
@@ -598,27 +603,31 @@ _INTENT_WORDS = {
     "effects", "effect", "best", "studies", "summary", "people", "saying",
     "citations", "citation", "references", "reference", "reviews", "review", "fact",
     "gimme", "let", "some", "anything", "something", "stuff", "things", "give", "show", "tell",
+    "pull", "up", "fetch", "grab", "bring", "story", "stories", "daily", "feed",
     "fixture", "fixtures", "schedule", "schedules", "upcoming", "kickoff", "lineup", "lineups",
     "transfer", "transfers", "injury", "injuries", "rumor", "rumors", "rumour", "rumours",
     "market", "markets", "spot", "quote", "quotes", "worth", "trading", "mcap", "cap",
+    "race", "races", "notes", "stats",
     "aaj", "kal", "kya", "hai", "ka", "ki", "ke", "batao", "kaun", "kab",
 }
 
 
 def _intent_kind(query):
-    if re.search(r"\b(?:compare|versus|vs|disputed|difference)\b", query, re.I):
-        return "comparison"
     if _WEATHER_QUERY.search(query) and _extract_weather_location(query):
         return "weather"
-    if detect_market_query(query) is not None:
+    if (detect_market_query(query) is not None
+            or detect_market_overview_query(query) is not None
+            or re.search(r"\b(?:stock|stocks|share\s+price|market\s+cap|trading\s+at)\b", query, re.I)):
         return "market"
     if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None or detect_sports_league(query) is not None)
             and (_SPORTS_SCORE_QUERY.search(query)
                  or (detect_sports_league(query) is not None
                      and re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I)))):
         return "sports"
-    if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|"
-                 r"implementation|runtime|syntax|technical|versions?)\b", query, re.I):
+    if re.search(r"\b(?:compare|versus|vs|disputed|difference)\b", query, re.I):
+        return "comparison"
+    if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|changelog|"
+                 r"release\s+notes?|implementation|runtime|syntax|technical|versions?)\b", query, re.I):
         return "technical"
     if _NEWS_CATEGORY.search(query) or re.search(r"\b(?:today|latest|recent)\b", query, re.I):
         return "news"
@@ -668,7 +677,10 @@ def _entity_from_query(query):
         terms = {term for term in terms if not term.isnumeric()}
     if _NEWS_CATEGORY.search(query):
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
-                  "day", "summary", "tech", "technology", "science", "business", "sport", "sports"}
+                  "day", "summary", "tech", "technology", "science", "business", "sport", "sports",
+                  "story", "stories", "daily", "feed", "pull", "up", "fetch", "grab", "bring", "get"}
+    if detect_sports_team(query) is not None and (_SPORTS_SCORE_QUERY.search(query) or _NEWS_CATEGORY.search(query)):
+        return detect_sports_team(query)[0]
     if (detect_sports_league(query) is not None
             and (_SPORTS_SCORE_QUERY.search(query)
                  or re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I))):
@@ -680,6 +692,8 @@ def _entity_from_query(query):
         team_info = detect_sports_team(query)
         if team_info is not None:
             return team_info[0]
+        if re.search(r"\b(?:f1|formula\s*1|formula\s+one)\b", query, re.I):
+            return "Formula 1"
         teams = terms - {term for term in terms if _SPORTS_SUBJECT.fullmatch(term)}
         terms = teams or terms
     return " ".join(word for word in _WORD.findall(query) if word.lower() in terms)
@@ -810,21 +824,29 @@ _LIVE_STRUCTURED_SOURCES = frozenset({
     "open_meteo",
     "espn_standings",
     "espn_schedule",
+    "espn_scoreboard",
     "coingecko_api",
+    "coingecko_global",
+    "coingecko_trending",
     "coinbase_api",
     "binance_api",
     "kraken_api",
     "yahoo_finance",
+    "yahoo_trending",
     "frankfurter_fx",
 })
 _LIVE_SOURCE_BOOSTS = {
     "espn_standings": 22.0,
     "espn_schedule": 20.0,
+    "espn_scoreboard": 20.0,
     "coingecko_api": 22.0,
+    "coingecko_global": 21.0,
+    "coingecko_trending": 19.0,
     "binance_api": 20.0,
     "coinbase_api": 19.0,
     "kraken_api": 18.0,
     "yahoo_finance": 20.0,
+    "yahoo_trending": 18.0,
     "frankfurter_fx": 20.0,
     "open_meteo": 12.0,
 }
@@ -1504,6 +1526,14 @@ class SearchClient:
             categories=request.categories,
             deadline=deadline,
         )]
+        if self.searxng_base_url and _deadline_remaining(deadline) > 0.8:
+            sx_query = condense_search_query(
+                request.query,
+                request.entity,
+                intent=request.intent,
+                categories=request.categories,
+            ) or request.query
+            tasks.append(self._run_searxng(sx_query, request, deadline))
         if (
             self.reddit_client is not None
             and self.reddit_client.enabled
@@ -1520,6 +1550,22 @@ class SearchClient:
         if not hits:
             return ()
         return self._hits_to_results(hits, request)
+
+    async def _run_searxng(self, query, request, deadline):
+        hits, meta = await fetch_searxng_fallback(
+            self.crawler.http_client,
+            self.searxng_base_url,
+            query,
+            deadline,
+            time_range=request.time_range,
+            categories="news" if request.categories == "news" else "general",
+        )
+        if not hits and meta.get("unresponsive_engines"):
+            logger.warning(
+                "SearXNG reported unresponsive engines: %s.",
+                ",".join(meta["unresponsive_engines"][:5]),
+            )
+        return hits
 
     async def _run_swarm_research(self, request, deadline, on_event, started):
         """Execute multi-angle Wave 1, linked-query Wave 2, RRF fusion, and hop-2 linked crawl."""
@@ -1637,24 +1683,18 @@ class SearchClient:
 
         # Configured SearXNG/TardXNG JSON adapter provides general web discovery without hardcoded hosts.
         if self.searxng_base_url and self.crawler is not None and _deadline_remaining(deadline) > 0.8:
-            sx_hits, sx_meta = await fetch_searxng_fallback(
-                self.crawler.http_client,
-                self.searxng_base_url,
+            sx_query = condense_search_query(
                 request.query,
-                deadline,
-                time_range=request.time_range,
-                categories="news" if request.categories == "news" else "general",
-            )
+                request.entity,
+                intent=request.intent,
+                categories=request.categories,
+            ) or request.query
+            sx_hits = await self._run_searxng(sx_query, request, deadline)
             if sx_hits:
                 hits_by_angle["searxng"] = sx_hits
                 all_hits.extend(sx_hits)
                 succeeded.append("searxng")
                 angles_run += 1
-            elif sx_meta.get("unresponsive_engines"):
-                logger.warning(
-                    "SearXNG reported unresponsive engines: %s.",
-                    ",".join(sx_meta["unresponsive_engines"][:5]),
-                )
 
         if not all_hits:
             return None
