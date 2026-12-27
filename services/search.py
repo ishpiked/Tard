@@ -44,6 +44,13 @@ from services.crawler import (
     is_safe_public_url,
     run_fallback_providers,
 )
+from services.direct_urls import (
+    INDEX_KINDS,
+    classify_page,
+    classify_url,
+    discover_articles_from_page,
+    rank_discovered_articles,
+)
 from services.formatting import resolve_citations_in_rich_html
 from services.intent import acknowledgement, lookup_start, request_body, skip_lookup
 from services.planner import canonicalize_url, extract_public_urls, is_offline_request
@@ -215,6 +222,8 @@ class SearchResult:
     coverage: str = ""
     truncated: bool = False
     comments: tuple = ()
+    parent_url: str = ""
+    topic: str = ""
 
 
 @dataclass(frozen=True)
@@ -1988,6 +1997,8 @@ class SearchClient:
             ),
         )
 
+        fetched_pages: dict[str, object] = {}
+
         async def _fetch_one(url: str) -> tuple[str, SearchResult | None, DocumentResult | None]:
             if is_reddit_url(url):
                 expected_id, _, _ = parse_reddit_target(url)
@@ -2066,6 +2077,7 @@ class SearchClient:
             page = None
             if self.crawler is not None:
                 page = await self.crawler.fetch_page(url, deadline=deadline, allow_pdf=True)
+            fetched_pages[url] = page
             if page is not None and (page.word_count >= 15 or page.tables or page.faqs):
                 is_pdf = page.source_adapter == "pdf"
                 # Preserve full document sections in order for direct summaries.
@@ -2195,6 +2207,14 @@ class SearchClient:
                 results.append(replace(res, source_id=str(idx)))
                 idx += 1
 
+        explored_selected = 0
+        explored_opened = 0
+        explored_eligible = 0
+        if self.crawler is not None and self.enable_direct_crawl:
+            results, explored_selected, explored_opened, explored_eligible = await self._explore_direct_index_pages(
+                request, deadline, on_event, started, fetched_pages, results,
+            )
+
         logger.info(
             "Direct URL crawl (urls=%s, crawled=%s, duration_ms=%.1f).",
             len(safe_urls),
@@ -2213,11 +2233,168 @@ class SearchClient:
                         f"pdf_{doc.status}", (), request.query, url_outcomes=tuple(url_outcomes),
                     )
             return SearchOutcome("inaccessible", (), request.query, url_outcomes=tuple(url_outcomes))
-        partial = len(results) < len(safe_urls) or any(r.truncated or r.coverage == "partial" for r in results)
+        partial = (
+            len(results) < len(safe_urls)
+            or any(r.truncated or r.coverage == "partial" for r in results)
+            or explored_selected > explored_opened
+            or explored_eligible > explored_selected
+        )
         return SearchOutcome(
             "ok", tuple(results), request.query,
             url_outcomes=tuple(url_outcomes),
             partial=partial,
+        )
+
+    async def _explore_direct_index_pages(self, request, deadline, on_event, started, fetched_pages, results):
+        """Discover editorial links on supplied index/homepage pages and open the selected articles.
+
+        Returns (results, selected_count, opened_count, eligible_count).
+        """
+        if not (self.crawler is not None and self.enable_direct_crawl):
+            return list(results), 0, 0, 0
+        index_entries = []
+        for url, page in fetched_pages.items():
+            if page is None:
+                continue
+            if classify_page(url, page) in INDEX_KINDS:
+                index_entries.append((url, page))
+        if not index_entries:
+            return list(results), 0, 0, 0
+        candidates: list = []
+        seen_urls: set[str] = set()
+        for url, page in index_entries:
+            for article in discover_articles_from_page(url, page):
+                if article.url not in seen_urls:
+                    seen_urls.add(article.url)
+                    candidates.append(article)
+        if not candidates:
+            return list(results), 0, 0, 0
+        used = len(fetched_pages)
+        remaining = max(0, self.max_crawl_pages - used)
+        if remaining <= 0:
+            await self._emit(on_event, SearchProgress("crawling", result_count=0, domains=()))
+            return list(results), 0, 0, len(candidates)
+        ranked = rank_discovered_articles(candidates, request=request)
+        selected = ranked[:remaining]
+        if not selected:
+            return list(results), 0, 0, len(candidates)
+        urls = [article.url for article in selected]
+        await self._emit(
+            on_event,
+            SearchProgress(
+                "crawling",
+                result_count=len(urls),
+                domains=_domains([SearchResult("", u, "") for u in urls]),
+            ),
+        )
+        pages = await self.crawler.crawl_many(
+            urls,
+            deadline=deadline,
+            max_pages=remaining,
+            min_ready=min(2, len(urls)),
+            straggler_grace_seconds=1.2,
+        )
+        merged = list(results)
+        existing = {_canonical_url(r.url) for r in merged if getattr(r, "url", "")}
+        opened = 0
+        # Rasp /link= fallback for selected articles the crawler could not open.
+        missing = [article for article in selected if article.url not in pages]
+        if missing and self.base_url and not self._rasp_circuit_open():
+            deadline_left = _deadline_remaining(deadline)
+            if deadline_left > 0.6:
+                tasks = [asyncio.create_task(self._fetch_article(article.url, deadline)) for article in missing]
+                try:
+                    fetched = await asyncio.gather(*tasks, return_exceptions=True)
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                for article, data in zip(missing, fetched):
+                    if isinstance(data, Exception) or not data or not data[0]:
+                        continue
+                    text, published = data
+                    rasp_page = extract_page_content(text, article.url, "text/plain")
+                    if rasp_page is None or (rasp_page.word_count < 15 and not rasp_page.tables and not rasp_page.faqs):
+                        continue
+                    if rasp_page.published_at is None and published is not None:
+                        rasp_page = replace(rasp_page, published_at=published)
+                    pages[article.url] = rasp_page
+        for article in selected:
+            page = pages.get(article.url)
+            if page is None or page.blocked:
+                continue
+            if classify_url(page.url or article.url) in INDEX_KINDS:
+                # The target turned out to be an index/section, not an article.
+                continue
+            opened += 1
+            result = self._result_from_explored_article(article, page, request)
+            canon = _canonical_url(result.url)
+            if canon and canon in existing:
+                continue
+            if canon:
+                existing.add(canon)
+            merged.append(result)
+        # Renumber source ids so citation markers match evidence order.
+        renumbered = [
+            replace(result, source_id=str(index))
+            for index, result in enumerate(merged, 1)
+        ]
+        return renumbered, len(selected), opened, len(candidates)
+
+    def _result_from_explored_article(self, article, page, request):
+        chunks = ()
+        if page.sections and (len(page.text) <= 24000):
+            chunks = tuple(
+                SearchChunk(text=s.text, score=10.0, heading=s.heading)
+                for s in page.sections
+                if s.text
+            )
+        elif page.sections:
+            picked = bm25_select_sections(
+                page.sections,
+                request.query if request is not None else "",
+                "",
+                "general",
+                max_chunks=6,
+                max_chars_per_chunk=1600,
+            )
+            chunks = tuple(
+                SearchChunk(text=text, score=score, heading=heading)
+                for heading, text, score in picked
+                if text
+            )
+        else:
+            chunks = (SearchChunk(page.text[:24000]),)
+        doc_status = (
+            self.crawler._last_document_status.pop(article.url, None)
+            if hasattr(self.crawler, "_last_document_status")
+            else None
+        )
+        if doc_status is not None:
+            coverage = doc_status.coverage if doc_status.coverage else "full"
+            truncated = bool(doc_status.truncated)
+        else:
+            has_content = bool(page.text and page.word_count >= 15) or bool(page.tables or page.faqs)
+            coverage = "full" if has_content else "partial"
+            truncated = False
+        return SearchResult(
+            title=page.title or article.title,
+            url=page.canonical_url or page.url or article.url,
+            content=page.text[:28000],
+            chunks=chunks,
+            score=10.0,
+            published_at=page.published_at,
+            source="direct_url",
+            tables=page.tables[:3],
+            faqs=page.faqs[:4],
+            facts=page.facts[:6],
+            author=page.author,
+            site_name=page.site_name,
+            crawled=True,
+            coverage=coverage,
+            truncated=truncated,
+            parent_url=article.parent_url,
+            topic=article.section or (classify_url(article.url) or ""),
         )
 
     def _cache_ttl_for(self, request):
@@ -2590,6 +2767,15 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000):
         "Flag only the missing detail. An unknown publication date cannot establish recency.",
         f"Presentation intent ({intent}): {format_hint}",
     ]
+    if is_direct and len(outcome.results[:8]) > 1:
+        lines.append(
+            "The evidence contains a supplied homepage and multiple opened articles. "
+            "Organize the answer as a structured briefing with a separate section per distinct "
+            "story or topic. For each story explain what happened, who was involved, where and "
+            "when it happened, relevant background, consequences, and significant developments, "
+            "citing the source_id of the article that supports each claim. "
+            "Use the homepage record only for information established by the homepage itself."
+        )
     summary = getattr(outcome, "research_summary", None)
     if summary is not None:
         research_meta = {
@@ -2619,7 +2805,14 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000):
     results_slice = list(outcome.results[:8])
     count = max(1, len(results_slice))
     # Give single direct documents almost the entire remaining budget so endings survive.
-    per_result_budget = available - 260 if is_direct and count == 1 else max(400, (available // count) - 180)
+    if is_direct and count == 1:
+        per_result_budget = available - 260
+    elif is_direct:
+        # Multiple direct documents (homepage plus opened articles): split the
+        # remaining budget so one lengthy article cannot consume everything.
+        per_result_budget = max(300, (available - 260) // count)
+    else:
+        per_result_budget = max(400, (available // count) - 180)
 
     records = []
     publishers = {}
@@ -2649,6 +2842,10 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000):
             "published_utc": result.published_at.isoformat() if result.published_at else None,
             "excerpts": excerpts,
         }
+        if getattr(result, "parent_url", ""):
+            record["parent"] = (result.parent_url or "")[:200]
+        if getattr(result, "topic", ""):
+            record["topic"] = _strip_urls(result.topic)[:80]
         if getattr(result, "author", ""):
             record["author"] = _strip_urls(result.author)[:80]
         site_name = _strip_urls(getattr(result, "site_name", ""))
