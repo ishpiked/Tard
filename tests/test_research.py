@@ -3,14 +3,20 @@ import unittest
 
 import httpx
 
-from services.crawler import FallbackHit, WebCrawler
+from services.crawler import CrawledPage, FallbackHit, WebCrawler
 from services.messaging import format_search_progress
 from services.reddit import RedditClient
 from services.research import (
     ResearchAngle,
+    _comparison_subjects,
+    extract_related_terms,
+    fuse_ranked_results,
     plan_gap_angles,
+    plan_linked_angles,
+    plan_related_queries,
     plan_research_angles,
     run_swarm_wave,
+    select_linked_pages,
     should_swarm_research,
 )
 from services.search import (
@@ -117,6 +123,7 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(should_swarm_research(news))
         news_angles = plan_research_angles(news, max_angles=4, include_rasp=True)
         self.assertIn("bbc", {a.kind for a in news_angles})
+        self.assertIn("gnews", {a.kind for a in news_angles})
 
         gap = plan_gap_angles(comp, [FallbackHit("FastAPI overview", "https://a.test/1", "Body", "wikipedia")], include_reddit=True)
         self.assertTrue(any("gap_side_b" == a.name for a in gap))
@@ -241,9 +248,249 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Research coverage:", evidence)
             self.assertNotIn("https://", evidence)
             self.assertIn("Researching multiple angles", format_search_progress(SearchProgress("researching", query_label="5 angles")))
+            self.assertIn("Exploring related queries", format_search_progress(SearchProgress("expanding", query_label="3 related")))
+            self.assertIn("Following 2 linked pages", format_search_progress(SearchProgress("following", result_count=2, domains=("a.test", "b.test"))))
         finally:
             await client.close()
             await crawl_http.aclose()
+
+    def test_related_queries_linked_expansion_rrf_and_hop2_selection(self):
+        # Normal substantive queries now trigger multi-angle research too.
+        simple = build_search_request("Python 3.15 latest features")
+        self.assertTrue(should_swarm_research(simple))
+        self.assertFalse(should_swarm_research(SearchRequest("https://example.org/doc", intent="url", urls=("https://example.org/doc",))))
+
+        rel_qs = plan_related_queries(build_search_request("Compare FastAPI vs Litestar"))
+        self.assertGreaterEqual(len(rel_qs), 2)
+        self.assertTrue(any("benchmark" in q.lower() or "pros" in q.lower() for q in rel_qs))
+
+        hits = [
+            FallbackHit("Python 3.15 Free-Threaded Benchmarks", "https://a.test/1", "Free-Threaded mode and JIT Compiler improved throughput.", "rasp"),
+            FallbackHit("JIT Compiler arrives in Python 3.15", "https://b.test/2", "The new JIT Compiler and Free-Threaded build ship in 2026.", "hn_algolia"),
+        ]
+        terms = extract_related_terms(hits, query="Python 3.15 features", entity="Python")
+        self.assertTrue(any("JIT" in t or "Free-Threaded" in t for t in terms))
+
+        linked_angles, rel_topics = plan_linked_angles(
+            simple, hits, include_rasp=True, max_angles=4,
+        )
+        self.assertTrue(any(a.name.startswith("linked_") for a in linked_angles))
+        self.assertTrue(rel_topics)
+
+        # RRF rewards URLs corroborated across multiple independent angles.
+        rrf = fuse_ranked_results({
+            "angle_a": [FallbackHit("Shared", "https://shared.test/x", "s", "rasp"), FallbackHit("Only A", "https://a.test/1", "a", "rasp")],
+            "angle_b": [FallbackHit("Only B", "https://b.test/2", "b", "hn_algolia"), FallbackHit("Shared", "https://shared.test/x/", "s", "hn_algolia")],
+        })
+        self.assertGreater(rrf["https://shared.test/x"][0], rrf["https://a.test/1"][0])
+        self.assertEqual(rrf["https://shared.test/x"][1], 2)
+
+        # Hop-2 selection prefers relevant cross-domain docs over homepages/social links.
+        crawled = {
+            "https://overview.test/python": CrawledPage(
+                url="https://overview.test/python",
+                links=(
+                    ("https://x.com/python", "Python"),
+                    ("https://docs.python.org/", "Python Home"),
+                    ("https://docs.python.org/3/whatsnew/3.15.html", "Python 3.15 JIT Compiler release notes"),
+                    ("https://overview.test/python", "Self link"),
+                ),
+            ),
+        }
+        hop2 = select_linked_pages(crawled, {"https://overview.test/python"}, "Python 3.15 features", "Python", terms, limit=2)
+        self.assertEqual(hop2, ["https://docs.python.org/3/whatsnew/3.15.html"])
+
+    async def test_swarm_runs_linked_wave2_and_follows_hop2_linked_pages(self):
+        rasp_queries = []
+        crawled_urls = []
+
+        async def rasp_handler(request):
+            url = str(request.url)
+            rasp_queries.append(url)
+            if "Free-Threaded" in url or "JIT" in url:
+                return httpx.Response(200, json={"items": [{
+                    "title": "Python 3.15 JIT Deep Dive",
+                    "url": "https://jit.example.org/deep",
+                    "snippet": "Python 3.15 JIT Compiler boosts microbenchmarks by 12%.",
+                    "source": "jit.example.org",
+                }]})
+            return httpx.Response(200, json={"items": [{
+                "title": "Python 3.15 Overview Free-Threaded JIT",
+                "url": "https://overview.example.org/py315",
+                "snippet": "Python 3.15 introduces Free-Threaded mode and JIT Compiler updates.",
+                "source": "overview.example.org",
+            }]})
+
+        async def crawl_handler(request):
+            crawled_urls.append(str(request.url))
+            if request.url.host == "overview.example.org":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    "<html><head><title>Python 3.15 Overview</title></head><body><main>"
+                    "<h1>Python 3.15 Features</h1>"
+                    "<p>Python 3.15 expands Free-Threaded support and ships an improved JIT Compiler across Linux, macOS, and Windows builds.</p>"
+                    '<p>Read the full <a href="https://specs.example.org/docs/pep-jit">Python 3.15 JIT Compiler specification</a>.</p>'
+                    "</main></body></html>"
+                ))
+            if request.url.host == "specs.example.org":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    "<html><head><title>PEP JIT Specification</title></head><body><main>"
+                    "<h1>JIT Compiler Design</h1>"
+                    "<p>The copy-and-patch JIT Compiler lowers bytecode into native machine stencils with minimal startup overhead and 10% memory headroom.</p>"
+                    "</main></body></html>"
+                ))
+            if request.url.host == "jit.example.org":
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    "<html><head><title>Python 3.15 JIT Deep Dive</title></head><body><main>"
+                    "<p>Real-world benchmarks show steady Python 3.15 throughput gains for CPU-bound workloads.</p>"
+                    "</main></body></html>"
+                ))
+            if request.url.host == "hn.algolia.com":
+                return httpx.Response(200, json={"hits": [{
+                    "title": "Python 3.15 JIT Compiler discussion",
+                    "url": "https://overview.example.org/py315",
+                    "points": 220, "num_comments": 50,
+                    "created_at": "2026-12-20T00:00:00Z",
+                }]})
+            return httpx.Response(200, json={"query": {"pages": {}}})
+
+        crawl_http = httpx.AsyncClient(transport=httpx.MockTransport(crawl_handler))
+        crawler = WebCrawler(http_client=crawl_http, verify_dns=False)
+        client = SearchClient(
+            api_key="k",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(rasp_handler)),
+            base_url="https://rasp.example",
+            enable_direct_crawl=True,
+            enable_fallbacks=True,
+            enable_research=True,
+            max_research_angles=5,
+            crawler=crawler,
+            rasp_timeout_seconds=3.0,
+            deadline_seconds=10.0,
+        )
+        try:
+            req = build_search_request("Compare Python 3.15 Free-Threaded vs JIT Compiler")
+            outcome = await client.search(req)
+            self.assertEqual(outcome.status, "ok")
+            # Multiple Rasp queries ran (Wave 1 multi-query + linked Wave 2).
+            self.assertGreaterEqual(len(rasp_queries), 2)
+            # Hop-2 linked page was discovered and crawled!
+            self.assertIn("https://specs.example.org/docs/pep-jit", crawled_urls)
+            self.assertGreaterEqual(outcome.research_summary.linked_pages_crawled, 1)
+            evidence = format_search_evidence(outcome, request=req)
+            self.assertIn("linked_pages_crawled", evidence)
+            self.assertIn("copy-and-patch", evidence)
+        finally:
+            await client.close()
+            await crawl_http.aclose()
+
+    def test_smart_query_rewriting_and_conversational_routing(self):
+        from services.crawler import condense_search_query
+
+        r_news = build_search_request("what's the most latest news today, gimme a summary")
+        self.assertIsNotNone(r_news)
+        self.assertEqual((r_news.categories, r_news.entity, r_news.time_range), ("news", "", "day"))
+        self.assertEqual(
+            condense_search_query(r_news.query, r_news.entity, intent=r_news.intent, categories=r_news.categories),
+            "top world news today",
+        )
+
+        r_tech = build_search_request("any big tech news today?")
+        self.assertEqual((r_tech.categories, r_tech.entity), ("news", ""))
+        self.assertEqual(
+            condense_search_query(r_tech.query, r_tech.entity, intent=r_tech.intent, categories=r_tech.categories),
+            "latest technology news today",
+        )
+
+        r_ai = build_search_request("can you tell me the latest AI news today please, give me a quick summary")
+        self.assertIsNotNone(r_ai)
+        self.assertEqual((r_ai.categories, r_ai.entity), ("news", "AI"))
+        self.assertEqual(
+            condense_search_query(r_ai.query, r_ai.entity, intent=r_ai.intent, categories=r_ai.categories),
+            "latest AI news today",
+        )
+
+        r_ceo = build_search_request("who is the current CEO of Nvidia right now, just tell me")
+        self.assertIsNotNone(r_ceo)
+        self.assertEqual(r_ceo.entity, "Nvidia")
+
+        r_cmp = build_search_request("compare FastAPI vs Litestar and tell me which one I should pick")
+        self.assertIsNotNone(r_cmp)
+        self.assertEqual(_comparison_subjects(r_cmp.query), ("FastAPI", "Litestar"))
+
+        r_rust = build_search_request("do a deep research on why Rust async cancellation is hard, explain nicely")
+        self.assertEqual(r_rust.entity, "Rust")
+        self.assertEqual(
+            condense_search_query(r_rust.query, r_rust.entity, intent=r_rust.intent, categories=r_rust.categories),
+            "why Rust async cancellation is hard",
+        )
+
+        r_reddit = build_search_request("check reddit for what people are saying about M4 Mac Mini")
+        self.assertEqual(r_reddit.entity, "M4 Mac Mini")
+        self.assertEqual(
+            condense_search_query(r_reddit.query, r_reddit.entity, intent=r_reddit.intent, categories=r_reddit.categories),
+            "M4 Mac Mini",
+        )
+        angles = plan_research_angles(r_reddit, max_angles=6, include_rasp=True)
+        self.assertTrue(any(a.name == "reddit_indexed" and "M4 Mac Mini" in a.query for a in angles))
+
+        # Hop-2 selector skips Reddit JS-shell links.
+        crawled = {
+            "https://overview.test/post": CrawledPage(
+                url="https://overview.test/post",
+                links=(("https://www.reddit.com/r/Python/comments/abc/python_315/", "Python 3.15 thread"),),
+            ),
+        }
+        self.assertEqual(select_linked_pages(crawled, set(), "Python 3.15", "Python"), [])
+
+    async def test_reddit_direct_url_uses_oauth_when_configured(self):
+        html_crawls = []
+
+        async def handler(request):
+            if request.url.host == "www.reddit.com" and request.url.path == "/api/v1/access_token":
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            if request.url.host == "oauth.reddit.com":
+                return httpx.Response(200, json=[
+                    {"data": {"children": [{"kind": "t3", "data": {
+                        "title": "Async Tips",
+                        "subreddit_name_prefixed": "r/Python",
+                        "selftext": "Use TaskGroup for cancellation safety.",
+                        "score": 88,
+                        "num_comments": 5,
+                        "created_utc": 1798200000,
+                        "over_18": False,
+                    }}]}},
+                    {"data": {"children": [{"kind": "t1", "data": {
+                        "author": "alice",
+                        "body": "Always avoid bare except inside async cancellation paths.",
+                        "score": 31,
+                    }}]}},
+                ])
+            html_crawls.append(str(request.url))
+            return httpx.Response(200, text="<html><body>shell</body></html>")
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        crawler = WebCrawler(http_client=http, verify_dns=False)
+        reddit = RedditClient("cid", "csec", http_client=http)
+        client = SearchClient(
+            api_key="k",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            base_url="https://rasp.example",
+            enable_direct_crawl=True,
+            enable_fallbacks=True,
+            crawler=crawler,
+            reddit_client=reddit,
+        )
+        try:
+            req = build_search_request("https://www.reddit.com/r/Python/comments/abc123/async_tips/")
+            outcome = await client.search(req)
+            self.assertEqual(outcome.status, "ok")
+            self.assertEqual(outcome.results[0].source, "reddit_oauth")
+            self.assertIn("TaskGroup", outcome.results[0].content)
+            self.assertIn("31 pts", outcome.results[0].content)
+            self.assertEqual(html_crawls, [])
+        finally:
+            await client.close()
+            await http.aclose()
 
 
 if __name__ == "__main__":

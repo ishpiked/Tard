@@ -34,6 +34,7 @@ from config.settings import (
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.images import ImageUnavailable
 from services.profile import PROFILE_PHOTO_TOOL
+from services.search import strip_leaked_tool_calls
 
 logger = logging.getLogger(__name__)
 _MODEL_COOLDOWN_UNTIL = {}
@@ -728,7 +729,7 @@ async def generate_answer(
                     else "unavailable"
                 ),
             )
-        return answer
+        return strip_leaked_tool_calls(answer)
 
     for call in tool_calls:
         function = call["function"]
@@ -816,7 +817,7 @@ async def generate_answer(
                 else "unavailable"
             ),
         )
-    return answer
+    return strip_leaked_tool_calls(answer)
 
 
 def log_generation_error(error):

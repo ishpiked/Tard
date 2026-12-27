@@ -1,8 +1,9 @@
-"""Optional official Reddit OAuth API client (application-only client_credentials).
+"""Optional Reddit Data API client for pre-existing / enterprise OAuth credentials.
 
-Uses https://oauth.reddit.com strictly when REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET
-are configured. Never scrapes HTML, never bypasses login walls or bot checks, and
-never logs credentials or bearer tokens.
+Reddit ended self-service OAuth app creation (Nov 2025), blocked unauthenticated
+.json endpoints (May 2026), and closed new public Data API access (Oct 2026).
+This module stays dormant unless existing REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET
+credentials are supplied. Never scrapes HTML or bypasses login walls or bot checks.
 """
 
 from __future__ import annotations
@@ -10,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -22,6 +25,16 @@ logger = logging.getLogger(__name__)
 _TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
 _OAUTH_BASE = "https://oauth.reddit.com"
 _DEFAULT_USER_AGENT = "TardBot/1.0 (official-oauth-research)"
+_REDDIT_POST_PATH = re.compile(r"^(/r/[A-Za-z0-9_]+/comments/[A-Za-z0-9]+(?:/[^/?#]*)?)/?$")
+_REDDIT_HOST = re.compile(r"(?:^|\.)(?:reddit\.com|redd\.it)$", re.IGNORECASE)
+
+
+def is_reddit_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return bool(host and _REDDIT_HOST.search(host))
 
 
 def _utc_from_epoch(value) -> datetime | None:
@@ -290,6 +303,97 @@ class RedditClient:
                 author=p["author"],
             ))
         return hits
+
+    async def fetch_post_by_url(
+        self,
+        url: str,
+        deadline: float,
+        *,
+        comment_limit: int = 5,
+    ) -> FallbackHit | None:
+        """Fetch a single Reddit post and its top comments via official OAuth."""
+        if not self.enabled or not is_reddit_url(url):
+            return None
+        parsed = urlsplit(url)
+        match = _REDDIT_POST_PATH.match(parsed.path or "")
+        if not match:
+            return None
+        permalink = match.group(1)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.6:
+            return None
+        token = await self._access_token(timeout=min(3.5, remaining * 0.45))
+        if not token:
+            return None
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.4:
+            return None
+        try:
+            resp = await asyncio.wait_for(
+                self.http_client.get(
+                    f"{_OAUTH_BASE}{permalink}",
+                    params={"limit": max(4, comment_limit + 3), "depth": 1, "sort": "top", "raw_json": 1},
+                    headers={
+                        "Authorization": f"bearer {token}",
+                        "User-Agent": self.user_agent,
+                    },
+                    timeout=min(4.5, remaining),
+                ),
+                timeout=min(4.5, remaining),
+            )
+            if resp.status_code == 401:
+                self._token = None
+                self._token_expires_at = 0.0
+                return None
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError, ValueError):
+            return None
+        if not isinstance(data, list) or not data:
+            return None
+        post_children = (data[0].get("data") or {}).get("children") if isinstance(data[0], dict) else None
+        if not isinstance(post_children, list) or not post_children:
+            return None
+        post = (post_children[0].get("data") or {}) if isinstance(post_children[0], dict) else {}
+        if post.get("over_18"):
+            return None
+        title = _clean_text(str(post.get("title") or ""), 240)
+        if not title:
+            return None
+        subreddit = str(post.get("subreddit_name_prefixed") or "")
+        selftext = _clean_text(str(post.get("selftext") or ""), 1500)
+        score = post.get("score", 0)
+        num_comments = post.get("num_comments", 0)
+        parts = [f"Reddit post ({score} pts, {num_comments} comments)."]
+        if selftext:
+            parts.append(selftext)
+        if len(data) >= 2 and isinstance(data[1], dict):
+            comment_children = (data[1].get("data") or {}).get("children") or []
+            added = 0
+            for child in comment_children:
+                if not isinstance(child, dict) or child.get("kind") != "t1":
+                    continue
+                body_data = child.get("data") or {}
+                author = str(body_data.get("author") or "")
+                body = str(body_data.get("body") or "")
+                if author in {"AutoModerator", "[deleted]"} or body in {"[deleted]", "[removed]"}:
+                    continue
+                cleaned = _clean_text(body, 360)
+                if len(cleaned) < 20:
+                    continue
+                parts.append(f"Comment ({body_data.get('score', 0)} pts): {cleaned}")
+                added += 1
+                if added >= comment_limit:
+                    break
+        return FallbackHit(
+            title=(f"[{subreddit}] {title}" if subreddit else title)[:240],
+            url=f"https://www.reddit.com{permalink}",
+            content="\n".join(parts)[:3200],
+            source="reddit_oauth",
+            published_at=_utc_from_epoch(post.get("created_utc")),
+            author=str(post.get("author") or "")[:80],
+        )
 
 
 def create_reddit_client() -> RedditClient | None:

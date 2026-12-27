@@ -7,12 +7,18 @@ import httpx
 from services.crawler import (
     PageSection,
     WebCrawler,
+    _parse_espn_standings_html,
     bm25_select_sections,
     condense_search_query,
+    detect_news_section,
+    detect_sports_league,
     extract_page_content,
     fetch_arxiv_fallback,
     fetch_bbc_rss_fallback,
+    fetch_github_fallback,
+    fetch_google_news_rss_fallback,
     fetch_hn_fallback,
+    fetch_package_fallback,
     fetch_stackexchange_fallback,
     fetch_weather_fallback,
     fetch_wikipedia_fallback,
@@ -27,6 +33,7 @@ from services.search import (
     SearchRequest,
     build_search_request,
     format_search_evidence,
+    strip_leaked_tool_calls,
 )
 
 
@@ -413,6 +420,112 @@ class ExtendedRichFormattingTests(unittest.TestCase):
         plain = presentation_guidance("yo", "group")
         self.assertNotIn("Web result layout:", plain)
 
+    def test_transcript_regressions_routing_standings_urls_and_tool_leak_strip(self):
+        # 1. Singular "standing" and "table top" for La Liga route to sports standings.
+        r1 = build_search_request("what's the league standing on la liga")
+        self.assertEqual((r1.intent, r1.entity), ("sports", "La Liga"))
+        r2 = build_search_request("who's table top in la liga")
+        self.assertEqual((r2.intent, r2.entity), ("sports", "La Liga"))
+        self.assertEqual(detect_sports_league("La Liga")[3], "https://www.espn.com/soccer/standings/_/league/esp.1")
+
+        # 2. Conversational fillers stripped cleanly for news.
+        r3 = build_search_request("let it be, gimme some tech news")
+        self.assertEqual((r3.categories, r3.entity), ("news", ""))
+        self.assertEqual(detect_news_section(r3.query), "technology")
+        r4 = build_search_request("gimme some news")
+        self.assertEqual((r4.categories, r4.entity), ("news", ""))
+        r5 = build_search_request("anything happened in india?")
+        self.assertEqual((r5.categories, r5.entity), ("news", "india"))
+        self.assertEqual(detect_news_section(r5.query), "india")
+
+        # 3. Direct public URLs (non-YouTube, non-Telegram) route to direct crawler.
+        r6 = build_search_request("https://www.bbc.com/news/articles/cqlyyvv34eydo")
+        self.assertEqual(r6.intent, "url")
+        self.assertEqual(r6.urls, ("https://www.bbc.com/news/articles/cqlyyvv34eydo",))
+        self.assertIsNone(build_search_request("http://127.0.0.1/secret"))
+
+        # 4. ESPN side-by-side dual standings tables zip into one Markdown table.
+        espn_html = """
+        <table><tr><th>2026-2027</th></tr>
+        <tr><td>1 BAR Barcelona</td></tr>
+        <tr><td>2 RMA Real Madrid</td></tr></table>
+        <table><tr><th>GP</th><th>W</th><th>D</th><th>L</th><th>F</th><th>A</th><th>GD</th><th>P</th></tr>
+        <tr><td>18</td><td>17</td><td>0</td><td>1</td><td>71</td><td>18</td><td>+53</td><td>51</td></tr>
+        <tr><td>18</td><td>14</td><td>1</td><td>3</td><td>47</td><td>14</td><td>+33</td><td>43</td></tr></table>
+        """
+        hit = _parse_espn_standings_html(espn_html, "La Liga", "https://www.espn.com/soccer/standings/_/league/esp.1")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.source, "espn_standings")
+        self.assertIn("| 1 | Barcelona | 18 | 17 | 0 | 1 | +53 | 51 |", hit.extra_tables[0])
+        self.assertIn("| 2 | Real Madrid | 18 | 14 | 1 | 3 | +33 | 43 |", hit.extra_tables[0])
+
+        # 5. Leaked raw pseudo-tool-call lines are stripped cleanly.
+        leaked = 'I will check.\nsearch_web\n{"query":"La Liga 2026-27 table standings"}\nDone.'
+        self.assertEqual(strip_leaked_tool_calls(leaked), "I will check.\n\nDone.")
+        self.assertEqual(strip_leaked_tool_calls('search_web\n{"query":"x"}'), "")
+
+    def test_next_data_ssr_and_definition_list_extraction(self):
+        html = (
+            '<html><head><script id="__NEXT_DATA__" type="application/json">'
+            '{"props":{"pageProps":{"article":{"headline":"Next.js SSR Deep Dive",'
+            '"publishedAt":"2026-12-26T12:00:00Z","articleBody":"This modern web framework '
+            'embeds full server rendered article content inside hydration JSON payloads."}}}}'
+            '</script></head><body><div id="__next"></div></body></html>'
+        )
+        page = extract_page_content(html, "https://modern.example/post")
+        self.assertEqual(page.title, "Next.js SSR Deep Dive")
+        self.assertIn("server rendered article content", page.text)
+        self.assertIsNotNone(page.published_at)
+
+        dl_html = "<html><body><dl><dt>Latency</dt><dd>Under 20 ms across regions.</dd></dl></body></html>"
+        dl_page = extract_page_content(dl_html, "https://docs.example/specs")
+        self.assertIn("**Latency**: Under 20 ms", dl_page.text)
+
+    def test_github_and_package_fallbacks_parse_cleanly(self):
+        async def run():
+            async def handler(request):
+                if request.url.host == "api.github.com":
+                    return httpx.Response(200, json={"items": [{
+                        "full_name": "fastapi/fastapi",
+                        "html_url": "https://github.com/fastapi/fastapi",
+                        "description": "High performance Python API framework.",
+                        "stargazers_count": 105000,
+                        "language": "Python",
+                        "license": {"spdx_id": "MIT"},
+                        "topics": ["python", "api"],
+                        "pushed_at": "2026-12-26T00:00:00Z",
+                    }]})
+                if request.url.host == "pypi.org":
+                    return httpx.Response(200, json={"info": {
+                        "name": "httpx",
+                        "version": "0.29.0",
+                        "summary": "The next generation HTTP client.",
+                        "requires_python": ">=3.10",
+                        "license": "BSD-3-Clause",
+                    }})
+                if request.url.host == "registry.npmjs.org":
+                    return httpx.Response(200, json={
+                        "name": "vite",
+                        "version": "8.4.6",
+                        "description": "Next generation frontend tooling.",
+                        "license": "MIT",
+                    })
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+                dl = __import__("asyncio").get_running_loop().time() + 5.0
+                gh = await fetch_github_fallback(c, "fastapi", dl)
+                self.assertEqual(gh[0].source, "github_api")
+                self.assertIn("105,000", gh[0].content)
+                pypi = await fetch_package_fallback(c, "httpx python latest version", dl)
+                self.assertEqual(pypi[0].source, "pypi_api")
+                self.assertIn("0.29.0", pypi[0].content)
+                npm = await fetch_package_fallback(c, "vite npm version", dl)
+                self.assertEqual(npm[0].source, "npm_registry")
+                self.assertIn("8.4.6", npm[0].content)
+
+        __import__("asyncio").run(run())
+
     def test_markdown_json_and_rss_extractors(self):
         md = extract_page_content(
             "# Rich Messages\n\n## Limits\n\nUp to 32768 characters and 500 blocks.",
@@ -441,6 +554,153 @@ class ExtendedRichFormattingTests(unittest.TestCase):
         self.assertEqual(rss.title, "World Feed")
         self.assertEqual(rss.sections[0].heading, "Summit Opens")
         self.assertIsNotNone(rss.published_at)
+
+    def test_skip_stack_mismatch_and_wrapper_classes_preserve_article(self):
+        html = """
+        <html><head><title>Resilient Parse</title></head>
+        <body>
+            <div class="cookie-banner"><span>Accept cookies</div>
+            <div class="page-wrapper with-sidebar has-banner">
+                <article>
+                    <h1>Why Resilient Parsing Matters</h1>
+                    <p>Read <a href="https://docs.example.org/spec">Specification</a> <b>notes</b> carefully.</p>
+                    <p>This article explains how Cloudflare and verify you are human challenges work in modern web architecture,
+                    including rate limiting, TLS fingerprinting, browser integrity checks, and legitimate official API access
+                    for reliable retrieval across diverse documentation and news websites around the world.</p>
+                </article>
+            </div>
+        </body></html>
+        """
+        page = extract_page_content(html, "https://blog.example.org/post")
+        self.assertFalse(page.blocked)
+        self.assertIn("Resilient Parsing Matters", page.text)
+        self.assertIn("Specification notes", page.text)
+        self.assertIn("official API access", page.text)
+        self.assertNotIn("Accept cookies", page.text)
+        self.assertTrue(any(u == "https://docs.example.org/spec" for u, _ in page.links))
+
+    def test_relaxed_fallback_and_relaxed_json_ld_parsing(self):
+        # Unusual wrapper class (e.g. "banner") wrapping the entire article triggers relaxed fallback.
+        html = (
+            "<html><head><title>Wrapped Docs</title>"
+            '<script type="application/ld+json"><!-- {"@type":"Article","headline":"Wrapped Docs","datePublished":"2026-12-25T10:00:00Z",} --></script>'
+            "</head><body>"
+            '<div class="banner">'
+            "<h1>Wrapped Docs</h1>"
+            "<p>" + " ".join(["Important technical release notes covering performance, security, memory efficiency, and compatibility updates."] * 10) + "</p>"
+            "</div></body></html>"
+        )
+        page = extract_page_content(html, "https://legacy.example.org/docs")
+        self.assertFalse(page.blocked)
+        self.assertIn("Important technical release notes", page.text)
+        self.assertIsNotNone(page.published_at)
+
+    def test_official_api_adapters_and_406_retry_and_meta_refresh(self):
+        async def run():
+            seen_accepts = []
+
+            async def handler(request):
+                host = request.url.host
+                path = request.url.path
+                if host == "en.wikipedia.org" and path.startswith("/wiki/"):
+                    return httpx.Response(403)
+                if host == "en.wikipedia.org" and path == "/w/api.php":
+                    return httpx.Response(200, json={"query": {"pages": {"1": {
+                        "title": "Rust (programming language)",
+                        "extract": "Rust is a general-purpose programming language emphasizing performance, type safety, and concurrency.",
+                        "fullurl": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                        "touched": "2026-12-20T00:00:00Z",
+                        "links": [{"title": "Cargo (software)"}],
+                    }}}})
+                if host == "stackoverflow.com":
+                    return httpx.Response(403)
+                if host == "api.stackexchange.com" and "/answers" in path:
+                    return httpx.Response(200, json={"items": [{
+                        "score": 55, "is_accepted": True,
+                        "body": "<p>Use asyncio.TaskGroup for structured concurrency in Python 3.11+.</p>",
+                    }]})
+                if host == "api.stackexchange.com":
+                    return httpx.Response(200, json={"items": [{
+                        "title": "How to manage asyncio tasks?",
+                        "body": "<p>I want clean cancellation semantics.</p>",
+                        "last_activity_date": 1798300000,
+                    }]})
+                if host == "strict.example.org":
+                    seen_accepts.append(request.headers.get("accept"))
+                    if request.headers.get("accept") != "*/*":
+                        return httpx.Response(406)
+                    return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                        "<html><body><main><p>" + "Detailed benchmark report for modern async clients. " * 10 + "</p></main></body></html>"
+                    ))
+                if host == "redir.example.org" and path == "/old":
+                    return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                        '<html><head><meta http-equiv="refresh" content="0; url=https://redir.example.org/new"></head><body></body></html>'
+                    ))
+                if host == "redir.example.org" and path == "/new":
+                    return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                        "<html><body><main><p>" + "Arrived at canonical destination page with complete article text. " * 8 + "</p></main></body></html>"
+                    ))
+                if host == "api.openalex.org":
+                    return httpx.Response(200, json={"results": [{
+                        "title": "Sparse Attention Advances",
+                        "publication_date": "2026-11-15",
+                        "cited_by_count": 42,
+                        "primary_location": {"landing_page_url": "https://arxiv.org/abs/2611.12345"},
+                        "authorships": [{"author": {"display_name": "Grace Hopper"}}],
+                        "concepts": [{"display_name": "Transformer"}],
+                        "abstract_inverted_index": {"Sparse": [0], "attention": [1], "scales": [2], "linearly.": [3]},
+                    }]})
+                if host == "developer.mozilla.org":
+                    return httpx.Response(200, json={"documents": [{
+                        "title": "Fetch API",
+                        "summary": "The Fetch API provides an interface for fetching resources.",
+                        "mdn_url": "/en-US/docs/Web/API/Fetch_API",
+                    }]})
+                if host == "www.wikidata.org":
+                    return httpx.Response(200, json={"search": [{
+                        "label": "Python",
+                        "description": "general-purpose programming language",
+                        "concepturi": "http://www.wikidata.org/entity/Q28865",
+                    }]})
+                return httpx.Response(404)
+
+            from services.crawler import fetch_mdn_fallback, fetch_openalex_fallback, fetch_wikidata_fallback
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+                crawler = WebCrawler(http_client=c, verify_dns=False)
+                wiki_page = await crawler.fetch_page("https://en.wikipedia.org/wiki/Rust_(programming_language)")
+                self.assertIsNotNone(wiki_page)
+                self.assertEqual(wiki_page.source_adapter, "wikipedia_api")
+                self.assertIn("concurrency", wiki_page.text)
+                self.assertTrue(wiki_page.links)
+
+                so_page = await crawler.fetch_page("https://stackoverflow.com/questions/999/asyncio")
+                self.assertIsNotNone(so_page)
+                self.assertEqual(so_page.source_adapter, "stackexchange_api")
+                self.assertIn("TaskGroup", so_page.text)
+
+                retry_page = await crawler.fetch_page("https://strict.example.org/data")
+                self.assertIsNotNone(retry_page)
+                self.assertIn("*/*", seen_accepts)
+
+                mr_page = await crawler.fetch_page("https://redir.example.org/old")
+                self.assertIsNotNone(mr_page)
+                self.assertIn("canonical destination", mr_page.text)
+
+                dl = __import__("asyncio").get_running_loop().time() + 5.0
+                oa = await fetch_openalex_fallback(c, "sparse attention", dl)
+                self.assertEqual(oa[0].source, "openalex")
+                self.assertIn("Sparse attention scales linearly.", oa[0].content)
+                self.assertIn("Grace Hopper", oa[0].author)
+
+                mdn = await fetch_mdn_fallback(c, "fetch api", dl)
+                self.assertEqual(mdn[0].source, "mdn_docs")
+
+                wd = await fetch_wikidata_fallback(c, "Python", dl)
+                self.assertEqual(wd[0].source, "wikidata")
+                self.assertTrue(wd[0].url.startswith("https://"))
+
+        __import__("asyncio").run(run())
 
 
 if __name__ == "__main__":

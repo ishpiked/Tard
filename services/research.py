@@ -12,16 +12,30 @@ import asyncio
 import logging
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from services.crawler import (
     FallbackHit,
     condense_search_query,
+    detect_news_section,
+    detect_sports_league,
     fetch_arxiv_fallback,
     fetch_bbc_rss_fallback,
+    fetch_devto_fallback,
+    fetch_github_fallback,
+    fetch_google_news_rss_fallback,
     fetch_hn_fallback,
+    fetch_mdn_fallback,
+    fetch_openalex_fallback,
+    fetch_package_fallback,
+    fetch_sports_standings_fallback,
     fetch_stackexchange_fallback,
+    fetch_tech_rss_fallback,
+    fetch_wikidata_fallback,
     fetch_wikipedia_fallback,
+    is_safe_public_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,11 +59,61 @@ _COMMUNITY_INTENT = re.compile(
 )
 
 
+_LINK_NOISE_WORDS = frozenset({
+    "about", "after", "again", "against", "also", "always", "another", "article",
+    "articles", "available", "because", "before", "being", "below", "between",
+    "both", "button", "category", "click", "comment", "comments", "company",
+    "contact", "content", "continue", "cookie", "cookies", "copyright", "could",
+    "create", "daily", "details", "discussion", "edition", "email", "english",
+    "every", "example", "featured", "feedback", "first", "follow", "footer",
+    "found", "general", "getting", "global", "google", "great", "guide", "here",
+    "home", "hours", "however", "image", "including", "index", "information",
+    "latest", "learn", "legal", "license", "links", "loading", "login", "making",
+    "media", "menu", "minutes", "month", "months", "newsletter", "next", "notes",
+    "notice", "number", "official", "online", "other", "overview", "page", "pages",
+    "people", "photo", "platform", "please", "policy", "popular", "post", "posts",
+    "power", "powered", "press", "previous", "privacy", "profile", "public", "quick",
+    "read", "reading", "recent", "reddit", "register", "related", "report", "rights",
+    "search", "section", "security", "select", "series", "service", "services",
+    "settings", "share", "should", "shown", "since", "sitemap", "skip", "social",
+    "source", "sources", "start", "started", "state", "still", "story", "stories",
+    "subscribe", "support", "system", "table", "terms", "thank", "their", "there",
+    "these", "thing", "things", "think", "those", "three", "through", "today",
+    "topic", "topics", "total", "twitter", "under", "update", "updated", "updates",
+    "using", "version", "video", "videos", "views", "website", "weeks", "welcome",
+    "where", "which", "while", "wikipedia", "within", "without", "world", "would",
+    "years", "youtube", "january", "february", "march", "april", "june", "july",
+    "august", "september", "october", "november", "december", "monday", "tuesday",
+    "wednesday", "thursday", "friday", "saturday", "sunday", "https", "http", "www",
+    "com", "org", "net", "html", "php", "points", "reactions", "votes", "answer",
+    "answered", "question", "tags", "score", "stars", "language", "github", "pypi",
+    "npm", "arxiv", "stack", "overflow", "hacker", "news",
+})
+_LINK_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
+    "how", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "this",
+    "to", "was", "were", "what", "when", "where", "which", "who", "why", "will", "with",
+})
+_WEB_TECH_HINT = re.compile(
+    r"\b(?:js|javascript|ts|typescript|css|html|dom|http|fetch|web|browser|cors|svg|webgl|canvas|pwa|websocket|css)\b",
+    re.IGNORECASE,
+)
+_SOCIAL_SKIP_HOSTS = frozenset({
+    "facebook.com", "www.facebook.com", "x.com", "twitter.com", "instagram.com",
+    "tiktok.com", "linkedin.com", "www.linkedin.com", "pinterest.com", "youtube.com",
+    "www.youtube.com", "youtu.be", "t.me", "telegram.me",
+    "reddit.com", "www.reddit.com", "old.reddit.com", "redd.it",
+})
+_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.+#/-]{1,28}")
+_PROPER_PHRASE_RE = re.compile(r"\b([A-Z][A-Za-z0-9+#.-]+(?:\s+[A-Z0-9][A-Za-z0-9+#.-]+){0,2})\b")
+_VERSION_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\s+\d+(?:\.\d+){1,2}|\bv?\d+\.\d+(?:\.\d+)?)\b")
+
+
 @dataclass(frozen=True)
 class ResearchAngle:
     name: str
     query: str
-    kind: str  # "rasp" | "wiki" | "hn" | "arxiv" | "bbc" | "stackexchange" | "reddit"
+    kind: str  # "rasp" | "wiki" | "hn" | "arxiv" | "openalex" | "bbc" | "gnews" | "tech_rss" | "stackexchange" | "github" | "package" | "mdn" | "devto" | "wikidata" | "reddit" | "standings"
     recent: bool = False
     section: str = "world"
 
@@ -65,29 +129,47 @@ class ResearchSummary:
     covered_angles: tuple[str, ...] = ()
     gaps: tuple[str, ...] = ()
     duration_ms: float = 0.0
+    queries_run: int = 0
+    linked_queries: tuple[str, ...] = ()
+    linked_pages_crawled: int = 0
+    related_topics: tuple[str, ...] = ()
 
 
 def should_swarm_research(request) -> bool:
-    """Route multi-aspect, comparison, controversy, and community questions to the swarm."""
+    """Route substantive web searches through multi-angle research; keep weather & direct URLs direct."""
     if request is None:
         return False
-    if getattr(request, "intent", "") == "weather":
+    intent = getattr(request, "intent", "") or ""
+    if intent in {"weather", "url"}:
         return False
+    if getattr(request, "urls", ()):
+        return False
+    if intent == "sports" and detect_sports_league(getattr(request, "query", "")):
+        return True
     if getattr(request, "requires_multiple", False):
         return True
-    if getattr(request, "intent", "") == "comparison":
+    if intent in {"comparison", "technical", "news"}:
         return True
     query = getattr(request, "query", "") or ""
-    return bool(_DEEP_RESEARCH_PATTERN.search(query))
+    if _DEEP_RESEARCH_PATTERN.search(query):
+        return True
+    # Any non-empty public query benefits from parallel multi-angle + linked research.
+    return bool(query.strip())
 
 
 def _comparison_subjects(query: str) -> tuple[str, str] | None:
-    cleaned = re.sub(r"[?!.,;:]+$", "", (query or "").strip())
+    cleaned = condense_search_query(query or "")
+    cleaned = re.sub(r"[?!.,;:]+$", "", cleaned.strip())
     match = _VS_SPLIT.match(cleaned)
     if not match:
         return None
     left = re.sub(r"(?i)^(?:compare|difference between|comparison of|which is better:?)\s+", "", match.group(1)).strip()
-    right = re.sub(r"(?i)\s+(?:comparison|specs|review|reviews|pricing|benchmark|for\s+.+)$", "", match.group(2)).strip()
+    right = re.sub(
+        r"(?i)\s+(?:comparison|specs|review|reviews|pricing|benchmark|for\s+.+|"
+        r"and\s+(?:tell|show|explain|pick|choose|give|summarize).*|which\s+(?:one|is).*)$",
+        "",
+        match.group(2),
+    ).strip()
     left = " ".join(left.split()[:4])
     right = " ".join(right.split()[:4])
     if left and right and left.lower() != right.lower():
@@ -95,10 +177,75 @@ def _comparison_subjects(query: str) -> tuple[str, str] | None:
     return None
 
 
+def plan_related_queries(request) -> tuple[str, ...]:
+    """Generate distinct, complementary sub-queries for broader multi-aspect coverage."""
+    query = (getattr(request, "query", "") or "").strip()
+    entity = (getattr(request, "entity", "") or "").strip()
+    intent = getattr(request, "intent", "general") or "general"
+    categories = getattr(request, "categories", "general") or "general"
+    core = condense_search_query(query, entity, intent=intent, categories=categories)
+    topic = entity or core
+    if not topic:
+        return ()
+
+    candidates: list[str] = []
+    if categories == "news" and not entity:
+        section = detect_news_section(query)
+        label = "" if section in {"world", "news"} else section
+        candidates.extend([
+            f"breaking {label} headlines today".replace("  ", " ").strip(),
+            f"major {label} news analysis today".replace("  ", " ").strip(),
+        ])
+    elif intent == "comparison":
+        pair = _comparison_subjects(query)
+        if pair:
+            left, right = pair
+            candidates.extend([
+                f"{left} vs {right} benchmarks performance",
+                f"{left} vs {right} pros cons tradeoffs",
+            ])
+        else:
+            candidates.append(f"{core} comparison alternatives tradeoffs")
+    elif intent == "technical":
+        candidates.extend([
+            f"{core} documentation guide",
+            f"{core} best practices pitfalls",
+        ])
+    elif categories == "news" or intent == "news":
+        candidates.extend([
+            f"{topic} latest developments",
+            f"{topic} analysis context",
+        ])
+    elif re.search(r"\b(?:price|cost|pricing|worth\s+it|buy)\b", query, re.I):
+        candidates.extend([
+            f"{core} specs",
+            f"{topic} reviews pros cons",
+        ])
+    elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
+        candidates.extend([
+            f"{core} survey benchmark",
+            f"{core} recent findings",
+        ])
+    else:
+        candidates.extend([
+            f"{core} key facts overview",
+            f"{core} analysis details",
+        ])
+
+    out: list[str] = []
+    seen = {core.lower(), query.lower()}
+    for cand in candidates:
+        norm = " ".join(cand.split()).strip()
+        if norm and norm.lower() not in seen and len(norm) <= 220:
+            seen.add(norm.lower())
+            out.append(norm)
+    return tuple(out)
+
+
 def plan_research_angles(
     request,
     *,
-    max_angles: int = 4,
+    max_angles: int = 6,
     include_rasp: bool = True,
     include_reddit: bool = False,
 ) -> tuple[ResearchAngle, ...]:
@@ -107,19 +254,21 @@ def plan_research_angles(
     entity = (getattr(request, "entity", "") or "").strip()
     intent = getattr(request, "intent", "general") or "general"
     categories = getattr(request, "categories", "general") or "general"
-    core = condense_search_query(query, entity)
+    requires_multiple = bool(getattr(request, "requires_multiple", False))
+    core = condense_search_query(query, entity, intent=intent, categories=categories)
     topic = entity or core
     wants_community = bool(_COMMUNITY_INTENT.search(query))
     wants_recent = categories == "news" or intent == "news" or bool(
         re.search(r"\b(?:latest|recent|today|current|2026|new|update|updates|news)\b", query, re.I)
     )
+    related_queries = plan_related_queries(request)
 
     angles: list[ResearchAngle] = []
     seen_keys: set[tuple[str, str]] = set()
 
     def add(name: str, q: str, kind: str, *, recent: bool = False, section: str = "world"):
         q = " ".join((q or "").split()).strip()
-        if (not q and kind != "bbc") or len(q) > 260:
+        if (not q and kind not in {"bbc", "gnews", "tech_rss"}) or len(q) > 260:
             return
         key = (kind, q.lower())
         if key in seen_keys:
@@ -127,7 +276,7 @@ def plan_research_angles(
         seen_keys.add(key)
         angles.append(ResearchAngle(name=name, query=q, kind=kind, recent=recent, section=section))
 
-    # Intent-specific specialist angles.
+    # Intent-specific specialist angles with multi-query expansion.
     if intent == "comparison":
         pair = _comparison_subjects(query)
         if pair:
@@ -139,57 +288,187 @@ def plan_research_angles(
             add("community_compare", f"{left} {right}", "hn", recent=wants_recent)
             if include_reddit:
                 add("reddit_compare", f"{left} vs {right}", "reddit")
+            elif include_rasp and wants_community:
+                add("reddit_indexed", f"site:reddit.com {left} vs {right}", "rasp")
+            if include_rasp and related_queries:
+                add("compare_depth", related_queries[0], "rasp")
         else:
             if include_rasp:
                 add("web_core", core, "rasp")
             add("background", topic, "wiki")
-            add("community_views", topic, "hn", recent=wants_recent)
+            add("community_views", core, "hn", recent=wants_recent)
             if include_reddit:
-                add("reddit_views", topic, "reddit")
+                add("reddit_views", core, "reddit")
+            if include_rasp and related_queries:
+                add("compare_depth", related_queries[0], "rasp")
     elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
         if include_rasp:
             add("web_core", core, "rasp")
-        add("papers", topic, "arxiv")
+            if requires_multiple and related_queries:
+                add("research_depth", related_queries[0], "rasp")
+        add("papers", core, "arxiv")
+        add("scholarly", core, "openalex")
         add("background", topic, "wiki")
-        add("discussion", topic, "hn")
+        add("discussion", core, "hn")
         if include_reddit:
-            add("reddit_discussion", topic, "reddit")
+            add("reddit_discussion", core, "reddit")
+    elif intent == "sports" and detect_sports_league(query):
+        add("standings_live", topic, "standings")
+        add("sports_news", f"{topic} standings", "gnews", recent=True, section="sport")
+        if include_rasp:
+            add("web_core", f"{topic} standings table", "rasp")
     elif categories == "news" or intent == "news":
+        section = detect_news_section(query)
+        bbc_q = "" if not entity or section in {"india", "asia", "technology", "business", "science", "sport", "football", "cricket", "uk", "us"} else topic
         if include_rasp:
             add("web_core", core, "rasp")
-        section = "world" if re.search(r"\b(?:world|global|international)\b", query, re.I) else "news"
-        add("news_feed", "" if not entity else topic, "bbc", recent=True, section=section)
-        add("live_discussion", topic if entity else "news", "hn", recent=True)
-        if entity:
+            if requires_multiple and related_queries:
+                add("news_context", related_queries[0], "rasp")
+        add("news_feed", bbc_q, "bbc", recent=True, section=section)
+        add("gnews_feed", bbc_q, "gnews", recent=True, section=section)
+        if section == "technology":
+            add("tech_rss", entity or "", "tech_rss", recent=True, section=section)
+            add("live_discussion", entity if entity else "technology", "hn", recent=False)
+        elif entity and section == "world":
             add("context", entity, "wiki")
+        elif entity:
+            add("entity_context", entity, "wiki")
         if include_reddit and entity:
             add("reddit_news", entity, "reddit")
     elif intent == "technical":
+        tech_q = core or topic
         if include_rasp:
-            add("web_core", core, "rasp")
-        add("qa_solutions", core, "stackexchange")
-        add("engineering_notes", topic, "hn", recent=wants_recent)
-        add("reference", topic, "wiki")
+            add("web_core", tech_q, "rasp")
+        add("qa_solutions", tech_q, "stackexchange")
+        if _WEB_TECH_HINT.search(query):
+            add("mdn_docs", tech_q, "mdn")
+        add("github_repos", tech_q, "github")
+        add("pkg_meta", entity or tech_q, "package")
+        add("dev_articles", tech_q, "devto")
+        add("engineering_notes", tech_q, "hn", recent=wants_recent)
+        add("reference", entity or tech_q, "wiki")
         if include_reddit:
-            add("reddit_tech", core, "reddit")
+            add("reddit_tech", tech_q, "reddit")
+        elif include_rasp and wants_community:
+            add("reddit_indexed", f"site:reddit.com {tech_q}", "rasp")
+        if include_rasp and requires_multiple and related_queries:
+            add("tech_depth", related_queries[0], "rasp")
     else:
         if include_rasp:
             add("web_core", core, "rasp")
         add("background", topic, "wiki")
-        add("community_discussion", topic, "hn", recent=wants_recent)
+        add("entity_facts", topic, "wikidata")
+        add("community_discussion", core, "hn", recent=wants_recent)
+        if wants_recent or requires_multiple:
+            add("recent_coverage", topic, "gnews", recent=True)
         if include_reddit:
             add("reddit_discussion", topic, "reddit")
+        elif include_rasp and wants_community:
+            add("reddit_indexed", f"site:reddit.com {topic}", "rasp")
         if wants_community and include_rasp:
             add("reviews_tradeoffs", f"{topic} reviews pros cons", "rasp")
+        elif include_rasp and requires_multiple and related_queries:
+            add("web_depth", related_queries[0], "rasp")
 
     # Keep total bounded while prioritizing Reddit when explicitly requested.
-    cap = max(2, min(7, int(max_angles)))
+    cap = max(2, min(8, int(max_angles)))
     if include_reddit and wants_community:
         reddit_angles = [a for a in angles if a.kind == "reddit"]
         other_angles = [a for a in angles if a.kind != "reddit"]
         ordered = other_angles[:max(1, cap - len(reddit_angles))] + reddit_angles
         return tuple(ordered[:cap])
     return tuple(angles[:cap])
+
+
+def extract_related_terms(
+    existing_hits: list[FallbackHit],
+    crawled_pages=(),
+    *,
+    query: str = "",
+    entity: str = "",
+    limit: int = 6,
+) -> tuple[str, ...]:
+    """Mine high-salience linked entities, subtopics, and concepts from Wave 1 evidence."""
+    base_tokens = {
+        t.lower()
+        for t in _TOKEN_RE.findall(f"{query} {entity}")
+        if t.lower() not in _LINK_STOP_WORDS
+    }
+    doc_freq: Counter[str] = Counter()
+    boost_score: Counter[str] = Counter()
+    display_form: dict[str, str] = {}
+
+    def consider(raw: str, weight: float, doc_seen: set[str]):
+        cleaned = " ".join((raw or "").split()).strip(" -_:;,./()[]{}\"'")
+        if not 3 <= len(cleaned) <= 40:
+            return
+        words = [w for w in cleaned.split() if w]
+        if not 1 <= len(words) <= 3:
+            return
+        low_words = [w.lower().strip(".,:;!?") for w in words]
+        if all(w in _LINK_STOP_WORDS or w in _LINK_NOISE_WORDS or len(w) < 2 for w in low_words):
+            return
+        if all(w in base_tokens or w in _LINK_STOP_WORDS for w in low_words):
+            return
+        if any(w in _LINK_NOISE_WORDS for w in low_words):
+            return
+        if re.fullmatch(r"\d+(?:[.,/-]\d+)*", cleaned):
+            return
+        key = " ".join(low_words)
+        if key in base_tokens or len(key) < 3:
+            return
+        # Skip candidates that are purely a substring of the core entity/query.
+        if key in (entity or "").lower() or key in (query or "").lower():
+            return
+        if key not in display_form or (raw[:1].isupper() and not display_form[key][:1].isupper()):
+            display_form[key] = cleaned
+        boost_score[key] += weight
+        if key not in doc_seen:
+            doc_seen.add(key)
+            doc_freq[key] += 1
+
+    for hit in existing_hits[:18]:
+        doc_seen: set[str] = set()
+        text = f"{hit.title} . {hit.content[:700]}"
+        for phrase in _PROPER_PHRASE_RE.findall(hit.title or ""):
+            consider(phrase, 2.2, doc_seen)
+        for phrase in _PROPER_PHRASE_RE.findall(text):
+            consider(phrase, 1.0, doc_seen)
+        for ver in _VERSION_TOKEN_RE.findall(text):
+            if any(ch.isalpha() for ch in ver):
+                consider(ver, 1.8, doc_seen)
+
+    for page in list(crawled_pages or ())[:8]:
+        doc_seen: set[str] = set()
+        for sec in getattr(page, "sections", ())[:10]:
+            if sec.heading:
+                consider(sec.heading, 2.0, doc_seen)
+        for _, anchor in getattr(page, "links", ())[:20]:
+            if 1 <= len(anchor.split()) <= 3:
+                consider(anchor, 1.5, doc_seen)
+        for faq_q, _ in getattr(page, "faqs", ())[:4]:
+            for phrase in _PROPER_PHRASE_RE.findall(faq_q):
+                consider(phrase, 1.3, doc_seen)
+
+    ranked = []
+    for key, df in doc_freq.items():
+        # Prefer terms corroborated by multiple independent sources or strongly weighted headings.
+        score = boost_score[key] + (df - 1) * 2.5
+        if df >= 2 or boost_score[key] >= 2.2:
+            ranked.append((score, display_form[key]))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+
+    selected: list[str] = []
+    seen_lower: set[str] = set()
+    for _, term in ranked:
+        low = term.lower()
+        if any(low in prev or prev in low for prev in seen_lower):
+            continue
+        seen_lower.add(low)
+        selected.append(term)
+        if len(selected) >= limit:
+            break
+    return tuple(selected)
 
 
 def plan_gap_angles(
@@ -227,22 +506,214 @@ def plan_gap_angles(
     return tuple(followups[:2])
 
 
-async def run_swarm_wave(
+def plan_linked_angles(
+    request,
+    existing_hits: list[FallbackHit],
+    *,
+    crawled_pages=(),
+    seen_angles: set[tuple[str, str]] | None = None,
+    include_rasp: bool = True,
+    include_reddit: bool = False,
+    max_angles: int = 4,
+) -> tuple[tuple[ResearchAngle, ...], tuple[str, ...]]:
+    """Build Wave 2 combining coverage gaps and linked follow-up queries discovered from Wave 1.
+
+    Returns (angles, related_topics).
+    """
+    query = (getattr(request, "query", "") or "").strip()
+    entity = (getattr(request, "entity", "") or "").strip()
+    intent = getattr(request, "intent", "general") or "general"
+    categories = getattr(request, "categories", "general") or "general"
+    core = condense_search_query(query, entity)
+    topic = entity or core
+    seen = set(seen_angles or ())
+
+    angles: list[ResearchAngle] = []
+
+    def add(angle: ResearchAngle):
+        q = " ".join((angle.query or "").split()).strip()
+        if not q or len(q) > 260:
+            return
+        key = (angle.kind, q.lower())
+        if key in seen:
+            return
+        seen.add(key)
+        angles.append(ResearchAngle(angle.name, q, angle.kind, recent=angle.recent, section=angle.section))
+
+    for gap in plan_gap_angles(request, existing_hits, include_reddit=include_reddit):
+        add(gap)
+
+    related = extract_related_terms(
+        existing_hits,
+        crawled_pages,
+        query=query,
+        entity=entity,
+        limit=6,
+    )
+
+    if related and topic:
+        # 1. Linked query on Rasp (only when Rasp was healthy in Wave 1!).
+        for idx, term in enumerate(related[:2], 1):
+            linked_q = f"{topic} {term}"
+            if include_rasp:
+                add(ResearchAngle(f"linked_web_{idx}", linked_q, "rasp"))
+            elif categories == "news" or intent == "news":
+                add(ResearchAngle(f"linked_news_{idx}", linked_q, "gnews", recent=True, section=detect_news_section(query)))
+            elif intent == "technical":
+                add(ResearchAngle(f"linked_qa_{idx}", linked_q, "stackexchange" if idx == 1 else "hn"))
+            else:
+                add(ResearchAngle(f"linked_wiki_{idx}", term, "wiki" if idx == 1 else "hn"))
+        # 2. Cross-source linked verification on a complementary open API.
+        if len(related) >= 1 and include_rasp:
+            if intent == "technical":
+                add(ResearchAngle("linked_qa", f"{topic} {related[0]}", "stackexchange"))
+            elif categories == "news" or intent == "news":
+                add(ResearchAngle("linked_news", f"{topic} {related[0]}", "gnews", recent=True, section=detect_news_section(query)))
+            elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
+                add(ResearchAngle("linked_papers", f"{topic} {related[0]}", "openalex"))
+            else:
+                add(ResearchAngle("linked_background", related[0], "wiki"))
+
+    return tuple(angles[:max(1, max_angles)]), related
+
+
+def select_linked_pages(
+    crawled_pages: dict,
+    existing_urls: set[str],
+    query: str,
+    entity: str = "",
+    related_terms: tuple[str, ...] = (),
+    *,
+    limit: int = 3,
+) -> list[str]:
+    """Select highest-signal hop-2 linked URLs extracted from Wave 1 crawled pages."""
+    if not crawled_pages or limit <= 0:
+        return []
+    q_terms = {
+        t.lower()
+        for t in _TOKEN_RE.findall(f"{query} {entity}")
+        if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
+    }
+    rel_terms = {
+        t.lower()
+        for term in related_terms
+        for t in _TOKEN_RE.findall(term)
+        if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
+    }
+    all_terms = q_terms | rel_terms
+
+    existing_canon = set()
+    for u in existing_urls:
+        try:
+            p = urlsplit(u)
+            existing_canon.add(f"{p.scheme}://{p.netloc.lower()}{p.path.rstrip('/')}")
+        except ValueError:
+            continue
+
+    candidates: list[tuple[float, str, str]] = []
+    seen_canon = set(existing_canon)
+    for source_url, page in crawled_pages.items():
+        source_host = (urlsplit(source_url).hostname or "").lower()
+        for link_url, anchor in getattr(page, "links", ())[:30]:
+            if not is_safe_public_url(link_url):
+                continue
+            parsed = urlsplit(link_url)
+            host = (parsed.hostname or "").lower()
+            if not host or host in _SOCIAL_SKIP_HOSTS:
+                continue
+            path = parsed.path or ""
+            if path in {"", "/"}:
+                continue
+            canon = f"{parsed.scheme}://{parsed.netloc.lower()}{path.rstrip('/')}"
+            if canon in seen_canon:
+                continue
+            seen_canon.add(canon)
+
+            hay = f"{anchor} {path.replace('-', ' ').replace('_', ' ')}".lower()
+            hay_tokens = {
+                t for t in _TOKEN_RE.findall(hay)
+                if t not in _LINK_STOP_WORDS and len(t) >= 2
+            }
+            q_overlap = len(q_terms & hay_tokens)
+            rel_overlap = len(rel_terms & hay_tokens)
+            if q_overlap == 0 and rel_overlap == 0:
+                continue
+            score = q_overlap * 2.2 + rel_overlap * 1.4
+            if host != source_host:
+                score += 1.2  # Prefer independent cross-domain citations/primary sources.
+            if any(seg in path.lower() for seg in ("/docs/", "/documentation/", "/release", "/spec", "/wiki/", "/abs/", "/blog/", "/article/", "/news/", "/benchmark")):
+                score += 0.9
+            if host.endswith(("docs.python.org", "developer.mozilla.org", "arxiv.org", "github.com", "en.wikipedia.org")):
+                score += 0.8
+            if score >= 2.2:
+                candidates.append((score, link_url, host))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    selected: list[str] = []
+    chosen_hosts: set[str] = set()
+    # First pass: distinct hosts.
+    for _, url, host in candidates:
+        if host in chosen_hosts:
+            continue
+        selected.append(url)
+        chosen_hosts.add(host)
+        if len(selected) >= limit:
+            return selected
+    # Second pass: fill remaining slots if high-value subpages exist on same host.
+    for _, url, _ in candidates:
+        if url not in selected:
+            selected.append(url)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def fuse_ranked_results(
+    hits_by_angle: dict[str, list[FallbackHit]],
+    *,
+    k: int = 60,
+) -> dict[str, tuple[float, int, tuple[str, ...]]]:
+    """Reciprocal Rank Fusion (RRF) across all executed queries and angles.
+
+    Maps canonical URL -> (rrf_score, distinct_angle_count, angle_names).
+    """
+    scores: dict[str, float] = {}
+    angles_map: dict[str, list[str]] = {}
+    for angle_name, hits in (hits_by_angle or {}).items():
+        seen_in_angle: set[str] = set()
+        for rank, hit in enumerate(hits, 1):
+            url = getattr(hit, "url", "") or ""
+            try:
+                p = urlsplit(url)
+                if p.scheme not in {"http", "https"} or not p.hostname:
+                    continue
+                canon = f"{p.scheme}://{p.netloc.lower()}{p.path.rstrip('/')}"
+            except ValueError:
+                continue
+            if canon in seen_in_angle:
+                continue
+            seen_in_angle.add(canon)
+            scores[canon] = scores.get(canon, 0.0) + 1.0 / (k + rank)
+            angles_map.setdefault(canon, []).append(angle_name)
+    return {
+        canon: (score, len(names), tuple(names))
+        for canon, score in scores.items()
+        for names in (angles_map[canon],)
+    }
+
+
+async def run_swarm_wave_detailed(
     angles: tuple[ResearchAngle, ...],
     *,
     http_client,
     rasp_runner,
     reddit_client,
     deadline: float,
-    max_concurrent: int = 5,
-) -> tuple[list[FallbackHit], list[str], int]:
-    """Run all angles concurrently under a strict semaphore and deadline.
-
-    Each worker is isolated: a single failing or blocked source never trips the swarm.
-    Returns (hits, succeeded_angle_names, angles_attempted).
-    """
+    max_concurrent: int = 6,
+) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
+    """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
     if not angles:
-        return [], [], 0
+        return {}, [], 0
     sem = asyncio.Semaphore(max(1, max_concurrent))
 
     async def run_one(angle: ResearchAngle) -> tuple[str, list[FallbackHit]]:
@@ -255,13 +726,45 @@ async def run_swarm_wave(
                     hits = await rasp_runner(angle.query, deadline) if rasp_runner else []
                 elif angle.kind == "wiki":
                     hits = await fetch_wikipedia_fallback(http_client, angle.query, deadline, limit=3)
+                elif angle.kind == "wikidata":
+                    hits = await fetch_wikidata_fallback(http_client, angle.query, deadline, limit=3)
                 elif angle.kind == "hn":
                     hits = await fetch_hn_fallback(http_client, angle.query, deadline, recent=angle.recent, limit=5)
                 elif angle.kind == "arxiv":
                     hits = await fetch_arxiv_fallback(http_client, angle.query, deadline, limit=4)
+                elif angle.kind == "openalex":
+                    hits = await fetch_openalex_fallback(http_client, angle.query, deadline, limit=4)
                 elif angle.kind == "bbc":
                     hits = await fetch_bbc_rss_fallback(
-                        http_client, angle.query, deadline, section=angle.section, limit=6,
+                        http_client, angle.query, deadline, section=angle.section, limit=7,
+                    )
+                elif angle.kind == "gnews":
+                    hits = await fetch_google_news_rss_fallback(
+                        http_client, angle.query, deadline, section=angle.section, limit=7,
+                    )
+                elif angle.kind == "tech_rss":
+                    hits = await fetch_tech_rss_fallback(
+                        http_client, angle.query, deadline, limit=6,
+                    )
+                elif angle.kind == "standings":
+                    hits = await fetch_sports_standings_fallback(
+                        http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "github":
+                    hits = await fetch_github_fallback(
+                        http_client, angle.query, deadline, limit=4,
+                    )
+                elif angle.kind == "package":
+                    hits = await fetch_package_fallback(
+                        http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "mdn":
+                    hits = await fetch_mdn_fallback(
+                        http_client, angle.query, deadline, limit=3,
+                    )
+                elif angle.kind == "devto":
+                    hits = await fetch_devto_fallback(
+                        http_client, angle.query, deadline, limit=4,
                     )
                 elif angle.kind == "stackexchange":
                     hits = await fetch_stackexchange_fallback(http_client, angle.query, deadline, limit=4)
@@ -294,15 +797,41 @@ async def run_swarm_wave(
             if not task.done():
                 task.cancel()
 
-    all_hits: list[FallbackHit] = []
+    by_angle: dict[str, list[FallbackHit]] = {}
     succeeded: list[str] = []
     for res in results:
         if isinstance(res, tuple):
             name, hits = res
             if hits:
                 succeeded.append(name)
-                all_hits.extend(hits)
-    return all_hits, succeeded, len(angles)
+                by_angle[name] = hits
+    return by_angle, succeeded, len(angles)
+
+
+async def run_swarm_wave(
+    angles: tuple[ResearchAngle, ...],
+    *,
+    http_client,
+    rasp_runner,
+    reddit_client,
+    deadline: float,
+    max_concurrent: int = 6,
+) -> tuple[list[FallbackHit], list[str], int]:
+    """Run all angles concurrently under a strict semaphore and deadline.
+
+    Each worker is isolated: a single failing or blocked source never trips the swarm.
+    Returns (hits, succeeded_angle_names, angles_attempted).
+    """
+    by_angle, succeeded, count = await run_swarm_wave_detailed(
+        angles,
+        http_client=http_client,
+        rasp_runner=rasp_runner,
+        reddit_client=reddit_client,
+        deadline=deadline,
+        max_concurrent=max_concurrent,
+    )
+    all_hits = [hit for hits in by_angle.values() for hit in hits]
+    return all_hits, succeeded, count
 
 
 def summarize_research(
@@ -314,21 +843,24 @@ def summarize_research(
     started_at: float,
     reddit_configured: bool,
     query: str,
+    queries_run: int = 0,
+    linked_queries: tuple[str, ...] = (),
+    linked_pages_crawled: int = 0,
+    related_topics: tuple[str, ...] = (),
 ) -> ResearchSummary:
-    from urllib.parse import urlsplit
-
     domains = {urlsplit(r.url).hostname for r in results if getattr(r, "url", "")}
     domains.discard(None)
     crawled = sum(1 for r in results if getattr(r, "crawled", False))
     has_community = any(
-        getattr(r, "source", "") in {"hn_algolia", "reddit_oauth", "stackexchange"}
+        getattr(r, "source", "") in {"hn_algolia", "reddit_oauth", "stackexchange", "devto_api"}
         for r in results
     )
     gaps = []
     if _COMMUNITY_INTENT.search(query or "") and not any(
-        getattr(r, "source", "") == "reddit_oauth" for r in results
+        getattr(r, "source", "") == "reddit_oauth" or "reddit.com" in (getattr(r, "url", "") or "")
+        for r in results
     ) and not reddit_configured:
-        gaps.append("Reddit OAuth not configured; community context used non-Reddit sources")
+        gaps.append("Reddit public API is closed to new apps; community context used non-Reddit sources")
     if not any(getattr(r, "published_at", None) for r in results):
         gaps.append("No verified publication dates found")
     if len(domains) < 2 and results:
@@ -344,4 +876,8 @@ def summarize_research(
         covered_angles=tuple(dict.fromkeys(succeeded_angles)),
         gaps=tuple(gaps),
         duration_ms=(time.perf_counter() - started_at) * 1000,
+        queries_run=queries_run or angles_run,
+        linked_queries=tuple(linked_queries),
+        linked_pages_crawled=linked_pages_crawled,
+        related_topics=tuple(related_topics),
     )

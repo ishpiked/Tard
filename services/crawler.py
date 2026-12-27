@@ -24,17 +24,22 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _USER_AGENT = (
-    "Mozilla/5.0 (compatible; TardBot/1.0; +https://core.telegram.org/bots)"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
 )
 _ACCEPT_HEADER = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,"
-    "application/json;q=0.8,text/plain;q=0.7,*/*;q=0.1"
+    "text/markdown;q=0.8,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.2"
 )
-_MAX_PAGE_BYTES = 650_000
-_MAX_REDIRECTS = 3
-_MAX_CONCURRENT_CRAWLS = 5
-_CACHE_MAX_ENTRIES = 128
+_MAX_PAGE_BYTES = 1_500_000
+_MAX_REDIRECTS = 7
+_MAX_CONCURRENT_CRAWLS = 6
+_MAX_PER_HOST_CONCURRENT = 2
+_DNS_TIMEOUT_SECONDS = 3.5
+_CACHE_MAX_ENTRIES = 192
 _CACHE_TTL_SECONDS = 600.0
+_DNS_CACHE_TTL_SECONDS = 60.0
 _ALLOWED_CONTENT_TYPES = (
     "text/html",
     "application/xhtml+xml",
@@ -44,11 +49,26 @@ _ALLOWED_CONTENT_TYPES = (
     "text/csv",
     "text/plain",
     "application/json",
+    "application/problem+json",
+    "text/json",
     "application/ld+json",
     "application/xml",
     "text/xml",
     "application/rss+xml",
     "application/atom+xml",
+)
+_SKIP_LINK_PATH = re.compile(
+    r"/(?:login|signin|sign-in|log-in|logout|signout|signup|sign-up|register|"
+    r"auth|oauth|captcha|challenge|checkpoint|privacy(?:-policy)?|terms(?:-of-(?:use|service))?|"
+    r"cookie(?:-policy)?|legal|dmca|careers|jobs|advertise|contact-us|subscribe|"
+    r"newsletter|account|settings|cart|checkout|share|intent/tweet)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+_GENERIC_ANCHOR = re.compile(
+    r"^(?:read\s+more|learn\s+more|click\s+here|here|more|view\s+all|see\s+all|"
+    r"continue(?:\s+reading)?|next|previous|prev|back|home|menu|close|skip|"
+    r"share|tweet|like|comment|reply|subscribe|sign\s+(?:in|up)|log\s+(?:in|out))$",
+    re.IGNORECASE,
 )
 _LOGIN_REDIRECT_PATH = re.compile(
     r"/(?:login|signin|sign-in|log-in|auth|oauth|captcha|challenge|checkpoint)(?:/|$|\?)",
@@ -69,17 +89,41 @@ _BLOCK_PAGE_PATTERNS = re.compile(
 )
 _BOILERPLATE_TAGS = frozenset({
     "script", "style", "noscript", "svg", "iframe", "canvas", "template",
-    "form", "button", "select", "option", "textarea", "input", "nav",
+    "button", "select", "option", "textarea", "input", "nav",
     "dialog", "object", "embed", "applet", "map", "area",
+})
+_RELAXED_SKIP_TAGS = frozenset({
+    "script", "style", "noscript", "svg", "iframe", "canvas", "template",
+    "button", "select", "option", "textarea", "input", "nav", "object", "embed",
 })
 _CHROME_TAGS = frozenset({"header", "footer", "aside"})
 _BOILERPLATE_CLASS_ID = re.compile(
-    r"\b(?:cookie|consent|gdpr|banner|popup|modal|newsletter|subscribe|"
-    r"social[-_]?share|share[-_]?bar|breadcrumb|sidebar|widget|advert|"
-    r"ad[-_]?slot|ad[-_]?container|promo[-_]?box|related[-_]?posts|"
-    r"recommended|comment[-_]?list|comments[-_]?section|site[-_]?nav|"
-    r"top[-_]?nav|nav[-_]?menu|footer[-_]?nav|skip[-_]?link|sr[-_]?only)\b",
+    r"(?:^|\s)(?:cookie[-_]?(?:banner|bar|consent|notice|popup|modal|wall|overlay)?|"
+    r"consent[-_]?(?:banner|modal|popup|overlay|manager)?|gdpr[-_]?(?:banner|notice|modal)?|"
+    r"popup[-_]?(?:overlay|modal|box|container)?|modal[-_]?(?:overlay|backdrop|dialog)?|"
+    r"newsletter[-_]?(?:signup|box|form|banner|popup|widget)?|"
+    r"social[-_]?share|share[-_]?bar|share[-_]?buttons|breadcrumb(?:s)?|"
+    r"sidebar(?:[-_]?(?:widget|ad|promo|nav|menu|links|rail))?|ad[-_]?slot|"
+    r"ad[-_]?container|ad[-_]?banner|advert(?:isement)?|promo[-_]?box|"
+    r"related[-_]?posts|recommended[-_]?(?:posts|articles)?|"
+    r"comment[-_]?list|comments[-_]?section|site[-_]?nav|top[-_]?nav|"
+    r"nav[-_]?menu|footer[-_]?nav|skip[-_]?link|sr[-_]?only)(?=\s|$)",
     re.IGNORECASE,
+)
+_BLOCK_TITLE_PATTERNS = re.compile(
+    r"(?:just a moment\.\.\.|attention required!\s*\|\s*cloudflare|"
+    r"access denied|pardon our interruption|robot or human|security check)",
+    re.IGNORECASE,
+)
+_META_REFRESH_URL = re.compile(r"^\s*\d+\s*;\s*url\s*=\s*['\"]?([^'\"\s;>]+)", re.IGNORECASE)
+_META_CHARSET = re.compile(
+    rb"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_TECH_RSS_FEEDS = (
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index"),
+    ("TechCrunch", "https://techcrunch.com/feed/"),
+    ("The Verge", "https://www.theverge.com/rss/index.xml"),
 )
 _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
 _BLOCK_BREAK_TAGS = frozenset({
@@ -143,7 +187,85 @@ _BBC_FEEDS = {
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+    "india": "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
+    "asia": "https://feeds.bbci.co.uk/news/world/asia/rss.xml",
+    "uk": "https://feeds.bbci.co.uk/news/uk/rss.xml",
+    "us": "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml",
+    "sport": "https://feeds.bbci.co.uk/sport/rss.xml",
+    "football": "https://feeds.bbci.co.uk/sport/football/rss.xml",
+    "cricket": "https://feeds.bbci.co.uk/sport/cricket/rss.xml",
 }
+_GNEWS_TOPICS = {
+    "world": ("WORLD", "en-US", "US", "US:en"),
+    "news": ("WORLD", "en-US", "US", "US:en"),
+    "technology": ("TECHNOLOGY", "en-US", "US", "US:en"),
+    "business": ("BUSINESS", "en-US", "US", "US:en"),
+    "science": ("SCIENCE", "en-US", "US", "US:en"),
+    "sport": ("SPORTS", "en-US", "US", "US:en"),
+    "football": ("SPORTS", "en-US", "US", "US:en"),
+    "cricket": ("SPORTS", "en-IN", "IN", "IN:en"),
+    "india": ("NATION", "en-IN", "IN", "IN:en"),
+    "uk": ("NATION", "en-GB", "GB", "GB:en"),
+    "us": ("NATION", "en-US", "US", "US:en"),
+}
+_SPORTS_LEAGUES = (
+    (re.compile(r"\b(?:la\s*liga|laliga|spanish\s+league)\b", re.I),
+     "La Liga", "soccer", "esp.1", "https://www.espn.com/soccer/standings/_/league/esp.1"),
+    (re.compile(r"\b(?:premier\s+league|epl|english\s+premier)\b", re.I),
+     "Premier League", "soccer", "eng.1", "https://www.espn.com/soccer/standings/_/league/eng.1"),
+    (re.compile(r"\bserie\s+a\b", re.I),
+     "Serie A", "soccer", "ita.1", "https://www.espn.com/soccer/standings/_/league/ita.1"),
+    (re.compile(r"\bbundesliga\b", re.I),
+     "Bundesliga", "soccer", "ger.1", "https://www.espn.com/soccer/standings/_/league/ger.1"),
+    (re.compile(r"\bligue\s+1\b", re.I),
+     "Ligue 1", "soccer", "fra.1", "https://www.espn.com/soccer/standings/_/league/fra.1"),
+    (re.compile(r"\b(?:champions\s+league|ucl)\b", re.I),
+     "UEFA Champions League", "soccer", "uefa.champions", "https://www.espn.com/soccer/standings/_/league/uefa.champions"),
+    (re.compile(r"\bmls\b", re.I),
+     "MLS", "soccer", "usa.1", "https://www.espn.com/soccer/standings/_/league/usa.1"),
+    (re.compile(r"\bnba\b", re.I),
+     "NBA", "nba", "nba", "https://www.espn.com/nba/standings"),
+    (re.compile(r"\bnfl\b", re.I),
+     "NFL", "nfl", "nfl", "https://www.espn.com/nfl/standings"),
+    (re.compile(r"\bnhl\b", re.I),
+     "NHL", "nhl", "nhl", "https://www.espn.com/nhl/standings"),
+    (re.compile(r"\bmlb\b", re.I),
+     "MLB", "mlb", "mlb", "https://www.espn.com/mlb/standings"),
+)
+
+
+def detect_news_section(query: str) -> str:
+    """Map a news query to its most relevant BBC/Google News section."""
+    q = query or ""
+    if re.search(r"\b(?:tech|technology|software|ai|chips?|semiconductors?|cybersecurity|startups?|gadgets?)\b", q, re.I):
+        return "technology"
+    if re.search(r"\bindia\b|\bdelhi\b|\bmumbai\b|\bbengaluru\b|\bbangalore\b|\bchennai\b|\bkolkata\b", q, re.I):
+        return "india"
+    if re.search(r"\b(?:asia|china|japan|pakistan|bangladesh|korea)\b", q, re.I):
+        return "asia"
+    if re.search(r"\b(?:uk|britain|british|london)\b", q, re.I):
+        return "uk"
+    if re.search(r"\b(?:us|usa|america|american|washington|congress)\b", q, re.I):
+        return "us"
+    if re.search(r"\b(?:cricket|ipl|test\s+match|odi|t20)\b", q, re.I):
+        return "cricket"
+    if re.search(r"\b(?:football|soccer|la\s*liga|laliga|premier\s+league|epl|serie\s+a|bundesliga|champions\s+league|ucl)\b", q, re.I):
+        return "football"
+    if re.search(r"\b(?:sport|sports|nba|nfl|nhl|mlb|f1|formula\s*1|tennis|golf)\b", q, re.I):
+        return "sport"
+    if re.search(r"\b(?:business|finance|markets?|stocks?|economy|economic|crypto|bitcoin)\b", q, re.I):
+        return "business"
+    if re.search(r"\b(?:science|space|nasa|climate|physics|medicine|health)\b", q, re.I):
+        return "science"
+    return "world"
+
+
+def detect_sports_league(query: str) -> tuple[str, str, str, str] | None:
+    """Return (label, sport, code, standings_url) for supported leagues."""
+    for pattern, label, sport, code, url in _SPORTS_LEAGUES:
+        if pattern.search(query or ""):
+            return label, sport, code, url
+    return None
 
 
 @dataclass(frozen=True)
@@ -172,6 +294,10 @@ class CrawledPage:
     word_count: int = 0
     quality_score: float = 0.0
     blocked: bool = False
+    links: tuple[tuple[str, str], ...] = ()
+    canonical_url: str = ""
+    meta_refresh: str = ""
+    source_adapter: str = ""
 
 
 @dataclass(frozen=True)
@@ -303,22 +429,28 @@ def is_safe_public_url(url: str) -> bool:
     return ip.is_global
 
 
+_DNS_CACHE = _TTLCache(max_entries=256, ttl_seconds=_DNS_CACHE_TTL_SECONDS)
+
+
 async def _resolves_to_public_ip(url: str) -> bool:
     if not is_safe_public_url(url):
         return False
     parsed = urlsplit(url)
-    host = parsed.hostname or ""
+    host = (parsed.hostname or "").lower()
     try:
         ip = ipaddress.ip_address(host)
         return ip.is_global
     except ValueError:
         pass
+    cached = _DNS_CACHE.get(host)
+    if cached is not None:
+        return bool(cached)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     loop = asyncio.get_running_loop()
     try:
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
-            timeout=2.5,
+            timeout=_DNS_TIMEOUT_SECONDS,
         )
     except (OSError, asyncio.TimeoutError, UnicodeError):
         return False
@@ -333,8 +465,56 @@ async def _resolves_to_public_ip(url: str) -> bool:
         except ValueError:
             return False
         if not address.is_global:
+            _DNS_CACHE.set(host, False)
             return False
+    _DNS_CACHE.set(host, True)
     return True
+
+
+def _decode_bytes(raw: bytes, header_encoding: str | None = None) -> str:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    candidates = []
+    if header_encoding:
+        candidates.append(header_encoding.strip())
+    meta_match = _META_CHARSET.search(raw[:4096])
+    if meta_match:
+        try:
+            candidates.append(meta_match.group(1).decode("ascii"))
+        except UnicodeDecodeError:
+            pass
+    candidates.extend(("utf-8", "cp1252", "latin-1"))
+    seen = set()
+    best = None
+    best_bad = None
+    for enc in candidates:
+        key = enc.lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        try:
+            text = raw.decode(enc, errors="replace")
+        except LookupError:
+            continue
+        bad = text.count("\ufffd")
+        if bad == 0:
+            return text
+        if best is None or bad < best_bad:
+            best = text
+            best_bad = bad
+    return best if best is not None else raw.decode("utf-8", errors="replace")
+
+
+def _looks_like_text(raw: bytes) -> bool:
+    if not raw:
+        return False
+    sample = raw[:2048]
+    if b"\x00" in sample:
+        return False
+    printable = sum(1 for b in sample if b in (9, 10, 13) or 32 <= b <= 126 or b >= 128)
+    return printable / len(sample) >= 0.85
 
 
 def _extract_json_ld(raw_blocks: list[str]) -> dict:
@@ -430,32 +610,138 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         if main_entity:
             visit(main_entity)
 
-    for block in raw_blocks[:10]:
-        cleaned = block.strip()
-        if not cleaned or len(cleaned) > 120_000:
-            continue
+    def _parse_ld_block(raw: str):
+        cleaned = raw.strip()
+        if not cleaned or len(cleaned) > 250_000:
+            return
+        # Strip HTML comment wrappers sometimes placed inside script tags.
+        if cleaned.startswith("<!--"):
+            cleaned = re.sub(r"^<!--\s*|\s*-->$", "", cleaned).strip()
         try:
-            parsed = json.loads(cleaned)
+            visit(json.loads(cleaned))
+            return
         except (ValueError, RecursionError):
-            continue
-        visit(parsed)
+            pass
+        # Retry after stripping trailing commas before } or ].
+        fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        try:
+            visit(json.loads(fixed))
+            return
+        except (ValueError, RecursionError):
+            pass
+        # Handle concatenated JSON objects in one script block.
+        decoder = json.JSONDecoder()
+        pos = 0
+        limit = len(fixed)
+        while pos < limit:
+            while pos < limit and fixed[pos].isspace():
+                pos += 1
+            if pos >= limit:
+                break
+            try:
+                obj, pos = decoder.raw_decode(fixed, pos)
+                visit(obj)
+            except (ValueError, RecursionError):
+                break
+
+    for block in raw_blocks[:12]:
+        _parse_ld_block(block)
     return info
 
 
-class _StructuredHTMLParser(HTMLParser):
-    """Lightweight readability-inspired parser preserving headings, lists, tables, and code."""
+def _extract_next_data(raw_blocks: list[str] | str) -> dict:
+    """Pull readable article text, title, date, and descriptions from SSR hydration JSON."""
+    out = {"title": "", "description": "", "published_at": None, "body": ""}
+    blocks = [raw_blocks] if isinstance(raw_blocks, str) else list(raw_blocks or [])
+    if not blocks:
+        return out
 
-    def __init__(self):
+    paragraphs: list[str] = []
+    seen: set[str] = set()
+    budget = [0]
+
+    def walk(node, depth: int = 0):
+        if depth > 12 or budget[0] >= 7000:
+            return
+        if isinstance(node, list):
+            for item in node[:60]:
+                walk(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        for key in ("headline", "title"):
+            if not out["title"] and isinstance(node.get(key), str):
+                cand = _clean_ws(node[key])
+                if 12 <= len(cand) <= 240:
+                    out["title"] = cand
+        for key in ("description", "summary", "excerpt", "dek", "standfirst"):
+            if not out["description"] and isinstance(node.get(key), str):
+                cand = _clean_ws(node[key])
+                if 20 <= len(cand) <= 600:
+                    out["description"] = cand
+        if out["published_at"] is None:
+            for key in ("publishedAt", "datePublished", "published_at", "pubDate", "createdAt", "firstPublished"):
+                parsed = _parse_date(node.get(key))
+                if parsed is not None:
+                    out["published_at"] = parsed
+                    break
+        for key in ("articleBody", "body", "content", "text", "markdown", "lead", "paragraph"):
+            val = node.get(key)
+            if isinstance(val, str):
+                cleaned = _clean_ws(re.sub(r"<[^>]+>", " ", val))
+                if len(cleaned) >= 55 and not cleaned.startswith(("{", "[", "http", "function(", "var ")):
+                    sig = cleaned.lower()[:70]
+                    if sig not in seen:
+                        seen.add(sig)
+                        paragraphs.append(cleaned[:1600])
+                        budget[0] += len(cleaned)
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                walk(val, depth + 1)
+
+    for raw_json in blocks[:4]:
+        if not raw_json or len(raw_json) > 1_000_000:
+            continue
+        cleaned_raw = raw_json.strip()
+        if cleaned_raw.startswith(("window.", "self.", "__")):
+            eq = cleaned_raw.find("=")
+            if eq >= 0:
+                cleaned_raw = cleaned_raw[eq + 1:].strip().rstrip(";")
+        try:
+            data = json.loads(cleaned_raw)
+        except (ValueError, RecursionError):
+            continue
+        props = data.get("props", {}).get("pageProps") if isinstance(data, dict) else None
+        walk(props if isinstance(props, dict) else data)
+        if budget[0] >= 5000:
+            break
+    out["body"] = "\n\n".join(paragraphs)[:7000]
+    return out
+
+
+class _StructuredHTMLParser(HTMLParser):
+    """Lightweight readability-inspired parser preserving headings, lists, tables, code, and links."""
+
+    def __init__(self, *, relaxed: bool = False):
         super().__init__(convert_charrefs=True)
+        self.relaxed = relaxed
         self.title = ""
         self.meta: dict[str, str] = {}
+        self.canonical_url = ""
+        self.meta_refresh = ""
         self.json_ld: list[str] = []
+        self.next_data: list[str] = []
         self.time_candidates: list[str] = []
         self.sections: list[PageSection] = []
         self.tables: list[str] = []
+        self.links: list[tuple[bool, str, str]] = []  # (in_main, href, anchor)
         self._in_title = False
         self._in_json_ld = False
+        self._in_next_data = False
+        self._in_state_script = False
         self._json_ld_buf: list[str] = []
+        self._next_data_buf: list[str] = []
+        self._state_script_buf: list[str] = []
         self._skip_depth = 0
         self._skip_stack: list[str] = []
         self._in_main_depth = 0
@@ -471,9 +757,13 @@ class _StructuredHTMLParser(HTMLParser):
         self._current_row: list[str] | None = None
         self._current_cell: list[str] | None = None
         self._in_blockquote = False
+        self._current_link_href = ""
+        self._current_link_buf: list[str] = []
         self._all_sections: list[tuple[bool, PageSection]] = []
 
     def _is_boilerplate_attr(self, tag: str, attrs_dict: dict[str, str]) -> bool:
+        if self.relaxed:
+            return tag in _RELAXED_SKIP_TAGS
         if tag in _BOILERPLATE_TAGS:
             return True
         if attrs_dict.get("aria-hidden") == "true" or attrs_dict.get("hidden") is not None:
@@ -481,10 +771,14 @@ class _StructuredHTMLParser(HTMLParser):
         role = (attrs_dict.get("role") or "").lower()
         if role in {"navigation", "banner", "contentinfo", "complementary", "dialog", "search"}:
             return True
-        marker = f"{attrs_dict.get('class', '')} {attrs_dict.get('id', '')}"
         if tag in _CHROME_TAGS and self._in_main_depth == 0:
             return True
-        if marker.strip() and tag not in {"article", "main", "body", "html"}:
+        marker = f"{attrs_dict.get('class', '')} {attrs_dict.get('id', '')}".strip()
+        if marker and tag not in {"article", "main", "body", "html", "section"}:
+            if re.search(r"\b(?:with|has|no|is)[-_](?:sidebar|banner|cookie|modal|nav|newsletter)\b", marker, re.I):
+                return False
+            if re.search(r"\b(?:layout|page|main|content|article|post)[-_](?:wrapper|container|grid|body|shell|holder)\b", marker, re.I):
+                return False
             if _BOILERPLATE_CLASS_ID.search(marker):
                 return True
         return False
@@ -542,10 +836,27 @@ class _StructuredHTMLParser(HTMLParser):
         attrs_dict = {k.lower(): (v if v is not None else "") for k, v in attrs}
 
         if tag == "meta":
-            key = (attrs_dict.get("property") or attrs_dict.get("name") or "").lower()
+            http_equiv = (attrs_dict.get("http-equiv") or "").lower()
+            if http_equiv == "refresh" and not self.meta_refresh:
+                match = _META_REFRESH_URL.match(attrs_dict.get("content") or "")
+                if match:
+                    self.meta_refresh = match.group(1).strip()
+            key = (
+                attrs_dict.get("property")
+                or attrs_dict.get("name")
+                or attrs_dict.get("itemprop")
+                or ""
+            ).lower()
             val = attrs_dict.get("content") or ""
             if key and val and key not in self.meta:
                 self.meta[key] = _clean_ws(val)[:600]
+            return
+
+        if tag == "link":
+            rel = (attrs_dict.get("rel") or "").lower().split()
+            href = (attrs_dict.get("href") or "").strip()
+            if "canonical" in rel and href and not self.canonical_url:
+                self.canonical_url = href
             return
 
         if tag == "time" and attrs_dict.get("datetime"):
@@ -553,9 +864,18 @@ class _StructuredHTMLParser(HTMLParser):
 
         if tag == "script":
             stype = (attrs_dict.get("type") or "").lower()
+            sid = (attrs_dict.get("id") or "").lower()
             if "ld+json" in stype:
                 self._in_json_ld = True
                 self._json_ld_buf.clear()
+                return
+            if sid in {"__next_data__", "__nuxt_data__", "__initial_state__", "gatsby-chunk-mapping"}:
+                self._in_next_data = True
+                self._next_data_buf.clear()
+                return
+            if not stype or "javascript" in stype:
+                self._in_state_script = True
+                self._state_script_buf.clear()
                 return
             self._skip_depth += 1
             self._skip_stack.append(tag)
@@ -580,6 +900,12 @@ class _StructuredHTMLParser(HTMLParser):
         if tag in {"article", "main"} or attrs_dict.get("role", "").lower() == "main":
             self._seen_main = True
             self._in_main_depth += 1
+
+        if tag == "a":
+            href = (attrs_dict.get("href") or "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+                self._current_link_href = href
+                self._current_link_buf.clear()
 
         if tag == "pre":
             self._flush_text()
@@ -618,6 +944,14 @@ class _StructuredHTMLParser(HTMLParser):
                 self._text_buf.append("- ")
             return
 
+        if tag == "dt":
+            if self._text_buf and not self._text_buf[-1].endswith("\n"):
+                self._text_buf.append("\n")
+            self._text_buf.append("**")
+            return
+        if tag == "dd":
+            self._text_buf.append(": ")
+            return
         if tag == "blockquote":
             self._in_blockquote = True
             if self._text_buf and not self._text_buf[-1].endswith("\n"):
@@ -635,14 +969,49 @@ class _StructuredHTMLParser(HTMLParser):
             self.json_ld.append("".join(self._json_ld_buf))
             self._json_ld_buf.clear()
             return
+        if tag == "script" and self._in_next_data:
+            self._in_next_data = False
+            self.next_data.append("".join(self._next_data_buf))
+            self._next_data_buf.clear()
+            return
+        if tag == "script" and self._in_state_script:
+            self._in_state_script = False
+            raw_js = "".join(self._state_script_buf)
+            self._state_script_buf.clear()
+            if raw_js and len(raw_js) <= 600_000:
+                if any(
+                    tok in raw_js[:400]
+                    for tok in ("__INITIAL_STATE__", "__PRELOADED_STATE__", "__NEXT_DATA__", "__NUXT__")
+                ):
+                    self.next_data.append(raw_js)
+            return
         if tag == "title" and self._in_title:
             self._in_title = False
             return
         if self._skip_depth > 0:
-            if self._skip_stack:
+            if not self._skip_stack:
+                self._skip_depth = 0
+                return
+            if tag == self._skip_stack[-1]:
                 self._skip_stack.pop()
-            self._skip_depth = max(0, self._skip_depth - 1)
+                self._skip_depth = len(self._skip_stack)
+                return
+            # Unwind up to 3 unclosed child tags inside a skipped block.
+            for back in range(1, min(4, len(self._skip_stack)) + 1):
+                if self._skip_stack[-back] == tag:
+                    del self._skip_stack[-back:]
+                    self._skip_depth = len(self._skip_stack)
+                    return
+            # Ignore stray unmatched closing tags instead of corrupting skip depth.
             return
+
+        if tag == "a" and self._current_link_href:
+            anchor = _clean_ws("".join(self._current_link_buf))[:140]
+            href = self._current_link_href
+            self._current_link_href = ""
+            self._current_link_buf.clear()
+            if anchor and len(self.links) < 80:
+                self.links.append((self._in_main_depth > 0, href, anchor))
 
         if tag == "pre" and self._in_pre:
             self._in_pre = False
@@ -677,6 +1046,12 @@ class _StructuredHTMLParser(HTMLParser):
             self._flush_text()
             return
 
+        if tag == "dt":
+            self._text_buf.append("**")
+            return
+        if tag == "dd":
+            self._text_buf.append("\n")
+            return
         if tag == "blockquote":
             self._in_blockquote = False
             self._flush_text()
@@ -691,11 +1066,19 @@ class _StructuredHTMLParser(HTMLParser):
         if self._in_json_ld:
             self._json_ld_buf.append(data)
             return
+        if self._in_next_data:
+            self._next_data_buf.append(data)
+            return
+        if self._in_state_script:
+            self._state_script_buf.append(data)
+            return
         if self._in_title:
             self.title += data
             return
         if self._skip_depth > 0:
             return
+        if self._current_link_href:
+            self._current_link_buf.append(data)
         if self._in_pre:
             self._pre_buf.append(data)
             return
@@ -708,6 +1091,8 @@ class _StructuredHTMLParser(HTMLParser):
         cleaned = re.sub(r"\s+", " ", data)
         if cleaned.strip():
             self._text_buf.append(cleaned)
+        elif cleaned and self._text_buf and not self._text_buf[-1].endswith((" ", "\n")):
+            self._text_buf.append(" ")
 
     def finish(self):
         if self._table_rows is not None:
@@ -743,6 +1128,200 @@ def _extract_facts_from_text(text: str, limit: int = 8) -> tuple[str, ...]:
     return tuple(facts)
 
 
+def _normalize_extracted_links(
+    raw_links: list[tuple[bool, str, str]],
+    base_url: str,
+    *,
+    limit: int = 40,
+) -> tuple[tuple[str, str], ...]:
+    """Filter, resolve, and deduplicate discovered outbound/internal links."""
+    base_norm = base_url.split("#", 1)[0].rstrip("/")
+    in_main = [item for item in raw_links if item[0]]
+    source = in_main if len(in_main) >= 3 else raw_links
+    out: list[tuple[str, str]] = []
+    seen: set[str] = {base_norm}
+    for _, href, anchor in source:
+        clean_anchor = _clean_ws(anchor)[:120]
+        if len(clean_anchor) < 4 or _GENERIC_ANCHOR.match(clean_anchor):
+            continue
+        try:
+            abs_url = urljoin(base_url, href).split("#", 1)[0].strip()
+        except ValueError:
+            continue
+        if not is_safe_public_url(abs_url):
+            continue
+        parsed = urlsplit(abs_url)
+        if _SKIP_LINK_PATH.search(parsed.path):
+            continue
+        norm = f"{parsed.scheme}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append((abs_url, clean_anchor))
+        if len(out) >= limit:
+            break
+    return tuple(out)
+
+
+def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> CrawledPage:
+    parser = _StructuredHTMLParser(relaxed=relaxed)
+    try:
+        parser.feed(raw_text)
+        parser.close()
+    except Exception:
+        pass
+    parser.finish()
+
+    ld = _extract_json_ld(parser.json_ld)
+    next_info = (
+        _extract_next_data(parser.next_data)
+        if parser.next_data
+        else {"title": "", "description": "", "published_at": None, "body": ""}
+    )
+    title = (
+        ld["title"]
+        or parser.meta.get("og:title")
+        or parser.meta.get("twitter:title")
+        or next_info["title"]
+        or _clean_ws(parser.title)
+    )[:240]
+    description = (
+        ld["description"]
+        or parser.meta.get("og:description")
+        or parser.meta.get("description")
+        or parser.meta.get("twitter:description")
+        or next_info["description"]
+        or ""
+    )[:600]
+    published_at = (
+        ld["published_at"]
+        or _parse_date(parser.meta.get("article:published_time"))
+        or _parse_date(parser.meta.get("publish-date"))
+        or _parse_date(parser.meta.get("pubdate"))
+        or _parse_date(parser.meta.get("date"))
+        or _parse_date(parser.meta.get("datepublished"))
+        or _parse_date(parser.meta.get("parsely-pub-date"))
+        or _parse_date(parser.meta.get("sailthru.date"))
+        or _parse_date(parser.meta.get("citation_publication_date"))
+        or _parse_date(parser.meta.get("citation_date"))
+        or _parse_date(parser.meta.get("dc.date.issued"))
+        or _parse_date(parser.meta.get("dc.date.created"))
+        or _parse_date(parser.meta.get("dc.date"))
+        or _parse_date(parser.meta.get("dcterms.created"))
+        or next_info["published_at"]
+    )
+    if published_at is None:
+        for candidate in parser.time_candidates[:6]:
+            parsed = _parse_date(candidate)
+            if parsed is not None:
+                published_at = parsed
+                break
+    modified_at = (
+        ld["modified_at"]
+        or _parse_date(parser.meta.get("article:modified_time"))
+        or _parse_date(parser.meta.get("og:updated_time"))
+        or _parse_date(parser.meta.get("datemodified"))
+        or _parse_date(parser.meta.get("dcterms.modified"))
+        or _parse_date(parser.meta.get("last-modified"))
+    )
+    site_name = (ld["site_name"] or parser.meta.get("og:site_name") or "")[:100]
+    author = (ld["author"] or parser.meta.get("author") or "")[:120]
+
+    sections = list(parser.sections)
+    if ld["faqs"]:
+        for q, a in ld["faqs"][:5]:
+            sections.append(PageSection(q, a, is_faq=True))
+
+    if not sections and ld["body"]:
+        sections.append(PageSection(title, ld["body"][:2400]))
+    if len(sections) <= 1 and next_info["body"] and sum(len(s.text) for s in sections) < 300:
+        sections.append(PageSection(title, next_info["body"][:2400]))
+
+    combined_parts = []
+    seen_prefixes = set()
+    if description:
+        combined_parts.append(description)
+        seen_prefixes.add(re.sub(r"\W+", " ", description.lower()).strip()[:60])
+    for sec in sections:
+        if sec.heading and f"## {sec.heading}" not in combined_parts:
+            combined_parts.append(f"## {sec.heading}")
+        norm_sec = re.sub(r"\W+", " ", sec.text.lower()).strip()[:60]
+        if norm_sec and norm_sec in seen_prefixes:
+            continue
+        if norm_sec:
+            seen_prefixes.add(norm_sec)
+        combined_parts.append(sec.text)
+    if ld["body"] and sum(len(p) for p in combined_parts) < 500:
+        combined_parts.append(ld["body"][:4000])
+    elif next_info["body"] and sum(len(p) for p in combined_parts) < 500:
+        combined_parts.append(next_info["body"][:4000])
+
+    full_text = "\n\n".join(combined_parts)[:11000]
+    word_count = len(full_text.split())
+
+    facts = list(ld["facts"][:6])
+    facts.extend(_extract_facts_from_text(full_text, limit=max(0, 8 - len(facts))))
+
+    quality = min(3.0, word_count / 200.0)
+    if parser.tables:
+        quality += 0.6
+    if ld["faqs"]:
+        quality += 0.4
+    if published_at:
+        quality += 0.3
+    if word_count < 25 and not parser.tables and not ld["faqs"]:
+        quality *= 0.3
+
+    canonical = ""
+    if parser.canonical_url:
+        try:
+            cand = urljoin(url, parser.canonical_url).split("#", 1)[0].strip()
+            if is_safe_public_url(cand):
+                canonical = cand
+        except ValueError:
+            pass
+    meta_refresh = ""
+    if parser.meta_refresh:
+        try:
+            cand = urljoin(url, parser.meta_refresh).strip()
+            if is_safe_public_url(cand):
+                meta_refresh = cand
+        except ValueError:
+            pass
+
+    links = _normalize_extracted_links(parser.links, canonical or url)
+    # Mark blocked only when challenge text actually dominates the page (avoids false
+    # positives on legitimate articles discussing Cloudflare or bot detection).
+    raw_sample = raw_text[:5000]
+    title_blocked = bool(_BLOCK_TITLE_PATTERNS.search(parser.title or ""))
+    pattern_blocked = bool(_BLOCK_PAGE_PATTERNS.search(raw_sample))
+    is_blocked = (
+        (title_blocked and word_count < 120 and not parser.tables and not ld["faqs"])
+        or (pattern_blocked and word_count < 35 and not parser.tables and not ld["faqs"] and len(raw_text) < 40_000)
+    )
+
+    return CrawledPage(
+        url=url,
+        title=title,
+        description=description,
+        published_at=published_at,
+        modified_at=modified_at,
+        site_name=site_name,
+        author=author,
+        text=full_text,
+        sections=tuple(sections),
+        tables=tuple(parser.tables[:3]),
+        faqs=tuple(ld["faqs"][:5]),
+        facts=tuple(facts[:8]),
+        word_count=word_count,
+        quality_score=quality,
+        blocked=is_blocked,
+        links=links,
+        canonical_url=canonical,
+        meta_refresh=meta_refresh,
+    )
+
+
 def extract_page_content(raw_text: str, url: str, content_type: str = "text/html") -> CrawledPage:
     """Convert raw HTML/JSON/text response into a structured CrawledPage."""
     ctype = (content_type or "").lower()
@@ -750,8 +1329,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
         return CrawledPage(url=url)
 
     sample = raw_text[:4000]
-    if _BLOCK_PAGE_PATTERNS.search(sample) and len(raw_text) < 25_000:
-        return CrawledPage(url=url, blocked=True)
+    # Fast-path JSON/XML/Markdown before HTML parsing.
 
     if "json" in ctype or raw_text.lstrip().startswith("{"):
         try:
@@ -883,100 +1461,17 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
             quality_score=min(2.5, wc / 180.0),
         )
 
-    parser = _StructuredHTMLParser()
-    try:
-        parser.feed(raw_text)
-        parser.close()
-    except Exception:
-        pass
-    parser.finish()
-
-    ld = _extract_json_ld(parser.json_ld)
-    title = (
-        ld["title"]
-        or parser.meta.get("og:title")
-        or parser.meta.get("twitter:title")
-        or _clean_ws(parser.title)
-    )[:240]
-    description = (
-        ld["description"]
-        or parser.meta.get("og:description")
-        or parser.meta.get("description")
-        or parser.meta.get("twitter:description")
-        or ""
-    )[:600]
-    published_at = (
-        ld["published_at"]
-        or _parse_date(parser.meta.get("article:published_time"))
-        or _parse_date(parser.meta.get("publish-date"))
-        or _parse_date(parser.meta.get("pubdate"))
-        or _parse_date(parser.meta.get("date"))
-        or _parse_date(parser.meta.get("dc.date.issued"))
-    )
-    if published_at is None:
-        for candidate in parser.time_candidates[:4]:
-            parsed = _parse_date(candidate)
-            if parsed is not None:
-                published_at = parsed
-                break
-    modified_at = (
-        ld["modified_at"]
-        or _parse_date(parser.meta.get("article:modified_time"))
-        or _parse_date(parser.meta.get("last-modified"))
-    )
-    site_name = (ld["site_name"] or parser.meta.get("og:site_name") or "")[:100]
-    author = (ld["author"] or parser.meta.get("author") or "")[:120]
-
-    sections = list(parser.sections)
-    if ld["faqs"]:
-        for q, a in ld["faqs"][:5]:
-            sections.append(PageSection(q, a, is_faq=True))
-
-    if not sections and ld["body"]:
-        sections.append(PageSection(title, ld["body"][:2400]))
-
-    combined_parts = []
-    if description:
-        combined_parts.append(description)
-    for sec in sections:
-        if sec.heading and sec.heading not in combined_parts:
-            combined_parts.append(f"## {sec.heading}")
-        combined_parts.append(sec.text)
-    if ld["body"] and sum(len(p) for p in combined_parts) < 400:
-        combined_parts.append(ld["body"][:3500])
-
-    full_text = "\n\n".join(combined_parts)[:9000]
-    word_count = len(full_text.split())
-
-    facts = list(ld["facts"][:6])
-    facts.extend(_extract_facts_from_text(full_text, limit=max(0, 8 - len(facts))))
-
-    quality = min(3.0, word_count / 200.0)
-    if parser.tables:
-        quality += 0.6
-    if ld["faqs"]:
-        quality += 0.4
-    if published_at:
-        quality += 0.3
-    if word_count < 25 and not parser.tables and not ld["faqs"]:
-        quality *= 0.3
-
-    return CrawledPage(
-        url=url,
-        title=title,
-        description=description,
-        published_at=published_at,
-        modified_at=modified_at,
-        site_name=site_name,
-        author=author,
-        text=full_text,
-        sections=tuple(sections),
-        tables=tuple(parser.tables[:3]),
-        faqs=tuple(ld["faqs"][:5]),
-        facts=tuple(facts[:8]),
-        word_count=word_count,
-        quality_score=quality,
-    )
+    page = _build_html_page(raw_text, url, relaxed=False)
+    # If strict boilerplate stripping left almost nothing (e.g. ASP.NET <form> wrapper
+    # or unusual layout class names), retry in relaxed mode and keep the richer page.
+    if not page.blocked and page.word_count < 80 and not page.tables and not page.faqs and len(raw_text) > 1500:
+        relaxed_page = _build_html_page(raw_text, url, relaxed=True)
+        if not relaxed_page.blocked and (
+            relaxed_page.word_count > page.word_count + 20
+            or (relaxed_page.tables and not page.tables)
+        ):
+            return relaxed_page
+    return page
 
 
 def _tokenize(text: str) -> list[str]:
@@ -1075,33 +1570,163 @@ def bm25_select_sections(
     return tuple(selected)
 
 
-def condense_search_query(query: str, entity: str = "") -> str:
-    """Turn a verbose conversational question into a crisp search-engine query."""
-    cleaned = re.sub(
-        r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\s+(?:tell\s+me|find|check|look\s+up|search(?:\s+for)?)\s+",
-        "",
-        (query or "").strip(),
+_QUERY_CONVERSATIONAL_PREFIX = re.compile(
+    r"^(?:(?:hey|hi|yo|ok(?:ay)?|alright|bro|dude|man|pls|plz|please)[,\s]+)*"
+    r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?"
+    r"(?:tell\s+me|find(?:\s+me)?|check|look\s+up|search(?:\s+(?:the\s+web|online))?(?:\s+for)?|"
+    r"give\s+me|gimme|show\s+me|summarize|explain)\s+)?",
+    re.IGNORECASE,
+)
+_QUERY_QUESTION_PREFIX = re.compile(
+    r"^(?:what(?:'s|’s|\s+is|\s+are)|who(?:'s|’s|\s+is|\s+are)|when(?:'s|’s|\s+is|\s+does)|"
+    r"where(?:'s|’s|\s+is|\s+are)|how\s+much\s+(?:is|does)|"
+    r"tell\s+me\s+(?:about|the)|give\s+me\s+(?:a\s+|the\s+)?|gimme\s+(?:a\s+|the\s+)?|"
+    r"(?:check\s+)?reddit\s+(?:for|about|on)\s+|"
+    r"what\s+people\s+are\s+saying\s+about\s+|"
+    r"summarize\s+(?:me\s+)?(?:the\s+|a\s+)?|"
+    r"do\s+(?:a\s+|some\s+)?(?:deep\s+)?research\s+(?:on|into|about)\s+|"
+    r"any\s+(?:big|major|good|new)\s+)",
+    re.IGNORECASE,
+)
+_QUERY_TRAILING_REQUEST = re.compile(
+    r"(?:"
+    r"[,.;!?]*\s+(?:and\s+)?(?:please\s+|pls\s+|plz\s+|just\s+)?"
+    r"(?:gimme|give\s+me|show\s+me|tell\s+me|send\s+me|write\s+me)"
+    r"(?:\s+(?:a|an|the))?(?:\s+(?:quick|short|brief|full|detailed|nice|good|simple))?"
+    r"(?:\s+(?:summary|recap|roundup|overview|details?|tldr|tl;?dr|breakdown|answer|list|update|updates|comparison))*"
+    r"|"
+    r"[,.;!?]*\s+(?:and\s+)?(?:tell|show)\s+me\s+which\s+(?:one\s+)?i\s+should\s+(?:pick|choose|use|buy)"
+    r"|"
+    r"[,.;!?]*\s+(?:and\s+)?(?:please\s+|just\s+)?(?:summarize|recap|explain(?:\s+it)?)"
+    r"(?:\s+(?:nicely|simply|briefly|shortly|clearly|in\s+detail|for\s+me))*"
+    r"|"
+    r"[,.;!?]*\s+(?:in\s+detail|with\s+details|for\s+me|right\s+now|rn|please|pls|plz|bro|dude|thanks?)"
+    r")+$",
+    re.IGNORECASE,
+)
+_QUERY_FILLER_WORDS = frozenset({
+    "most", "very", "really", "actually", "basically", "pretty", "super",
+    "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
+    "short", "brief", "bro", "dude", "hey", "yo", "pls", "plz", "please",
+    "just", "gimme", "gonna", "wanna", "roundup", "recap", "overview",
+    "summary", "summarize", "tldr", "rn", "reddit", "people", "saying",
+    "anything", "something", "stuff", "things", "good", "kindly", "btw",
+})
+_NEWS_SECTION_QUERY = {
+    "world": "top world news today",
+    "news": "top world news today",
+    "technology": "latest technology news today",
+    "business": "latest business news today",
+    "science": "latest science news today",
+    "india": "latest India news today",
+    "asia": "latest Asia news today",
+    "uk": "latest UK news today",
+    "us": "latest US news today",
+    "sport": "latest sports news today",
+    "football": "latest football news today",
+    "cricket": "latest cricket news today",
+}
+_GENERIC_NEWS_TOKENS = frozenset({
+    "news", "headline", "headlines", "latest", "most", "very", "today", "todays",
+    "day", "current", "currently", "recent", "recently", "breaking", "top",
+    "big", "major", "update", "updates", "world", "global", "international",
+    "globe", "around", "across", "roundup", "recap", "summary", "summarize",
+    "overview", "gimme", "give", "tell", "show", "me", "some", "any", "the",
+    "a", "an", "of", "in", "on", "for", "and", "what", "whats", "is", "are",
+    "happening", "happened", "going", "good", "new", "right", "now", "please",
+    "quick", "short", "brief", "tech", "technology", "business", "science",
+    "sport", "sports", "india", "uk", "us", "usa", "asia", "football", "cricket",
+    "can", "could", "would", "you", "pls", "plz", "hey", "yo", "bro", "just",
+})
+
+
+def condense_search_query(
+    query: str,
+    entity: str = "",
+    *,
+    intent: str = "",
+    categories: str = "",
+) -> str:
+    """Turn a verbose conversational prompt into a crisp, high-signal search query."""
+    raw = re.sub(r"\s+", " ", (query or "").strip())
+    if not raw:
+        return (entity or "").strip()
+
+    # Keep direct URLs intact.
+    if re.fullmatch(r"https?://\S+", raw):
+        return raw
+
+    # Smart fast-path for generic headline/roundup news requests.
+    is_news_like = (
+        categories == "news"
+        or intent == "news"
+        or bool(re.search(r"\b(?:news|headlines?)\b", raw, re.IGNORECASE))
     )
-    cleaned = re.sub(
-        r"(?i)^(?:what(?:'s|\s+is|\s+are)|who(?:'s|\s+is|\s+are)|when(?:'s|\s+is|\s+does)|"
-        r"where(?:'s|\s+is|\s+are)|how\s+much\s+is|tell\s+me\s+(?:about|the)|give\s+me\s+(?:the)?)\s+",
-        "",
-        cleaned,
-    )
+    if is_news_like and not (entity or "").strip():
+        raw_tokens = {
+            t.lower()
+            for t in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", raw))
+        }
+        if raw_tokens and raw_tokens.issubset(_GENERIC_NEWS_TOKENS):
+            section = detect_news_section(raw)
+            return _NEWS_SECTION_QUERY.get(section, "top world news today")
+
+    # Strip leading conversational greetings/requests and trailing output instructions.
+    cleaned = _QUERY_CONVERSATIONAL_PREFIX.sub("", raw).strip()
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _QUERY_TRAILING_REQUEST.sub("", cleaned).strip(" \t\r\n.,!?;:")
+    cleaned = _QUERY_QUESTION_PREFIX.sub("", cleaned).strip()
+    # Handle stacked question prefix after "check reddit for what ...".
+    if re.match(r"^(?:what\s+people\s+are\s+saying\s+about|people\s+saying\s+about)\s+", cleaned, re.IGNORECASE):
+        cleaned = re.sub(
+            r"^(?:what\s+)?people\s+(?:are\s+)?saying\s+about\s+",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+    # Normalize redundant stacked qualifiers ("most latest" -> "latest", "very latest" -> "latest").
+    cleaned = re.sub(r"\b(?:most|very|really)\s+(latest|recent|current|new)\b", r"\1", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"[?!.,;:]+$", "", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
-    if entity and len(cleaned.split()) > 10:
-        keep_words = [
-            w for w in cleaned.split()
-            if w.lower() not in _STOP_WORDS or w[:1].isupper()
-        ]
-        distilled = " ".join(keep_words[:8])
-        return distilled or entity
-    return cleaned or entity or (query or "").strip()
+
+    # Preserve short, clean queries like "the latest Python version" as-is when free of filler.
+    words = cleaned.split()
+    has_filler = any(w.lower().strip(".,!?") in _QUERY_FILLER_WORDS for w in words)
+    if not has_filler and len(words) <= 6 and not re.search(r"[?,]", cleaned):
+        return cleaned or entity or raw
+
+    # Distill noisy/longer queries while preserving proper nouns, versions, numbers,
+    # technical terms, and geographic qualifiers like "India".
+    if words:
+        keep_words = []
+        seen_low = set()
+        for w in words:
+            bare = w.strip(".,!?;:\"'()")
+            low = bare.lower()
+            if not bare:
+                continue
+            if low in _QUERY_FILLER_WORDS:
+                continue
+            if low in _STOP_WORDS and not bare[:1].isupper():
+                continue
+            # Drop redundant "what's" / "why" / "hard" fluff when we have rich anchors.
+            if low in {"what's", "what’s", "who's", "who’s", "explain", "hard", "easy"} and len(words) > 4:
+                continue
+            if low in seen_low:
+                continue
+            seen_low.add(low)
+            keep_words.append(bare)
+        if keep_words:
+            distilled = " ".join(keep_words[:8])
+            if distilled:
+                return distilled
+    return cleaned or entity or raw
 
 
 class WebCrawler:
-    """Bounded async page fetcher with SSRF guards, caching, and structured extraction."""
+    """Bounded async page fetcher with SSRF guards, caching, API adapters, and structured extraction."""
 
     def __init__(
         self,
@@ -1116,20 +1741,36 @@ class WebCrawler:
         self.max_bytes = max_bytes
         self.verify_dns = verify_dns
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._host_semaphores: dict[str, asyncio.Semaphore] = {}
         self._cache = _TTLCache()
         self._owns_client = http_client is None
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
-            timeout=httpx.Timeout(timeout_seconds, connect=4.0),
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
-            headers={"User-Agent": _USER_AGENT, "Accept": _ACCEPT_HEADER, "Accept-Language": "en-US,en;q=0.9"},
+            timeout=httpx.Timeout(timeout_seconds, connect=4.5),
+            limits=httpx.Limits(max_connections=18, max_keepalive_connections=8),
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Accept": _ACCEPT_HEADER,
+                "Accept-Language": "en-US,en;q=0.9",
+                "Upgrade-Insecure-Requests": "1",
+            },
         )
+
+    def _host_semaphore(self, host: str) -> asyncio.Semaphore:
+        key = (host or "").lower()
+        sem = self._host_semaphores.get(key)
+        if sem is None:
+            if len(self._host_semaphores) >= 128:
+                self._host_semaphores.clear()
+            sem = asyncio.Semaphore(_MAX_PER_HOST_CONCURRENT)
+            self._host_semaphores[key] = sem
+        return sem
 
     async def close(self):
         if self._owns_client:
             await self.http_client.aclose()
 
-    async def _read_bounded(self, response: httpx.Response) -> str:
+    async def _read_bounded_bytes(self, response: httpx.Response) -> bytes:
         chunks = []
         total = 0
         async for chunk in response.aiter_bytes(chunk_size=16384):
@@ -1140,12 +1781,322 @@ class WebCrawler:
                     chunks.append(chunk[:remaining])
                 break
             chunks.append(chunk)
-        raw = b"".join(chunks)
-        encoding = response.encoding or "utf-8"
-        try:
-            return raw.decode(encoding, errors="replace")
-        except LookupError:
-            return raw.decode("utf-8", errors="replace")
+        return b"".join(chunks)
+
+    async def _read_bounded(self, response: httpx.Response) -> str:
+        raw = await self._read_bounded_bytes(response)
+        header_enc = None
+        ctype = response.headers.get("content-type") or ""
+        m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ctype, re.IGNORECASE)
+        if m:
+            header_enc = m.group(1)
+        elif response.encoding and response.encoding.lower() != "iso-8859-1":
+            header_enc = response.encoding
+        return _decode_bytes(raw, header_enc)
+
+    async def _fetch_via_official_api(self, url: str, deadline: float | None) -> CrawledPage | None:
+        """Fetch structured content from official keyless public APIs when HTML fails or is thin."""
+        if not is_safe_public_url(url):
+            return None
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.5:
+                return None
+            timeout = min(4.5, remaining)
+        else:
+            timeout = min(4.5, self.timeout_seconds)
+
+        # 1. Wikipedia (any language edition)
+        wiki_match = re.fullmatch(r"([a-z]{2,3})\.wikipedia\.org", host)
+        if wiki_match and path.startswith("/wiki/"):
+            lang = wiki_match.group(1)
+            page_title = re.sub(r"_", " ", path[len("/wiki/"):].split("#", 1)[0])
+            if page_title and ":" not in page_title:
+                from urllib.parse import unquote
+                decoded_title = unquote(page_title)
+                data = await _safe_get_json(
+                    self.http_client,
+                    f"https://{lang}.wikipedia.org/w/api.php",
+                    {
+                        "action": "query",
+                        "titles": decoded_title,
+                        "prop": "extracts|info|links",
+                        "explaintext": "1",
+                        "exchars": "5500",
+                        "inprop": "url",
+                        "pllimit": "20",
+                        "plnamespace": "0",
+                        "redirects": "1",
+                        "format": "json",
+                        "utf8": "1",
+                    },
+                    timeout=timeout,
+                )
+                pages = ((data or {}).get("query") or {}).get("pages") if isinstance(data, dict) else None
+                if isinstance(pages, dict):
+                    page_obj = next(iter(pages.values()), None)
+                    if isinstance(page_obj, dict) and not page_obj.get("missing"):
+                        extract = (page_obj.get("extract") or "").strip()
+                        title = _clean_ws(str(page_obj.get("title") or decoded_title))
+                        fullurl = str(page_obj.get("fullurl") or url)
+                        links = tuple(
+                            (f"https://{lang}.wikipedia.org/wiki/{quote(str(lk.get('title')).replace(' ', '_'), safe='()_-')}",
+                             _clean_ws(str(lk.get("title"))))
+                            for lk in (page_obj.get("links") or [])[:20]
+                            if isinstance(lk, dict) and lk.get("title")
+                        )
+                        if len(extract) >= 40:
+                            page = extract_page_content(f"# {title}\n\n{extract}", fullurl, "text/markdown")
+                            return CrawledPage(
+                                url=page.url,
+                                title=title[:240],
+                                description=extract[:400],
+                                published_at=_parse_date(page_obj.get("touched")),
+                                site_name="Wikipedia",
+                                text=page.text,
+                                sections=page.sections,
+                                facts=page.facts,
+                                word_count=page.word_count,
+                                quality_score=max(2.0, page.quality_score),
+                                links=links,
+                                canonical_url=fullurl,
+                                source_adapter="wikipedia_api",
+                            )
+
+        # 2. GitHub blob -> raw.githubusercontent.com
+        if host == "github.com":
+            blob = re.match(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/blob/([^/]+)/(.+)$", path)
+            if blob:
+                owner, repo, ref, file_path = blob.groups()
+                raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{file_path}"
+                raw_text = await _safe_get_text(self.http_client, raw_url, None, timeout=timeout)
+                if raw_text and len(raw_text.strip()) >= 20:
+                    ctype = "text/markdown" if file_path.lower().endswith((".md", ".rst")) else "text/plain"
+                    page = extract_page_content(raw_text, url, ctype)
+                    return CrawledPage(
+                        url=page.url,
+                        title=page.title or f"{owner}/{repo}/{file_path}"[:240],
+                        site_name="GitHub",
+                        text=page.text,
+                        sections=page.sections,
+                        facts=page.facts,
+                        word_count=page.word_count,
+                        quality_score=max(1.5, page.quality_score),
+                        source_adapter="github_raw",
+                    )
+            repo_match = re.fullmatch(r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?", path)
+            if repo_match:
+                owner, repo = repo_match.groups()
+                if owner.lower() not in {"topics", "explore", "features", "pricing", "login", "orgs", "marketplace", "search"}:
+                    meta = await _safe_get_json(
+                        self.http_client,
+                        f"https://api.github.com/repos/{owner}/{repo}",
+                        None,
+                        timeout=timeout,
+                    )
+                    if isinstance(meta, dict) and meta.get("full_name"):
+                        branch = str(meta.get("default_branch") or "main")
+                        readme_text = ""
+                        rem = (deadline - asyncio.get_running_loop().time()) if deadline else timeout
+                        if rem > 0.6:
+                            for fname in ("README.md", "readme.md", "README.rst"):
+                                raw = await _safe_get_text(
+                                    self.http_client,
+                                    f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{fname}",
+                                    None,
+                                    timeout=min(2.5, rem),
+                                )
+                                if raw and len(raw.strip()) >= 40:
+                                    readme_text = raw[:8000]
+                                    break
+                        desc = _clean_ws(str(meta.get("description") or ""))
+                        stars = meta.get("stargazers_count", 0)
+                        lang = str(meta.get("language") or "n/a")
+                        lic = (meta.get("license") or {}).get("spdx_id") if isinstance(meta.get("license"), dict) else ""
+                        header = (
+                            f"# {meta['full_name']}\n\n{desc}\n\n"
+                            f"Stars: {stars:,}. Language: {lang}."
+                            + (f" License: {lic}." if lic else "")
+                        )
+                        combined = f"{header}\n\n{readme_text}" if readme_text else header
+                        page = extract_page_content(combined, url, "text/markdown")
+                        return CrawledPage(
+                            url=url,
+                            title=str(meta["full_name"])[:240],
+                            description=desc[:400],
+                            published_at=_parse_date(meta.get("pushed_at") or meta.get("updated_at")),
+                            site_name="GitHub",
+                            text=page.text,
+                            sections=page.sections,
+                            facts=page.facts,
+                            word_count=page.word_count,
+                            quality_score=max(2.0, page.quality_score),
+                            source_adapter="github_api",
+                        )
+
+        # 3. StackExchange Q&A sites
+        se_sites = {
+            "stackoverflow.com": "stackoverflow",
+            "serverfault.com": "serverfault",
+            "superuser.com": "superuser",
+            "askubuntu.com": "askubuntu",
+            "unix.stackexchange.com": "unix",
+        }
+        se_site = se_sites.get(host.removeprefix("www."))
+        if se_site:
+            q_match = re.search(r"/questions/(\d+)", path)
+            if q_match:
+                qid = q_match.group(1)
+                q_data = await _safe_get_json(
+                    self.http_client,
+                    f"https://api.stackexchange.com/2.3/questions/{qid}",
+                    {"site": se_site, "filter": "withbody"},
+                    timeout=timeout,
+                )
+                items = (q_data or {}).get("items") if isinstance(q_data, dict) else None
+                if isinstance(items, list) and items:
+                    q_item = items[0]
+                    q_title = _clean_ws(str(q_item.get("title") or ""))
+                    q_body = _clean_ws(re.sub(r"<[^>]+>", " ", str(q_item.get("body") or "")))[:2000]
+                    parts = [f"## Question: {q_title}", q_body]
+                    rem = (deadline - asyncio.get_running_loop().time()) if deadline else timeout
+                    if rem > 0.6:
+                        a_data = await _safe_get_json(
+                            self.http_client,
+                            f"https://api.stackexchange.com/2.3/questions/{qid}/answers",
+                            {"order": "desc", "sort": "votes", "site": se_site, "pagesize": 3, "filter": "withbody"},
+                            timeout=min(2.8, rem),
+                        )
+                        for idx, ans in enumerate(((a_data or {}).get("items") or [])[:3], 1):
+                            if not isinstance(ans, dict):
+                                continue
+                            ab = _clean_ws(re.sub(r"<[^>]+>", " ", str(ans.get("body") or "")))[:1800]
+                            if ab:
+                                label = "Accepted Answer" if ans.get("is_accepted") else f"Answer {idx}"
+                                parts.append(f"## {label} ({ans.get('score', 0)} votes)\n{ab}")
+                    page = extract_page_content("\n\n".join(parts), url, "text/markdown")
+                    return CrawledPage(
+                        url=url,
+                        title=q_title[:240],
+                        published_at=_parse_date(q_item.get("last_activity_date")),
+                        site_name=se_site,
+                        text=page.text,
+                        sections=page.sections,
+                        facts=page.facts,
+                        word_count=page.word_count,
+                        quality_score=max(2.0, page.quality_score),
+                        source_adapter="stackexchange_api",
+                    )
+
+        # 4. arXiv papers
+        if host.endswith("arxiv.org"):
+            arxiv_match = re.search(r"/(?:abs|html|pdf)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)", path)
+            if arxiv_match:
+                aid = arxiv_match.group(1)
+                xml_text = await _safe_get_text(
+                    self.http_client,
+                    "https://export.arxiv.org/api/query",
+                    {"id_list": aid},
+                    timeout=timeout,
+                )
+                if xml_text:
+                    ns = {"atom": "http://www.w3.org/2005/Atom"}
+                    try:
+                        root = ET.fromstring(xml_text)
+                        entry = root.find("atom:entry", ns)
+                    except ET.ParseError:
+                        entry = None
+                    if entry is not None:
+                        title = _clean_ws(entry.findtext("atom:title", "", ns))
+                        summary = _clean_ws(entry.findtext("atom:summary", "", ns))
+                        pub = _parse_date(entry.findtext("atom:published", "", ns))
+                        authors = ", ".join(
+                            _clean_ws(a.findtext("atom:name", "", ns))
+                            for a in entry.findall("atom:author", ns)[:6]
+                        )
+                        if title and summary:
+                            md = f"# {title}\n\nAuthors: {authors}\n\n{summary}" if authors else f"# {title}\n\n{summary}"
+                            page = extract_page_content(md, url, "text/markdown")
+                            return CrawledPage(
+                                url=url,
+                                title=title[:240],
+                                description=summary[:400],
+                                published_at=pub,
+                                site_name="arXiv",
+                                author=authors[:120],
+                                text=page.text,
+                                sections=page.sections,
+                                facts=page.facts,
+                                word_count=page.word_count,
+                                quality_score=max(2.0, page.quality_score),
+                                source_adapter="arxiv_api",
+                            )
+
+        # 5. PyPI & npm package pages
+        if host == "pypi.org":
+            m = re.match(r"^/project/([A-Za-z0-9._-]+)", path)
+            if m:
+                hits = await fetch_package_fallback(self.http_client, f"pypi {m.group(1)}", asyncio.get_running_loop().time() + timeout)
+                if hits:
+                    p = extract_page_content(hits[0].content, url, "text/plain")
+                    return CrawledPage(
+                        url=url, title=hits[0].title, site_name="PyPI",
+                        published_at=hits[0].published_at, text=p.text,
+                        sections=p.sections, word_count=p.word_count,
+                        quality_score=1.8, source_adapter="pypi_api",
+                    )
+        if host.endswith("npmjs.com"):
+            m = re.match(r"^/package/((?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+)", path)
+            if m:
+                hits = await fetch_package_fallback(self.http_client, f"npm {m.group(1)}", asyncio.get_running_loop().time() + timeout)
+                if hits:
+                    p = extract_page_content(hits[0].content, url, "text/plain")
+                    return CrawledPage(
+                        url=url, title=hits[0].title, site_name="npm",
+                        published_at=hits[0].published_at, text=p.text,
+                        sections=p.sections, word_count=p.word_count,
+                        quality_score=1.8, source_adapter="npm_registry",
+                    )
+
+        # 6. Hacker News item discussion
+        if host == "news.ycombinator.com" and path == "/item":
+            m = re.search(r"(?:^|&)id=(\d+)", parsed.query or "")
+            if m:
+                data_item = await _safe_get_json(
+                    self.http_client,
+                    f"https://hn.algolia.com/api/v1/items/{m.group(1)}",
+                    None,
+                    timeout=timeout,
+                )
+                if isinstance(data_item, dict) and (data_item.get("title") or data_item.get("children")):
+                    title = _clean_ws(str(data_item.get("title") or "HN Discussion"))
+                    story_text = _clean_ws(re.sub(r"<[^>]+>", " ", str(data_item.get("text") or "")))
+                    lines = [f"# {title}"]
+                    if story_text:
+                        lines.append(story_text[:1500])
+                    links = []
+                    story_url = str(data_item.get("url") or "").strip()
+                    if story_url and is_safe_public_url(story_url):
+                        links.append((story_url, title[:100]))
+                    for child in (data_item.get("children") or [])[:8]:
+                        if not isinstance(child, dict):
+                            continue
+                        ct = _clean_ws(re.sub(r"<[^>]+>", " ", str(child.get("text") or "")))
+                        if len(ct) >= 35:
+                            lines.append(f"- {ct[:500]}")
+                    page = extract_page_content("\n\n".join(lines), url, "text/markdown")
+                    return CrawledPage(
+                        url=url, title=title[:240], site_name="Hacker News",
+                        published_at=_parse_date(data_item.get("created_at")),
+                        text=page.text, sections=page.sections,
+                        word_count=page.word_count, quality_score=max(1.8, page.quality_score),
+                        links=tuple(links), source_adapter="hn_api",
+                    )
+
+        return None
 
     async def fetch_page(self, url: str, deadline: float | None = None) -> CrawledPage | None:
         if not is_safe_public_url(url):
@@ -1156,11 +2107,14 @@ class WebCrawler:
 
         async with self._semaphore:
             current_url = url
+            accept_override = None
+            retried_transient = False
+            best_thin: CrawledPage | None = None
             for _ in range(_MAX_REDIRECTS + 1):
                 if deadline is not None:
                     remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0.2:
-                        return None
+                    if remaining <= 0.25:
+                        break
                     req_timeout = min(self.timeout_seconds, remaining)
                 else:
                     req_timeout = self.timeout_seconds
@@ -1168,40 +2122,87 @@ class WebCrawler:
                 if self.verify_dns and not await _resolves_to_public_ip(current_url):
                     return None
 
+                host = (urlsplit(current_url).hostname or "").lower()
+                extra_headers = {"Accept": accept_override} if accept_override else None
                 try:
-                    async with asyncio.timeout(req_timeout) if hasattr(asyncio, "timeout") else _NullCtx():
-                        async with self.http_client.stream(
-                            "GET",
-                            current_url,
-                            timeout=req_timeout,
-                        ) as response:
-                            if 300 <= response.status_code < 400:
-                                location = response.headers.get("location")
-                                if not location:
+                    async with self._host_semaphore(host):
+                        async with asyncio.timeout(req_timeout) if hasattr(asyncio, "timeout") else _NullCtx():
+                            async with self.http_client.stream(
+                                "GET",
+                                current_url,
+                                timeout=req_timeout,
+                                headers=extra_headers,
+                            ) as response:
+                                if 300 <= response.status_code < 400:
+                                    location = response.headers.get("location")
+                                    if not location:
+                                        break
+                                    next_url = urljoin(current_url, location)
+                                    if not is_safe_public_url(next_url):
+                                        return None
+                                    if _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path):
+                                        return None
+                                    current_url = next_url
+                                    accept_override = None
+                                    continue
+                                if response.status_code == 406 and accept_override is None:
+                                    accept_override = "*/*"
+                                    continue
+                                if response.status_code >= 400:
+                                    break
+                                ctype = (response.headers.get("content-type") or "").lower()
+                                raw_bytes = await self._read_bounded_bytes(response)
+                                if not raw_bytes:
+                                    break
+                                allowed_ctype = (not ctype) or any(a in ctype for a in _ALLOWED_CONTENT_TYPES)
+                                if not allowed_ctype:
+                                    if "octet-stream" in ctype and _looks_like_text(raw_bytes):
+                                        ctype = "text/plain"
+                                    else:
+                                        return None
+                                if not ctype and not _looks_like_text(raw_bytes):
                                     return None
-                                next_url = urljoin(current_url, location)
-                                if not is_safe_public_url(next_url):
-                                    return None
-                                if _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path):
-                                    return None
-                                current_url = next_url
-                                continue
-                            if response.status_code >= 400:
-                                return None
-                            ctype = (response.headers.get("content-type") or "").lower()
-                            if ctype and not any(allowed in ctype for allowed in _ALLOWED_CONTENT_TYPES):
-                                return None
-                            body = await self._read_bounded(response)
-                            page = extract_page_content(body, current_url, ctype)
-                            if page.blocked:
-                                return None
-                            self._cache.set(url, page)
-                            return page
+                                header_enc = None
+                                m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ctype, re.IGNORECASE)
+                                if m:
+                                    header_enc = m.group(1)
+                                elif response.encoding and response.encoding.lower() != "iso-8859-1":
+                                    header_enc = response.encoding
+                                body = _decode_bytes(raw_bytes, header_enc)
+                                page = extract_page_content(body, current_url, ctype)
+                                # Follow safe HTML <meta http-equiv="refresh"> redirects.
+                                if page.meta_refresh and page.word_count < 40 and not page.blocked:
+                                    next_url = page.meta_refresh
+                                    if is_safe_public_url(next_url) and not _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path):
+                                        if next_url != current_url:
+                                            current_url = next_url
+                                            continue
+                                if page.blocked:
+                                    break
+                                if page.word_count < 40 and not page.tables and not page.faqs:
+                                    best_thin = page
+                                    break
+                                self._cache.set(url, page)
+                                return page
+                except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError):
+                    if not retried_transient:
+                        retried_transient = True
+                        continue
+                    break
                 except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
-                    return None
+                    break
                 except Exception as error:
                     logger.debug("Crawl skipped (%s).", type(error).__name__)
-                    return None
+                    break
+
+            # Direct HTML failed, was blocked, or returned a thin JS shell: try official API adapter.
+            api_page = await self._fetch_via_official_api(url, deadline)
+            if api_page is not None:
+                self._cache.set(url, api_page)
+                return api_page
+            if best_thin is not None and best_thin.word_count >= 15:
+                self._cache.set(url, best_thin)
+                return best_thin
             return None
 
     async def crawl_many(
@@ -1209,16 +2210,23 @@ class WebCrawler:
         urls: list[str],
         *,
         deadline: float | None = None,
-        max_pages: int = 5,
+        max_pages: int = 6,
         min_ready: int = 3,
-        straggler_grace_seconds: float = 0.9,
+        straggler_grace_seconds: float = 1.5,
     ) -> dict[str, CrawledPage]:
         unique_urls = []
         seen = set()
         for url in urls:
-            if url and url not in seen and is_safe_public_url(url):
-                seen.add(url)
-                unique_urls.append(url)
+            if not url or not is_safe_public_url(url):
+                continue
+            parsed = urlsplit(url)
+            canon = f"{parsed.scheme}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+            if parsed.query:
+                canon += f"?{parsed.query}"
+            if canon in seen:
+                continue
+            seen.add(canon)
+            unique_urls.append(url)
             if len(unique_urls) >= max_pages:
                 break
         if not unique_urls:
@@ -1256,7 +2264,7 @@ class WebCrawler:
                         res = task.result()
                     except Exception:
                         continue
-                    if isinstance(res, CrawledPage) and (res.word_count >= 20 or res.tables or res.faqs):
+                    if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs):
                         pages[url] = res
                 if grace_deadline is None and len(pages) >= target_ready and pending:
                     grace_deadline = loop.time() + straggler_grace_seconds
@@ -1282,29 +2290,83 @@ class _NullCtx:
 # ---------------------------------------------------------------------------
 
 async def _safe_get_json(client: httpx.AsyncClient, url: str, params: dict | None, timeout: float):
-    try:
-        resp = await asyncio.wait_for(
-            client.get(url, params=params, timeout=timeout),
-            timeout=timeout,
-        )
+    current_url = url
+    current_params = params
+    for _ in range(4):
+        if not is_safe_public_url(current_url):
+            return None
+        try:
+            resp = await asyncio.wait_for(
+                client.get(current_url, params=current_params, timeout=timeout),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
+            return None
+        if 300 <= resp.status_code < 400:
+            location = resp.headers.get("location")
+            if not location:
+                return None
+            next_url = urljoin(current_url, location)
+            if not is_safe_public_url(next_url):
+                return None
+            current_url = next_url
+            current_params = None
+            continue
         if resp.status_code != 200:
             return None
-        return resp.json()
-    except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError, ValueError):
-        return None
-
-
-async def _safe_get_text(client: httpx.AsyncClient, url: str, params: dict | None, timeout: float):
-    try:
-        resp = await asyncio.wait_for(
-            client.get(url, params=params, timeout=timeout),
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
+        try:
+            return resp.json()
+        except (ValueError, RecursionError):
             return None
-        return resp.text
-    except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
-        return None
+    return None
+
+
+async def _safe_get_text(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict | None,
+    timeout: float,
+    *,
+    max_bytes: int = _MAX_PAGE_BYTES,
+):
+    current_url = url
+    current_params = params
+    for _ in range(5):
+        if not is_safe_public_url(current_url):
+            return None
+        try:
+            async with asyncio.timeout(timeout) if hasattr(asyncio, "timeout") else _NullCtx():
+                async with client.stream("GET", current_url, params=current_params, timeout=timeout) as resp:
+                    if 300 <= resp.status_code < 400:
+                        location = resp.headers.get("location")
+                        if not location:
+                            return None
+                        next_url = urljoin(current_url, location)
+                        if not is_safe_public_url(next_url):
+                            return None
+                        current_url = next_url
+                        current_params = None
+                        continue
+                    if resp.status_code != 200:
+                        return None
+                    chunks = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes(chunk_size=16384):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            rem = max_bytes - (total - len(chunk))
+                            if rem > 0:
+                                chunks.append(chunk[:rem])
+                            break
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    ctype = resp.headers.get("content-type") or ""
+                    m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ctype, re.IGNORECASE)
+                    enc = m.group(1) if m else (resp.encoding if resp.encoding and resp.encoding.lower() != "iso-8859-1" else None)
+                    return _decode_bytes(raw, enc)
+        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
+            return None
+    return None
 
 
 async def fetch_weather_fallback(
@@ -1517,14 +2579,160 @@ async def fetch_bbc_rss_fallback(
                 source="bbc_rss",
                 published_at=pub,
             ))
-    if query and section == "news":
-        q_terms = set(_tokenize(query))
+    if query and section in {"news", "world", "india", "asia", "technology", "business", "science", "sport", "football", "cricket"}:
+        q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology", "india", "world", "sport", "sports"}
         if q_terms:
             hits.sort(
                 key=lambda h: len(q_terms & set(_tokenize(f"{h.title} {h.content}"))),
                 reverse=True,
             )
     return hits[:limit]
+
+
+async def fetch_google_news_rss_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    *,
+    section: str = "world",
+    limit: int = 8,
+) -> list[FallbackHit]:
+    """Fetch fresh topic, region, or query headlines from Google News RSS (keyless)."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.4:
+        return []
+    q = (query or "").strip()
+    if q and not re.fullmatch(r"(?:world|global|top|latest|tech|technology|india|news|headlines|today|\s)+", q, re.I):
+        is_india = section == "india" or bool(re.search(r"\bindia\b", q, re.I))
+        hl, gl, ceid = ("en-IN", "IN", "IN:en") if is_india else ("en-US", "US", "US:en")
+        url = "https://news.google.com/rss/search"
+        params = {"q": q, "hl": hl, "gl": gl, "ceid": ceid}
+    else:
+        topic, hl, gl, ceid = _GNEWS_TOPICS.get(section, _GNEWS_TOPICS["world"])
+        url = f"https://news.google.com/rss/headlines/section/topic/{topic}"
+        params = {"hl": hl, "gl": gl, "ceid": ceid}
+    xml_text = await _safe_get_text(client, url, params, timeout=min(4.5, remaining))
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    hits = []
+    for item in root.findall(".//item")[:limit]:
+        title = _clean_ws(item.findtext("title", ""))
+        link = _clean_ws(item.findtext("link", ""))
+        pub = _parse_date(item.findtext("pubDate", ""))
+        source_el = item.find("source")
+        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
+        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        if publisher and title.endswith(f" - {publisher}"):
+            title = title[: -(len(publisher) + 3)].strip()
+        if not title or not link:
+            continue
+        content = f"{title} (via {publisher})" if publisher else title
+        if desc and len(desc) > len(title) + 15 and "Google News" not in desc:
+            content = f"{content}. {desc[:320]}"
+        hits.append(FallbackHit(
+            title=title[:240],
+            url=link,
+            content=content[:1000],
+            source="google_news_rss",
+            published_at=pub,
+            author=publisher[:80],
+        ))
+    return hits
+
+
+def _parse_espn_standings_html(html: str, label: str, url: str) -> FallbackHit | None:
+    """Parse ESPN's side-by-side team + stats standings HTML tables into one Markdown table."""
+    raw_tables = re.findall(r"<table[\s\S]*?</table>", html or "", re.I)
+    if len(raw_tables) < 2:
+        return None
+
+    def extract_rows(tbl_html: str) -> list[list[str]]:
+        rows = []
+        for row_html in re.findall(r"<tr[\s\S]*?</tr>", tbl_html, re.I):
+            cells = [
+                _clean_ws(re.sub(r"<[^>]+>", " ", cell))
+                for cell in re.findall(r"<t[hd][\s\S]*?</t[hd]>", row_html, re.I)
+            ]
+            if cells:
+                rows.append(cells)
+        return rows
+
+    left_rows = extract_rows(raw_tables[0])
+    right_rows = extract_rows(raw_tables[1])
+    if len(left_rows) < 3 or len(right_rows) < 3:
+        return None
+
+    season = left_rows[0][0] if left_rows[0] else ""
+    stat_headers = right_rows[0]
+    # Keep a clean mobile-friendly 4-to-7 column table (Pos/Team + GP/W/D/L/GD/P when present).
+    keep_idx = [i for i, h in enumerate(stat_headers) if h.upper() in {"GP", "W", "D", "L", "GD", "P", "PTS", "PCT", "GB"}]
+    if not keep_idx:
+        keep_idx = list(range(min(6, len(stat_headers))))
+    kept_headers = [stat_headers[i] for i in keep_idx]
+
+    md_lines = [
+        "| Pos | Team | " + " | ".join(kept_headers) + " |",
+        "| --- | --- | " + " | ".join("---" for _ in kept_headers) + " |",
+    ]
+    summary_lines = []
+    pair_count = min(len(left_rows), len(right_rows))
+    for r_idx in range(1, min(pair_count, 21)):
+        raw_team = left_rows[r_idx][0] if left_rows[r_idx] else ""
+        # Format like "1 BAR Barcelona" -> pos="1", team="Barcelona"
+        m = re.match(r"^(\d{1,2})\s+[A-Z]{2,4}\s+(.+)$", raw_team)
+        if m:
+            pos, team = m.group(1), m.group(2).strip()
+        else:
+            pos, team = str(r_idx), raw_team.strip()
+        stats = right_rows[r_idx]
+        vals = [stats[i] if i < len(stats) else "-" for i in keep_idx]
+        md_lines.append(f"| {pos} | {team} | " + " | ".join(vals) + " |")
+        if r_idx <= 6:
+            stat_summary = ", ".join(f"{h} {v}" for h, v in zip(kept_headers, vals))
+            summary_lines.append(f"{pos}. {team} ({stat_summary})")
+
+    if len(md_lines) < 3:
+        return None
+    title = f"{season} {label} Standings".strip()
+    table_md = "\n".join(md_lines)
+    content = (
+        f"{title} (live standings table).\nTop teams: "
+        + "; ".join(summary_lines[:6])
+        + "\n"
+        + table_md
+    )
+    return FallbackHit(
+        title=title[:240],
+        url=url,
+        content=content[:2800],
+        source="espn_standings",
+        published_at=datetime.now(timezone.utc),
+        extra_tables=(table_md[:2400],),
+    )
+
+
+async def fetch_sports_standings_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch live league standings from ESPN's public HTML table pages."""
+    league = detect_sports_league(query)
+    if league is None:
+        return []
+    label, _sport, _code, url = league
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.4:
+        return []
+    html = await _safe_get_text(client, url, None, timeout=min(5.0, remaining))
+    if not html:
+        return []
+    hit = _parse_espn_standings_html(html, label, url)
+    return [hit] if hit else []
 
 
 async def fetch_hn_fallback(
@@ -1546,7 +2754,7 @@ async def fetch_hn_fallback(
     data = await _safe_get_json(
         client,
         endpoint,
-        {"query": query, "tags": "story", "hitsPerPage": limit},
+        {"query": query, "tags": "story", "hitsPerPage": limit * 2 if recent else limit},
         timeout=min(4.5, remaining),
     )
     raw_hits = data.get("hits") if isinstance(data, dict) else None
@@ -1563,6 +2771,11 @@ async def fetch_hn_fallback(
         story_text = _clean_ws(str(item.get("story_text") or ""))
         points = item.get("points")
         comments = item.get("num_comments")
+        # For recency-ranked tech news, filter out low-signal spam and Ask/Show HN chatter.
+        if recent and (points or 0) < 10 and re.match(r"^(?:Ask|Show|Tell)\s+HN:", title, re.I):
+            continue
+        if recent and (points or 0) < 5:
+            continue
         meta = []
         if points is not None:
             meta.append(f"{points} points")
@@ -1579,6 +2792,163 @@ async def fetch_hn_fallback(
                 source="hn_algolia",
                 published_at=_parse_date(item.get("created_at")),
                 author=_clean_ws(str(item.get("author") or ""))[:80],
+                extra_facts=(f"hn_id:{item.get('objectID')}",) if item.get("objectID") else (),
+            ))
+            if len(hits) >= limit:
+                break
+    # Enrich top 2 HN discussions with real comment text (zero HTML scraping).
+    remaining = deadline - asyncio.get_running_loop().time()
+    if not recent and hits and remaining > 1.2:
+        comment_targets = [h for h in hits if h.extra_facts and h.extra_facts[0].startswith("hn_id:")][:2]
+        async def _load_comments(hit: FallbackHit):
+            item_id = hit.extra_facts[0].split(":", 1)[1]
+            data_item = await _safe_get_json(
+                client,
+                f"https://hn.algolia.com/api/v1/items/{item_id}",
+                None,
+                timeout=min(2.5, max(0.5, deadline - asyncio.get_running_loop().time())),
+            )
+            children = data_item.get("children") if isinstance(data_item, dict) else None
+            if not isinstance(children, list):
+                return hit
+            snippets = []
+            for child in children[:6]:
+                if not isinstance(child, dict):
+                    continue
+                raw_txt = _clean_ws(re.sub(r"<[^>]+>", " ", str(child.get("text") or "")))
+                if len(raw_txt) >= 35:
+                    snippets.append(f"Comment: {raw_txt[:260]}")
+                if len(snippets) >= 2:
+                    break
+            if not snippets:
+                return FallbackHit(hit.title, hit.url, hit.content, hit.source, hit.published_at, hit.author)
+            return FallbackHit(
+                hit.title,
+                hit.url,
+                (hit.content + "\n" + "\n".join(snippets))[:1800],
+                hit.source,
+                hit.published_at,
+                hit.author,
+            )
+        enriched = await asyncio.gather(*(_load_comments(h) for h in comment_targets), return_exceptions=True)
+        by_url = {h.url: res for h, res in zip(comment_targets, enriched) if isinstance(res, FallbackHit)}
+        hits = [
+            by_url.get(h.url, FallbackHit(h.title, h.url, h.content, h.source, h.published_at, h.author))
+            for h in hits
+        ]
+    else:
+        hits = [FallbackHit(h.title, h.url, h.content, h.source, h.published_at, h.author) for h in hits]
+    return hits
+
+
+async def fetch_github_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 4,
+) -> list[FallbackHit]:
+    """Search public repositories via GitHub's keyless REST API."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5 or not query:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://api.github.com/search/repositories",
+        {"q": query[:200], "sort": "stars", "per_page": limit},
+        timeout=min(4.0, remaining),
+    )
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    hits = []
+    for repo in items[:limit]:
+        if not isinstance(repo, dict):
+            continue
+        full_name = str(repo.get("full_name") or "")
+        url = str(repo.get("html_url") or "")
+        desc = _clean_ws(str(repo.get("description") or ""))
+        stars = repo.get("stargazers_count", 0)
+        lang = str(repo.get("language") or "n/a")
+        lic = (repo.get("license") or {}).get("spdx_id") if isinstance(repo.get("license"), dict) else None
+        topics = ", ".join(str(t) for t in (repo.get("topics") or [])[:5])
+        parts = [f"{full_name}: {desc}" if desc else full_name]
+        parts.append(f"Stars: {stars:,}, Language: {lang}" + (f", License: {lic}" if lic else ""))
+        if topics:
+            parts.append(f"Topics: {topics}")
+        if full_name and url and is_safe_public_url(url):
+            hits.append(FallbackHit(
+                title=f"GitHub: {full_name}"[:240],
+                url=url,
+                content=". ".join(parts)[:1200],
+                source="github_api",
+                published_at=_parse_date(repo.get("pushed_at") or repo.get("updated_at")),
+            ))
+    return hits
+
+
+async def fetch_package_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch official PyPI / npm package metadata (bypasses npmjs.com HTML challenges cleanly)."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5 or not query:
+        return []
+    tokens = [
+        t for t in re.findall(r"[A-Za-z0-9@._/-]{2,40}", query)
+        if t.lower() not in {"python", "pip", "pypi", "npm", "node", "nodejs", "js", "javascript", "package", "library", "module", "version", "latest", "install", "compare", "vs", "versus", "release", "update", "what", "is", "the", "of", "for"}
+    ]
+    if not tokens:
+        return []
+    pkg = tokens[0].lower().strip("._/")
+    if not re.fullmatch(r"[@a-z0-9._/-]{2,40}", pkg):
+        return []
+    lower_q = query.lower()
+    tasks = []
+    if any(w in lower_q for w in ("npm", "node", "javascript", "typescript", "js", "react", "vite", "next")):
+        tasks.append(("npm", f"https://registry.npmjs.org/{quote(pkg, safe='@')}/latest"))
+    if any(w in lower_q for w in ("python", "pip", "pypi", "fastapi", "litestar", "django", "flask", "httpx", "pydantic", "pytest")) or not tasks:
+        tasks.append(("pypi", f"https://pypi.org/pypi/{quote(pkg, safe='')}/json"))
+
+    hits = []
+    for kind, url in tasks[:2]:
+        data = await _safe_get_json(client, url, None, timeout=min(3.5, max(0.5, deadline - asyncio.get_running_loop().time())))
+        if not isinstance(data, dict):
+            continue
+        if kind == "pypi" and isinstance(data.get("info"), dict):
+            info = data["info"]
+            name = str(info.get("name") or pkg)
+            ver = str(info.get("version") or "")
+            summary = _clean_ws(str(info.get("summary") or ""))
+            req_py = str(info.get("requires_python") or "")
+            lic = _clean_ws(str(info.get("license") or ""))[:60]
+            content = f"PyPI package {name} latest version {ver}. {summary}"
+            if req_py:
+                content += f" Requires Python {req_py}."
+            if lic:
+                content += f" License: {lic}."
+            hits.append(FallbackHit(
+                title=f"PyPI: {name} {ver}"[:240],
+                url=f"https://pypi.org/project/{quote(name, safe='')}/",
+                content=content[:1000],
+                source="pypi_api",
+                published_at=datetime.now(timezone.utc),
+            ))
+        elif kind == "npm" and data.get("version"):
+            name = str(data.get("name") or pkg)
+            ver = str(data.get("version") or "")
+            desc = _clean_ws(str(data.get("description") or ""))
+            lic = str(data.get("license") or "")[:60]
+            content = f"npm package {name} latest version {ver}. {desc}"
+            if lic:
+                content += f" License: {lic}."
+            hits.append(FallbackHit(
+                title=f"npm: {name} {ver}"[:240],
+                url=f"https://www.npmjs.com/package/{quote(name, safe='@/')}",
+                content=content[:1000],
+                source="npm_registry",
+                published_at=datetime.now(timezone.utc),
             ))
     return hits
 
@@ -1608,6 +2978,36 @@ async def fetch_stackexchange_fallback(
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return []
+    # Fetch top answer body for up to 2 top answered questions (rescues SO HTML 403!).
+    answer_bodies: dict[int, str] = {}
+    q_ids = [
+        str(it["question_id"])
+        for it in items[:limit]
+        if isinstance(it, dict) and it.get("is_answered") and it.get("question_id")
+    ][:2]
+    if q_ids and deadline - asyncio.get_running_loop().time() > 1.0:
+        ans_data = await _safe_get_json(
+            client,
+            f"https://api.stackexchange.com/2.3/questions/{';'.join(q_ids)}/answers",
+            {
+                "order": "desc",
+                "sort": "votes",
+                "site": "stackoverflow",
+                "pagesize": 4,
+                "filter": "withbody",
+            },
+            timeout=min(3.5, max(0.5, deadline - asyncio.get_running_loop().time())),
+        )
+        for ans in (ans_data or {}).get("items") or [] if isinstance(ans_data, dict) else []:
+            if not isinstance(ans, dict):
+                continue
+            qid = ans.get("question_id")
+            if qid is None or qid in answer_bodies:
+                continue
+            plain = _clean_ws(re.sub(r"<[^>]+>", " ", str(ans.get("body") or "")))
+            if plain:
+                answer_bodies[qid] = plain[:700]
+
     hits = []
     for item in items:
         if not isinstance(item, dict):
@@ -1618,15 +3018,308 @@ async def fetch_stackexchange_fallback(
         score = item.get("score", 0)
         answered = "answered" if item.get("is_answered") else "unanswered"
         content = f"{title}. Tags: {tags}. Score: {score} ({answered})."
+        qid = item.get("question_id")
+        if qid in answer_bodies:
+            content += f"\nTop answer: {answer_bodies[qid]}"
         if title and url and is_safe_public_url(url):
             hits.append(FallbackHit(
                 title=title[:240],
                 url=url,
-                content=content,
+                content=content[:1800],
                 source="stackexchange",
                 published_at=_parse_date(item.get("last_activity_date")),
             ))
     return hits
+
+
+def _reconstruct_openalex_abstract(inv_index) -> str:
+    if not isinstance(inv_index, dict):
+        return ""
+    words: dict[int, str] = {}
+    for word, positions in inv_index.items():
+        if not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int) and 0 <= pos < 400:
+                words[pos] = str(word)
+    if not words:
+        return ""
+    return " ".join(words[i] for i in sorted(words))[:1600]
+
+
+async def fetch_openalex_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 4,
+) -> list[FallbackHit]:
+    """Query OpenAlex's open keyless scholarly works index for papers and concepts."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5 or not query:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://api.openalex.org/works",
+        {
+            "search": query[:200],
+            "per-page": limit,
+            "sort": "relevance_score:desc",
+            "select": "id,title,publication_date,cited_by_count,doi,primary_location,authorships,abstract_inverted_index,concepts",
+        },
+        timeout=min(4.5, remaining),
+    )
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return []
+    hits = []
+    for work in results[:limit]:
+        if not isinstance(work, dict):
+            continue
+        title = _clean_ws(str(work.get("title") or ""))
+        primary_loc = work.get("primary_location") or {}
+        url = ""
+        if isinstance(primary_loc, dict):
+            url = str(primary_loc.get("landing_page_url") or "")
+        if not url:
+            doi = str(work.get("doi") or "")
+            url = doi if doi.startswith("http") else str(work.get("id") or "")
+        if not title or not url or not is_safe_public_url(url):
+            continue
+        abstract = _reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+        authors = [
+            _clean_ws(str((a.get("author") or {}).get("display_name") or ""))
+            for a in (work.get("authorships") or [])[:4]
+            if isinstance(a, dict)
+        ]
+        concepts = [
+            _clean_ws(str(c.get("display_name") or ""))
+            for c in (work.get("concepts") or [])[:4]
+            if isinstance(c, dict) and c.get("display_name")
+        ]
+        cited = work.get("cited_by_count")
+        parts = [abstract] if abstract else [title]
+        meta = []
+        if cited is not None:
+            meta.append(f"{cited} citations")
+        if concepts:
+            meta.append("Topics: " + ", ".join(concepts))
+        if meta:
+            parts.append(" | ".join(meta))
+        hits.append(FallbackHit(
+            title=title[:240],
+            url=url,
+            content="\n".join(parts)[:1800],
+            source="openalex",
+            published_at=_parse_date(work.get("publication_date")),
+            author=", ".join(a for a in authors if a)[:120],
+        ))
+    return hits
+
+
+async def fetch_mdn_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 3,
+) -> list[FallbackHit]:
+    """Search official MDN Web Docs JSON API for web/JS/CSS/HTML/HTTP references."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5 or not query:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://developer.mozilla.org/api/v1/search",
+        {"q": query[:160], "locale": "en-US", "size": limit},
+        timeout=min(4.0, remaining),
+    )
+    docs = data.get("documents") if isinstance(data, dict) else None
+    if not isinstance(docs, list):
+        return []
+    hits = []
+    for doc in docs[:limit]:
+        if not isinstance(doc, dict):
+            continue
+        title = _clean_ws(str(doc.get("title") or ""))
+        summary = _clean_ws(str(doc.get("summary") or ""))
+        mdn_url = str(doc.get("mdn_url") or "")
+        url = urljoin("https://developer.mozilla.org", mdn_url) if mdn_url else ""
+        if title and summary and is_safe_public_url(url):
+            hits.append(FallbackHit(
+                title=f"MDN: {title}"[:240],
+                url=url,
+                content=summary[:1200],
+                source="mdn_docs",
+            ))
+    return hits
+
+
+async def fetch_devto_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 4,
+) -> list[FallbackHit]:
+    """Fetch recent developer articles via Dev.to's public keyless JSON API."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5 or not query:
+        return []
+    tag_tokens = [
+        t for t in _tokenize(query)
+        if re.fullmatch(r"[a-z0-9]{2,20}", t) and t not in {"best", "latest", "compare", "tutorial", "guide", "error", "fix"}
+    ]
+    if not tag_tokens:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://dev.to/api/articles",
+        {"tag": tag_tokens[0], "per_page": min(10, limit * 2)},
+        timeout=min(4.0, remaining),
+    )
+    if not isinstance(data, list):
+        return []
+    q_terms = set(_tokenize(query))
+    scored = []
+    for art in data:
+        if not isinstance(art, dict):
+            continue
+        title = _clean_ws(str(art.get("title") or ""))
+        desc = _clean_ws(str(art.get("description") or ""))
+        url = str(art.get("url") or "")
+        if not title or not url or not is_safe_public_url(url):
+            continue
+        overlap = len(q_terms & set(_tokenize(f"{title} {desc}")))
+        scored.append((overlap, art.get("positive_reactions_count", 0), art, title, desc, url))
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    hits = []
+    for _, reactions, art, title, desc, url in scored[:limit]:
+        content = f"{desc} ({reactions} reactions)" if desc else f"{title} ({reactions} reactions)"
+        author = ""
+        user = art.get("user")
+        if isinstance(user, dict):
+            author = _clean_ws(str(user.get("name") or ""))[:80]
+        hits.append(FallbackHit(
+            title=title[:240],
+            url=url,
+            content=content[:1200],
+            source="devto_api",
+            published_at=_parse_date(art.get("published_at")),
+            author=author,
+        ))
+    return hits
+
+
+async def fetch_wikidata_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 3,
+) -> list[FallbackHit]:
+    """Fetch structured entity descriptions and aliases from Wikidata's keyless API."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.4 or not query:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://www.wikidata.org/w/api.php",
+        {
+            "action": "wbsearchentities",
+            "search": query[:120],
+            "language": "en",
+            "limit": limit,
+            "format": "json",
+        },
+        timeout=min(3.5, remaining),
+    )
+    items = data.get("search") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    hits = []
+    for item in items[:limit]:
+        if not isinstance(item, dict):
+            continue
+        label = _clean_ws(str(item.get("label") or ""))
+        desc = _clean_ws(str(item.get("description") or ""))
+        url = str(item.get("concepturi") or "")
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
+        if label and desc and url and is_safe_public_url(url):
+            hits.append(FallbackHit(
+                title=label[:200],
+                url=url,
+                content=f"{label}: {desc}"[:800],
+                source="wikidata",
+            ))
+    return hits
+
+
+async def fetch_tech_rss_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 6,
+) -> list[FallbackHit]:
+    """Fetch recent articles from open official tech publisher RSS feeds."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.6:
+        return []
+
+    async def load_feed(name: str, feed_url: str):
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return []
+        xml_text = await _safe_get_text(client, feed_url, None, timeout=min(3.8, rem))
+        if not xml_text:
+            return []
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
+        out = []
+        items = root.findall(".//item")
+        if items:
+            for item in items[:10]:
+                t = _clean_ws(item.findtext("title", ""))
+                link = _clean_ws(item.findtext("link", ""))
+                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+                pub = _parse_date(item.findtext("pubDate", ""))
+                if t and link and is_safe_public_url(link):
+                    out.append(FallbackHit(
+                        title=t[:240],
+                        url=link,
+                        content=f"{t}. {desc[:500]}" if desc else t,
+                        source="tech_rss",
+                        published_at=pub,
+                        author=name,
+                    ))
+        else:
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            for entry in root.findall("atom:entry", ns)[:10]:
+                t = _clean_ws(entry.findtext("atom:title", "", ns))
+                link_el = entry.find("atom:link", ns)
+                link = _clean_ws(link_el.get("href", "")) if link_el is not None else ""
+                desc = _clean_ws(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns)))
+                pub = _parse_date(entry.findtext("atom:published", "", ns) or entry.findtext("atom:updated", "", ns))
+                if t and link and is_safe_public_url(link):
+                    out.append(FallbackHit(
+                        title=t[:240],
+                        url=link,
+                        content=f"{t}. {desc[:500]}" if desc else t,
+                        source="tech_rss",
+                        published_at=pub,
+                        author=name,
+                    ))
+        return out
+
+    batches = await asyncio.gather(*(load_feed(n, u) for n, u in _TECH_RSS_FEEDS), return_exceptions=True)
+    combined = [h for b in batches if isinstance(b, list) for h in b]
+    if query:
+        q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology"}
+        if q_terms:
+            combined.sort(
+                key=lambda h: len(q_terms & set(_tokenize(f"{h.title} {h.content}"))),
+                reverse=True,
+            )
+    return combined[:limit]
 
 
 async def run_fallback_providers(
@@ -1643,20 +3336,27 @@ async def run_fallback_providers(
     tasks = []
     if intent == "weather":
         tasks.append(fetch_weather_fallback(client, entity or search_q, deadline))
-    elif re.search(r"\b(?:arxiv|preprints?|papers?)\b", query, re.I):
+    elif intent == "sports" and detect_sports_league(query):
+        tasks.append(fetch_sports_standings_fallback(client, query, deadline))
+        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} standings", deadline, section="sport", limit=5))
+    elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
         tasks.append(fetch_arxiv_fallback(client, entity or search_q, deadline))
+        tasks.append(fetch_openalex_fallback(client, entity or search_q, deadline, limit=4))
         tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=2))
     elif categories == "news":
-        if not entity:
-            section = "world" if re.search(r"\b(?:world|global|international)\b", query, re.I) else "news"
-            tasks.append(fetch_bbc_rss_fallback(client, "", deadline, section=section))
-            tasks.append(fetch_hn_fallback(client, "news", deadline, recent=True, limit=5))
-        else:
-            tasks.append(fetch_hn_fallback(client, entity or search_q, deadline, recent=True, limit=6))
-            tasks.append(fetch_bbc_rss_fallback(client, entity or search_q, deadline, section="news", limit=6))
-            tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=2))
+        section = detect_news_section(query)
+        tasks.append(fetch_bbc_rss_fallback(client, entity or "", deadline, section=section, limit=7))
+        tasks.append(fetch_google_news_rss_fallback(client, entity or "", deadline, section=section, limit=7))
+        if section == "technology":
+            tasks.append(fetch_tech_rss_fallback(client, entity or "", deadline, limit=6))
+            tasks.append(fetch_hn_fallback(client, entity or "tech", deadline, recent=True, limit=5))
     elif intent == "technical":
         tasks.append(fetch_stackexchange_fallback(client, search_q, deadline))
+        tasks.append(fetch_github_fallback(client, entity or search_q, deadline, limit=4))
+        tasks.append(fetch_package_fallback(client, query, deadline))
+        if re.search(r"\b(?:js|javascript|ts|typescript|css|html|dom|http|fetch|web|browser|api|cors|svg)\b", query, re.I):
+            tasks.append(fetch_mdn_fallback(client, entity or search_q, deadline, limit=3))
+        tasks.append(fetch_devto_fallback(client, entity or search_q, deadline, limit=3))
         tasks.append(fetch_hn_fallback(client, entity or search_q, deadline, limit=4))
         tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=2))
     else:

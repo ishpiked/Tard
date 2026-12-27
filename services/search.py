@@ -28,15 +28,20 @@ from services.crawler import (
     _TTLCache,
     bm25_select_sections,
     condense_search_query,
+    detect_news_section,
+    detect_sports_league,
     extract_page_content,
+    is_safe_public_url,
     run_fallback_providers,
 )
 from services.intent import acknowledgement, lookup_start, request_body, skip_lookup
-from services.reddit import create_reddit_client
+from services.reddit import create_reddit_client, is_reddit_url
 from services.research import (
-    plan_gap_angles,
+    fuse_ranked_results,
+    plan_linked_angles,
     plan_research_angles,
-    run_swarm_wave,
+    run_swarm_wave_detailed,
+    select_linked_pages,
     should_swarm_research,
     summarize_research,
 )
@@ -64,12 +69,14 @@ _AUTOMATIC_SEARCH = re.compile(
     r"\b(?:"
     r"latest|current(?:ly)?|recent(?:ly)?|right now|as of today|this (?:week|month|year)|"
     r"compare|disputed|versus|vs|fact[ -]?check|research (?:on|papers?)|"
-    r"score|scores|standings|price|prices|cost|costs|"
+    r"score|scores|standing|standings|points?\s+table|league\s+table|table\s+top|"
+    r"price|prices|cost|costs|"
     r"weather|forecast|exchange rates?|breaking|trending|"
     r"release date|release notes|launch date|next (?:match|game|race|episode)|"
     r"outage|in stock|on sale|tickets? (?:available|sales?)|official (?:docs|website)|"
-    r"who(?: is|'s) .*(?:ceo|president|prime minister|governor|leading)|"
+    r"who(?: is|'s) .*(?:ceo|president|prime minister|governor|leading|table\s+top|top\s+of)|"
     r"what(?:'s| is) (?:happening|going on|new) (?:in|with|around)|"
+    r"(?:anything|what) happened (?:in|with|around|today|this week)|"
     r"what (?:changed in|are people saying about)|(?:time|date) is it in|updates? (?:on|about)|"
     r"who (?:runs|leads|owns|won)|(?:is|are) .+ (?:down|open|available|still (?:supported|active))|"
     r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?) (?:to|in) "
@@ -84,7 +91,10 @@ _TIME_SENSITIVE_NEWS = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_NEWS_CATEGORY = re.compile(r"\b(?:news|headlines?)\b", re.IGNORECASE)
+_NEWS_CATEGORY = re.compile(
+    r"\b(?:news|headlines?|anything\s+happened|what\s+happened\s+in)\b",
+    re.IGNORECASE,
+)
 _WORLD_NEWS = re.compile(
     r"^(?:tell me )?(?:what(?:'s| is) (?:good|happening|going on|trending|new)|what happened) "
     r"(?:(?:across|around|in) (?:the )?(?:globe|world)(?: today| right now)?|today|right now)[?!.]*$", re.I,
@@ -120,14 +130,41 @@ _FOLLOW_UP_LOOKUP = re.compile(
 
 _WEATHER_QUERY = re.compile(r"\b(?:weather|forecast|temperature|rain|snow|wind|humidity)\b", re.IGNORECASE)
 _SPORTS_SCORE_QUERY = re.compile(
-    r"\b(?:score|scores|result|results|live|match|matches|game|games|fixture|fixtures|standings|table|kick\s*off|lineup|lineups|leaderboard)\b",
+    r"\b(?:score|scores|result|results|live|match|matches|game|games|fixture|fixtures|"
+    r"standing|standings|table|table\s+top|top\s+of\s+the\s+table|points?\s+table|"
+    r"league\s+table|leader|leaders|kick\s*off|lineup|lineups|leaderboard)\b",
     re.IGNORECASE,
 )
 _SPORTS_SUBJECT = re.compile(
-    r"\b(?:nba|nfl|nhl|mlb|mls|ufc|mma|boxing|cricket|football|soccer|tennis|golf|f1|formula\s*1|rugby|olympics|premier\s+league|champions\s+league|la\s*liga|serie\s+a|bundesliga|ipl|world\s+cup|espn)\b",
+    r"\b(?:nba|nfl|nhl|mlb|mls|ufc|mma|boxing|cricket|football|soccer|tennis|golf|"
+    r"f1|formula\s*1|rugby|olympics|premier\s+league|epl|champions\s+league|ucl|"
+    r"la\s*liga|laliga|serie\s+a|bundesliga|ligue\s+1|ipl|world\s+cup|espn)\b",
     re.IGNORECASE,
 )
 _ARXIV_QUERY = re.compile(r"\b(?:arxiv|preprints?|(?:scientific|research) papers?)\b", re.I)
+_DISMISS_PREFIX = re.compile(
+    r"^(?:(?:let it be|never\s*mind|nvm|forget (?:it|that)|anyway|ok(?:ay)?|alright|fine)[,\s]+)+",
+    re.IGNORECASE,
+)
+_PUBLIC_URL_IN_TEXT = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
+_YOUTUBE_HOST = re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I)
+_TELEGRAM_HOST = re.compile(r"(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog)$", re.I)
+
+
+def _extract_public_urls(text):
+    urls = []
+    for match in _PUBLIC_URL_IN_TEXT.finditer(text or ""):
+        candidate = match.group(0).rstrip(".,;:!?)")
+        if not is_safe_public_url(candidate):
+            continue
+        host = (urlsplit(candidate).hostname or "").lower()
+        if _YOUTUBE_HOST.search(host) or _TELEGRAM_HOST.search(host):
+            continue
+        if candidate not in urls:
+            urls.append(candidate)
+        if len(urls) >= 2:
+            break
+    return tuple(urls)
 
 
 @dataclass(frozen=True)
@@ -140,6 +177,7 @@ class SearchRequest:
     entity: str = ""
     intent: str = "general"
     optional: bool = False
+    urls: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -324,9 +362,22 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
     """Route only the speaker's request. Never let a model supply search terms."""
     if not isinstance(text, str) or not text.strip():
         return None
+    # Direct public article/page links pasted by the user (non-YouTube, non-Telegram, SSRF-safe).
+    if not re.search(r"(?m)^[ \t]*>|~~~|\x60", text):
+        direct_urls = _extract_public_urls(text)
+        if direct_urls:
+            return SearchRequest(
+                query=text.strip()[:500],
+                categories="general",
+                intent="url",
+                entity="",
+                optional=False,
+                urls=direct_urls,
+            )
     body = re.sub(r"^(?:i (?:want|need) you to|i (?:want|need)(?= (?:today's|the latest|current))|"
                   r"what do we know about) ", "",
                   request_body(text), flags=re.I)
+    body = _DISMISS_PREFIX.sub("", body).strip()
     if re.search(r"(?m)^[ \t]*>|~~~|\x60", body):
         return None
     # Mask quoted commands while preserving offsets and quoted product names.
@@ -356,7 +407,25 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
                 and not (_WEATHER_QUERY.search(query) and _extract_weather_location(query))):
             return _followup_query(query, prior_messages)
         return _make_request(query, research=bool(_RESEARCH.search(masked)))
-    public_question = re.sub(r"^(?:tell|give|show|send) me\b", "", masked, flags=re.I)
+    public_question = re.sub(
+        r"^(?:(?:hey|hi|yo|bro|dude|pls|plz|please)[,\s]+)*"
+        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+        r"(?:tell|give|show|send|gimme)(?:\s+me)?\b",
+        "",
+        masked,
+        flags=re.I,
+    )
+    public_question = re.sub(
+        r"[,.;!?]*\s+(?:and\s+)?(?:please\s+|pls\s+|plz\s+|just\s+)?"
+        r"(?:(?:gimme|give\s+me|show\s+me|tell\s+me|send\s+me)"
+        r"(?:\s+(?:a|an|the))?(?:\s+(?:quick|short|brief|full|detailed|nice|good|simple))?"
+        r"(?:\s+(?:summary|recap|roundup|overview|details?|tldr|tl;?dr|breakdown|answer|list|update|updates|comparison))*"
+        r"|(?:tell|show)\s+me\s+which\s+(?:one\s+)?i\s+should\s+(?:pick|choose|use|buy)"
+        r"|for\s+me)\s*[?!.]*$",
+        "",
+        public_question,
+        flags=re.I,
+    )
     if re.search(r"\b(?:i|me|you)\b", public_question, re.I):
         return None
     weather = _WEATHER_QUERY.search(masked) and _extract_weather_location(masked)
@@ -439,7 +508,8 @@ _INTENT_WORDS = {
     "async", "behavior", "cancellation", "compare", "comparison", "versus", "vs",
     "cost", "costs", "current", "definition", "find", "headline", "headlines",
     "latest", "match", "news", "next", "official", "price", "prices", "score", "scores",
-    "source", "sources", "standings", "technical", "today", "version", "versions",
+    "source", "sources", "standing", "standings", "table", "league", "point", "points",
+    "position", "positions", "technical", "today", "version", "versions",
     "weather", "query", "summarize", "need", "information", "info", "details", "updates",
     "work", "recent", "recently", "yesterday", "tomorrow", "tonight", "live", "update",
     "breaking", "forecast", "rain", "snow", "temperature", "humidity", "wind",
@@ -450,6 +520,7 @@ _INTENT_WORDS = {
     "happening", "happened", "going", "lately", "last", "night", "stable", "game", "leading",
     "effects", "effect", "best", "studies", "summary", "people", "saying",
     "citations", "citation", "references", "reference", "reviews", "review", "fact",
+    "gimme", "let", "some", "anything", "something", "stuff", "things", "give", "show", "tell",
     "aaj", "kal", "kya", "hai", "ka", "ki", "ke", "batao", "kaun", "kab",
 }
 
@@ -469,18 +540,31 @@ def _intent_kind(query):
     return "general"
 
 
+_CONVERSATIONAL_NOISE = {
+    "most", "very", "really", "actually", "basically", "pretty", "super",
+    "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
+    "short", "brief", "hard", "easy", "bro", "dude", "hey", "yo", "pls",
+    "plz", "please", "just", "gonna", "wanna", "roundup", "recap", "overview",
+    "tldr", "rn", "reddit", "pick", "choose", "should", "kindly", "btw",
+    "right", "now", "better", "everything", "everyone", "everybody",
+}
+
+
 def _entity_from_query(query):
     if _WEATHER_QUERY.search(query):
         location = _extract_weather_location(query)
         if location:
             return location
-    terms = _query_terms(query) - _INTENT_WORDS
+    terms = _query_terms(query) - _INTENT_WORDS - _CONVERSATIONAL_NOISE
     if re.search(r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)\b", query, re.I):
         terms = {term for term in terms if not term.isnumeric()}
     if _NEWS_CATEGORY.search(query):
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
-                  "day", "summary"}
+                  "day", "summary", "tech", "technology", "science", "business", "sport", "sports"}
     if _SPORTS_SUBJECT.search(query) and _SPORTS_SCORE_QUERY.search(query):
+        league = detect_sports_league(query)
+        if league is not None:
+            return league[0]
         teams = terms - {term for term in terms if _SPORTS_SUBJECT.fullmatch(term)}
         terms = teams or terms
     return " ".join(word for word in _WORD.findall(query) if word.lower() in terms)
@@ -577,8 +661,14 @@ def _authority_score(url, intent):
         ".gov" in host
         or ".edu" in host
         or "news" in host
+        or "bbc." in host
+        or "reuters." in host
+        or "theguardian." in host
+        or "theverge." in host
+        or "techcrunch." in host
+        or "arstechnica." in host
     ):
-        return 0.5
+        return 1.5
     return 0.0
 
 
@@ -738,7 +828,10 @@ def _parse_results(data, request):
         haystack = _query_terms(f"{title} {content}")
         matched = entity_terms & haystack
         if not _matches_subject(request, entity_terms, matched, content):
-            continue
+            # Section-scoped news feeds are already curated by topic/region.
+            item_source = _coerce_text(item.get("source"))
+            if not (request.categories == "news" and item_source in {"bbc_rss", "google_news_rss"}):
+                continue
         published_at = _parse_published_at(item)
         if _outside_window(published_at, request):
             continue
@@ -747,6 +840,9 @@ def _parse_results(data, request):
         term_overlap = len(terms & haystack)
         authority = _authority_score(url, request.intent)
         freshness = _freshness_score(published_at, request.intent)
+        item_source = _coerce_text(item.get("source"))
+        if item_source in {"bbc_rss", "google_news_rss"} and request.categories == "news":
+            authority += 1.5
         score = (
             (4.0 if exact_entity else 0.0)
             + (4.0 if request.time_range == "day" and published_at else 0.0)
@@ -1162,6 +1258,19 @@ class SearchClient:
     def _hits_to_results(self, hits, request):
         parsed = []
         for hit in hits:
+            if hit.source in {"open_meteo", "espn_standings"}:
+                boost = 18.0 if hit.source == "espn_standings" else 12.0
+                parsed.append(SearchResult(
+                    title=hit.title,
+                    url=hit.url,
+                    content=hit.content,
+                    chunks=(SearchChunk(hit.content, boost),),
+                    score=boost,
+                    published_at=hit.published_at,
+                    source=hit.source,
+                    tables=hit.extra_tables,
+                ))
+                continue
             item = {
                 "title": hit.title,
                 "url": hit.url,
@@ -1178,17 +1287,6 @@ class SearchClient:
                     author=hit.author or r.author,
                     tables=hit.extra_tables or r.tables,
                     facts=hit.extra_facts or r.facts,
-                ))
-            elif hit.source == "open_meteo":
-                parsed.append(SearchResult(
-                    title=hit.title,
-                    url=hit.url,
-                    content=hit.content,
-                    chunks=(SearchChunk(hit.content, 10.0),),
-                    score=10.0,
-                    published_at=hit.published_at,
-                    source=hit.source,
-                    tables=hit.extra_tables,
                 ))
         return tuple(_merge_results(parsed, ()))
 
@@ -1225,7 +1323,7 @@ class SearchClient:
         return self._hits_to_results(hits, request)
 
     async def _run_swarm_research(self, request, deadline, on_event, started):
-        """Execute multi-angle parallel research, optional gap wave, and quorum crawl."""
+        """Execute multi-angle Wave 1, linked-query Wave 2, RRF fusion, and hop-2 linked crawl."""
         include_rasp = not self._rasp_circuit_open()
         include_reddit = bool(self.reddit_client is not None and self.reddit_client.enabled)
         angles = plan_research_angles(
@@ -1241,7 +1339,14 @@ class SearchClient:
             SearchProgress("researching", query_label=f"{len(angles)} angles"),
         )
 
+        rasp_failed_in_turn = False
+        rasp_succeeded_in_turn = False
+        rasp_recorded_failure = False
+
         async def rasp_angle(angle_query, angle_deadline):
+            nonlocal rasp_failed_in_turn, rasp_succeeded_in_turn, rasp_recorded_failure
+            if rasp_failed_in_turn or self._rasp_circuit_open():
+                return []
             call_deadline = min(angle_deadline, asyncio.get_running_loop().time() + self.rasp_timeout_seconds)
             outcome = await self._search_once(
                 angle_query,
@@ -1250,7 +1355,17 @@ class SearchClient:
                 "search",
                 {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0},
             )
-            self._record_rasp_result(outcome.status)
+            if outcome.status in {"ok", "empty"}:
+                if outcome.status == "ok":
+                    rasp_succeeded_in_turn = True
+                self._record_rasp_result(outcome.status)
+            else:
+                rasp_failed_in_turn = True
+                # Count at most one failure streak increment per research turn so
+                # parallel Rasp angles never prematurely trip the circuit breaker.
+                if not rasp_recorded_failure:
+                    rasp_recorded_failure = True
+                    self._record_rasp_result(outcome.status)
             if outcome.status != "ok":
                 return []
             return [
@@ -1264,31 +1379,60 @@ class SearchClient:
                 for r in outcome.results
             ]
 
-        hits1, ok1, count1 = await run_swarm_wave(
+        hits_by_angle: dict[str, list[FallbackHit]] = {}
+        seen_angles = {(a.kind, a.query.lower()) for a in angles}
+
+        by_angle1, ok1, count1 = await run_swarm_wave_detailed(
             angles,
             http_client=self.crawler.http_client,
             rasp_runner=rasp_angle,
             reddit_client=self.reddit_client,
             deadline=deadline,
         )
-        all_hits = list(hits1)
+        hits_by_angle.update(by_angle1)
+        all_hits = [h for batch in by_angle1.values() for h in batch]
         succeeded = list(ok1)
         angles_run = count1
         wave2_used = False
+        linked_queries: list[str] = []
+        related_topics: tuple[str, ...] = ()
 
-        # Adaptive Wave 2: fill coverage gaps if time permits.
-        if _deadline_remaining(deadline) >= 3.0:
-            gap_angles = plan_gap_angles(request, all_hits, include_reddit=include_reddit)
-            if gap_angles:
+        # Adaptive Wave 2: mine linked entities/concepts from Wave 1 hits and run
+        # targeted linked follow-up queries + gap fills whenever time permits.
+        if _deadline_remaining(deadline) >= 2.8:
+            # Allow Wave 2 Rasp queries only when Rasp was healthy in Wave 1.
+            allow_wave2_rasp = (
+                not self._rasp_circuit_open()
+                and not rasp_failed_in_turn
+                and (rasp_succeeded_in_turn or not any(a.kind == "rasp" for a in angles))
+            )
+            wave2_angles, related_topics = plan_linked_angles(
+                request,
+                all_hits,
+                seen_angles=seen_angles,
+                include_rasp=allow_wave2_rasp,
+                include_reddit=include_reddit,
+                max_angles=4,
+            )
+            if wave2_angles:
                 wave2_used = True
-                hits2, ok2, count2 = await run_swarm_wave(
-                    gap_angles,
+                linked_queries = [
+                    a.query for a in wave2_angles if a.name.startswith("linked_")
+                ]
+                await self._emit(
+                    on_event,
+                    SearchProgress("expanding", query_label=f"{len(wave2_angles)} related"),
+                )
+                by_angle2, ok2, count2 = await run_swarm_wave_detailed(
+                    wave2_angles,
                     http_client=self.crawler.http_client,
                     rasp_runner=rasp_angle,
                     reddit_client=self.reddit_client,
                     deadline=deadline,
                 )
-                all_hits.extend(hits2)
+                hits_by_angle.update(by_angle2)
+                for batch in by_angle2.values():
+                    all_hits.extend(batch)
                 succeeded.extend(ok2)
                 angles_run += count2
 
@@ -1296,18 +1440,89 @@ class SearchClient:
             return None
 
         results = self._hits_to_results(all_hits, request)
+        # If a strict 24h news filter left fewer than 3 articles, widen to recent
+        # dated results so BBC/Google News stories from the last 2-3 days are kept.
+        if (
+            request.categories == "news"
+            and request.time_range == "day"
+            and len(results) < 3
+        ):
+            widened = replace(request, time_range=None)
+            results = self._hits_to_results(all_hits, widened)
         if not results:
             return None
 
+        # Fuse rankings across ALL executed queries/angles using Reciprocal Rank Fusion
+        # so results corroborated across multiple related angles rise to the top.
+        rrf_map = fuse_ranked_results(hits_by_angle)
+        reranked = []
+        for res in results:
+            canon = _canonical_url(res.url)
+            rrf_score, angle_count, _ = rrf_map.get(canon, (0.0, 1, ()))
+            consensus_boost = rrf_score * 120.0 + max(0, angle_count - 1) * 1.4
+            reranked.append(replace(res, score=res.score + consensus_boost))
+        reranked.sort(key=lambda r: r.score, reverse=True)
+        results = tuple(reranked)
+
         # Prefer cross-domain + community diversity in final dossier.
-        select_limit = max(self.max_crawl_pages, 5)
+        select_limit = max(self.max_crawl_pages, 6)
         selected = _select_results(results, request, limit=select_limit)
         await self._emit(
             on_event,
             SearchProgress("reviewing", result_count=len(results), domains=_domains(selected)),
         )
+
+        linked_pages_crawled = 0
         if self.enable_direct_crawl:
-            selected = await self._enrich_with_articles(selected, request, deadline, on_event)
+            selected, hop1_pages = await self._enrich_with_articles_pages(selected, request, deadline, on_event)
+            # Hop-2 linked-page crawl: follow up to 2 highest-signal outbound links
+            # discovered inside Wave 1's crawled pages when time allows.
+            if hop1_pages and _deadline_remaining(deadline) >= 2.2:
+                existing_urls = {r.url for r in results} | set(hop1_pages.keys())
+                hop2_urls = select_linked_pages(
+                    hop1_pages,
+                    existing_urls,
+                    request.query,
+                    request.entity,
+                    related_topics,
+                    limit=2,
+                )
+                if hop2_urls:
+                    await self._emit(
+                        on_event,
+                        SearchProgress("following", result_count=len(hop2_urls), domains=_domains([SearchResult("", u, "") for u in hop2_urls])),
+                    )
+                    hop2_pages = await self.crawler.crawl_many(
+                        hop2_urls,
+                        deadline=deadline,
+                        max_pages=2,
+                        min_ready=1,
+                        straggler_grace_seconds=1.0,
+                    )
+                    extra_results = []
+                    for hop_url, page in hop2_pages.items():
+                        if page.word_count < 15 and not page.tables and not page.faqs:
+                            continue
+                        if _outside_window(page.published_at, request):
+                            continue
+                        base = SearchResult(
+                            title=page.title or urlsplit(hop_url).hostname or "Linked page",
+                            url=hop_url,
+                            content=page.text[:_MAX_ENRICHED_ARTICLE_CHARS],
+                            score=4.5 + page.quality_score,
+                            published_at=page.published_at,
+                            source="linked_page",
+                            site_name=page.site_name,
+                            crawled=True,
+                        )
+                        merged_hop = self._merge_crawled_page(base, page, request)
+                        if merged_hop is not None:
+                            extra_results.append(merged_hop)
+                    if extra_results:
+                        linked_pages_crawled = len(extra_results)
+                        # Keep primary crawled dossier intact and append top linked pages.
+                        combined = _merge_results(selected, extra_results)
+                        selected = _select_results(combined, request, limit=max(select_limit, 6))
         if not selected:
             return None
 
@@ -1319,11 +1534,17 @@ class SearchClient:
             started_at=started,
             reddit_configured=include_reddit,
             query=request.query,
+            queries_run=angles_run,
+            linked_queries=tuple(linked_queries),
+            linked_pages_crawled=linked_pages_crawled,
+            related_topics=related_topics,
         )
         logger.info(
-            "Swarm research complete (angles=%s/%s, domains=%s, crawled=%s, wave2=%s, community=%s, duration_ms=%.1f).",
+            "Swarm research complete (angles=%s/%s, linked_q=%s, linked_pages=%s, domains=%s, crawled=%s, wave2=%s, community=%s, duration_ms=%.1f).",
             summary.angles_succeeded,
             summary.angles_run,
+            len(summary.linked_queries),
+            summary.linked_pages_crawled,
             summary.distinct_domains,
             summary.crawled_pages,
             summary.wave2_used,
@@ -1361,7 +1582,12 @@ class SearchClient:
             chunks = ()
         merged = result.content
         if page.text and page.text not in merged:
-            merged = (merged + "\n" + page.text).strip()
+            norm_res = re.sub(r"\W+", " ", result.content.lower()).strip()
+            norm_page = re.sub(r"\W+", " ", page.text.lower()).strip()
+            if norm_res and norm_res[:60] in norm_page:
+                merged = page.text.strip()
+            else:
+                merged = (merged + "\n" + page.text).strip()
         if not chunks:
             chunks = _make_chunks(merged, request)[:max_chunks]
         return replace(
@@ -1377,13 +1603,16 @@ class SearchClient:
             crawled=True,
         )
 
-    async def _enrich_with_articles(self, results, request, deadline, on_event):
+    async def _enrich_with_articles_pages(self, results, request, deadline, on_event):
         if not results:
-            return results
+            return results, {}
         if self.enable_direct_crawl and self.crawler is not None:
             crawl_candidates = [
                 r for r in results[:self.max_crawl_pages]
-                if r.source not in {"weather", "open_meteo", "espn_scoreboard"} and r.url
+                if r.source not in {"weather", "open_meteo", "espn_scoreboard", "espn_standings", "reddit_oauth"}
+                and r.url
+                and not (urlsplit(r.url).hostname or "").lower().endswith("news.google.com")
+                and not is_reddit_url(r.url)
             ]
             if crawl_candidates and _deadline_remaining(deadline) > 0.6:
                 await self._emit(
@@ -1429,7 +1658,16 @@ class SearchClient:
                     updated = self._merge_crawled_page(result, page, request)
                     if updated is not None:
                         enriched.append(updated)
-                return tuple(enriched)
+                return tuple(enriched), {**pages, **rasp_fetched}
+            return results, {}
+        return await self._enrich_with_articles(results, request, deadline, on_event), {}
+
+    async def _enrich_with_articles(self, results, request, deadline, on_event):
+        if not results:
+            return results
+        if self.enable_direct_crawl and self.crawler is not None:
+            enriched, _ = await self._enrich_with_articles_pages(results, request, deadline, on_event)
+            return enriched
 
         # Legacy Rasp /link=-only path (preserves exact behavior for isolated mock tests).
         candidates = []
@@ -1471,9 +1709,116 @@ class SearchClient:
             enriched.append(replace(result, content=merged[:4000], chunks=chunks, published_at=published))
         return tuple(enriched)
 
+    async def _crawl_direct_urls(self, request, deadline, on_event, started):
+        if self.crawler is None:
+            return SearchOutcome("http", (), request.query)
+        reddit_urls = [u for u in request.urls if is_reddit_url(u)]
+        web_urls = [u for u in request.urls if not is_reddit_url(u)]
+        await self._emit(
+            on_event,
+            SearchProgress("crawling", result_count=len(request.urls), domains=_domains([SearchResult("", u, "") for u in request.urls])),
+        )
+        results = []
+        idx = 1
+        if reddit_urls and self.reddit_client is not None and self.reddit_client.enabled:
+            for r_url in reddit_urls:
+                hit = await self.reddit_client.fetch_post_by_url(r_url, deadline)
+                if hit is not None:
+                    results.append(SearchResult(
+                        title=hit.title,
+                        url=hit.url,
+                        content=hit.content,
+                        source_id=str(idx),
+                        chunks=(SearchChunk(hit.content[:1800]),),
+                        score=10.0,
+                        published_at=hit.published_at,
+                        source="reddit_oauth",
+                        author=hit.author,
+                        site_name="Reddit",
+                        crawled=True,
+                    ))
+                    idx += 1
+        pages = (
+            await self.crawler.crawl_many(
+                web_urls,
+                deadline=deadline,
+                max_pages=len(web_urls),
+                min_ready=len(web_urls),
+                straggler_grace_seconds=0.5,
+            )
+            if web_urls
+            else {}
+        )
+        for url in web_urls:
+            page = pages.get(url)
+            if page is None:
+                continue
+            picked = bm25_select_sections(
+                page.sections,
+                request.query,
+                "",
+                "general",
+                max_chunks=4,
+                max_chars_per_chunk=1200,
+            )
+            chunks = tuple(
+                SearchChunk(text=text, score=score, heading=heading)
+                for heading, text, score in picked
+                if text
+            ) or (SearchChunk(page.text[:1800]),)
+            results.append(SearchResult(
+                title=page.title or urlsplit(url).hostname or "Page",
+                url=url,
+                content=page.text[:_MAX_ENRICHED_ARTICLE_CHARS],
+                source_id=str(idx),
+                chunks=chunks,
+                score=10.0,
+                published_at=page.published_at,
+                source="direct_url",
+                tables=page.tables[:2],
+                faqs=page.faqs[:3],
+                facts=page.facts[:5],
+                author=page.author,
+                site_name=page.site_name,
+                crawled=True,
+            ))
+            idx += 1
+        logger.info(
+            "Direct URL crawl (urls=%s, crawled=%s, duration_ms=%.1f).",
+            len(request.urls),
+            len(results),
+            (time.perf_counter() - started) * 1000,
+        )
+        if not results:
+            return SearchOutcome("empty", (), request.query)
+        return SearchOutcome("ok", tuple(results), request.query)
+
     async def search(self, request, on_event=None):
         started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.deadline_seconds
+        if getattr(request, "urls", ()):
+            return await self._crawl_direct_urls(request, deadline, on_event, started)
         cache_key = f"{request.categories}|{request.time_range}|{request.intent}|{request.query.lower()}"
+        if (
+            self.enable_research
+            and self.enable_fallbacks
+            and self.crawler is not None
+            and should_swarm_research(request)
+        ):
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                logger.info(
+                    "Search request (outcome=%s, result_count=%s, cache_hit=true, duration_ms=%.1f).",
+                    cached.status,
+                    len(cached.results),
+                    (time.perf_counter() - started) * 1000,
+                )
+                return cached
+            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started)
+            if swarm_outcome is not None and swarm_outcome.status == "ok":
+                self._query_cache.set(cache_key, swarm_outcome)
+                return swarm_outcome
         cached = self._query_cache.get(cache_key) if (self.enable_fallbacks or self.enable_direct_crawl) else None
         if cached is not None:
             logger.info(
@@ -1483,19 +1828,6 @@ class SearchClient:
                 (time.perf_counter() - started) * 1000,
             )
             return cached
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.deadline_seconds
-        if (
-            self.enable_research
-            and self.enable_fallbacks
-            and self.crawler is not None
-            and should_swarm_research(request)
-        ):
-            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started)
-            if swarm_outcome is not None and swarm_outcome.status == "ok":
-                self._query_cache.set(cache_key, swarm_outcome)
-                return swarm_outcome
         await self._emit(
             on_event,
             SearchProgress(
@@ -1506,8 +1838,13 @@ class SearchClient:
         route, params = _query_route(request)
         fallback_used = False
         rasp_query = (
-            condense_search_query(request.query, request.entity)
-            if (self.enable_fallbacks and route == "search" and len(request.query.split()) > 10)
+            condense_search_query(
+                request.query,
+                request.entity,
+                intent=request.intent,
+                categories=request.categories,
+            )
+            if (self.enable_fallbacks and route == "search")
             else request.query
         )
 
@@ -1765,16 +2102,25 @@ def format_search_evidence(outcome, *, request=None):
             "has_community": getattr(summary, "has_community", False),
             "covered_angles": list(getattr(summary, "covered_angles", ())),
         }
+        linked_queries = list(getattr(summary, "linked_queries", ()))
+        if linked_queries:
+            research_meta["linked_queries"] = linked_queries[:4]
+        linked_pages = getattr(summary, "linked_pages_crawled", 0)
+        if linked_pages:
+            research_meta["linked_pages_crawled"] = linked_pages
+        related_topics = list(getattr(summary, "related_topics", ()))
+        if related_topics:
+            research_meta["related_topics"] = related_topics[:6]
         gaps = list(getattr(summary, "gaps", ()))
         if gaps:
             research_meta["gaps"] = gaps
         lines.append("Research coverage: " + json.dumps(research_meta, ensure_ascii=False))
     records = []
     publishers = {}
-    for result in outcome.results[:5]:
+    for result in outcome.results[:6]:
         excerpts = []
         for chunk in result.chunks[:3] or (SearchChunk(result.content),):
-            text = _strip_urls(chunk.text)[:1200]
+            text = _strip_urls(chunk.text)[:1050]
             if not text or any(text in previous for previous in excerpts):
                 continue
             heading = _strip_urls(getattr(chunk, "heading", ""))[:100]
@@ -1828,10 +2174,25 @@ def _strip_search_citations(text):
     return text.strip()
 
 
+_LEAKED_TOOL_CALL = re.compile(
+    r"(?im)^[ \t]*(?:search_web|retrieve_group_memory|get_profile_photo)"
+    r"(?:[ \t]*\n?[ \t]*\{[^\n]*\})?[ \t]*$",
+)
+
+
+def strip_leaked_tool_calls(text):
+    """Remove raw pseudo-tool-call lines accidentally emitted as prose."""
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = _LEAKED_TOOL_CALL.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 def resolve_search_citations(answer, outcome):
     if not isinstance(answer, str) or outcome.status != "ok":
         return answer
-    return _strip_search_citations(answer)
+    return strip_leaked_tool_calls(_strip_search_citations(answer))
 
 
 def search_failure_message(outcome):
