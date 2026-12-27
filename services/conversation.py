@@ -458,3 +458,6 @@ def reset_conversation(context, update):
     if pending:
         pending[1].cancel()
     context.chat_data.get("group_activity_at", {}).pop(key, None)
+    store = getattr(getattr(context, "application", None), "bot_data", {}).get("research_memory")
+    if store is not None:
+        store.clear_scope(chat_id=key[0], thread_id=key[1])

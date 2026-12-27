@@ -315,6 +315,16 @@ async def chat(
                 video = video_lookup(message, intent_text, on_search_event, bot=context.bot)
                 search_request = None
                 if not video and not photo_needed:
+                    research_context = None
+                    parent = getattr(message, "reply_to_message", None)
+                    if parent is not None:
+                        rm_store = context.application.bot_data.get("research_memory")
+                        if rm_store is not None:
+                            research_context = rm_store.get(
+                                chat_id=update.effective_chat.id,
+                                thread_id=scope[1],
+                                message_id=getattr(parent, "message_id", None),
+                            )
                     plan = plan_request(
                         message,
                         current_text,
@@ -322,6 +332,7 @@ async def chat(
                         prior_messages=lookup_history(prior, update, context),
                         allow_optional=search_client is not None and not media,
                         has_media=bool(media),
+                        research_context=research_context,
                     )
                     if not plan.offline:
                         search_request = plan.search_request
@@ -524,6 +535,25 @@ async def chat(
                         or history_version != conversation_version(context, update)):
                     # Never save a direct transcript, protected turn or cleared context.
                     return
+                rm_store = context.application.bot_data.get("research_memory")
+                outcome = getattr(lookup, "outcome", None)
+                if (
+                    rm_store is not None
+                    and answer_ids
+                    and outcome is not None
+                    and getattr(outcome, "results", None)
+                ):
+                    try:
+                        rm_store.remember(
+                            chat_id=update.effective_chat.id,
+                            thread_id=scope[1],
+                            message_ids=answer_ids,
+                            query=getattr(search_request, "query", "") or "",
+                            subject=getattr(search_request, "followup_subject", "") or getattr(search_request, "entity", "") or "",
+                            results=outcome.results,
+                        )
+                    except Exception:
+                        pass
                 if group:
                     try:
                         await store_assistant_reply(

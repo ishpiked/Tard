@@ -39,6 +39,7 @@ from services.group_memory import GroupMemoryStore
 from services.messaging import stop_message_generation
 from services.search import create_search_client
 from services.slang import UrbanDictionary
+from services.research_memory import ResearchMemoryStore
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,7 @@ async def _initialize(application):
         )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
+    application.bot_data["research_memory"] = ResearchMemoryStore()
     application.bot_data["slang"] = UrbanDictionary()
     default_scope = BotCommandScopeDefault()
     menu = command_menu()

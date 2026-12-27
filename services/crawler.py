@@ -5023,9 +5023,16 @@ async def fetch_searxng_fallback(
     time_range: str | None = None,
     categories: str = "general",
     limit: int = 8,
+    api_key: str | None = None,
 ) -> tuple[list[FallbackHit], dict]:
     """Query a configured SearXNG/TardXNG JSON endpoint with health & coverage metadata."""
-    meta = {"configured": False, "ok": False, "status_code": None, "unresponsive_engines": ()}
+    meta = {
+        "configured": False,
+        "ok": False,
+        "status_code": None,
+        "unresponsive_engines": (),
+        "error": "",
+    }
     root = (base_url or "").strip().rstrip("/")
     if not root or not is_safe_public_url(root) or not (query or "").strip():
         return [], meta
@@ -5040,16 +5047,33 @@ async def fetch_searxng_fallback(
     }
     if time_range in {"day", "week", "month", "year"}:
         params["time_range"] = time_range
-    timeout = min(5.0, remaining)
+    # Allow a little more room for Render cold starts while respecting the caller deadline.
+    timeout = min(10.0, max(1.0, remaining))
+    headers = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
         resp = await asyncio.wait_for(
-            client.get(f"{root}/search", params=params, timeout=timeout),
+            client.get(f"{root}/search", params=params, headers=headers or None, timeout=timeout),
             timeout=timeout,
         )
     except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError) as error:
+        meta["error"] = type(error).__name__
         logger.warning("SearXNG request failed (error_type=%s).", type(error).__name__)
         return [], meta
     meta["status_code"] = resp.status_code
+    if resp.status_code in {401, 403}:
+        meta["error"] = "auth"
+        logger.warning("SearXNG rejected JSON search (status=%s).", resp.status_code)
+        return [], meta
+    if resp.status_code == 429:
+        meta["error"] = "rate_limited"
+        logger.warning("SearXNG rate limited JSON search (status=429).")
+        return [], meta
+    if resp.status_code >= 500:
+        meta["error"] = "upstream"
+        logger.warning("SearXNG unavailable (status=%s).", resp.status_code)
+        return [], meta
     if resp.status_code != 200:
         logger.warning(
             "SearXNG rejected JSON search (status=%s, content_type=%s).",
@@ -5058,7 +5082,8 @@ async def fetch_searxng_fallback(
         )
         return [], meta
     content_type = (resp.headers.get("content-type") or "").lower()
-    if "json" not in content_type and not (resp.text or "").lstrip().startswith("{"):
+    body_text = resp.text or ""
+    if "json" not in content_type and not body_text.lstrip().startswith(("{", "[")):
         logger.warning("SearXNG returned non-JSON response (content_type=%s).", content_type[:40])
         return [], meta
     try:

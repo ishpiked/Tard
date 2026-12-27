@@ -29,3 +29,5 @@ services:
         sync: false
       - key: SEARXNG_BASE_URL
         sync: false
+      - key: SEARXNG_API_KEY
+        sync: false

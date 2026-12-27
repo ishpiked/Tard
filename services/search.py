@@ -201,6 +201,10 @@ class SearchRequest:
     intent: str = "general"
     optional: bool = False
     urls: tuple = ()
+    followup_subject: str = ""
+    followup_queries: tuple[str, ...] = ()
+    known_source_urls: tuple[str, ...] = ()
+    selected_quote: str = ""
 
 
 @dataclass(frozen=True)
@@ -1262,6 +1266,7 @@ class SearchClient:
         enable_research=None,
         max_research_angles=SEARCH_RESEARCH_MAX_ANGLES,
         searxng_base_url=None,
+        searxng_api_key=None,
     ):
         # Backward-compatible positional usage: SearchClient(api_key, http_client=...)
         if base_url is None and isinstance(api_key, str) and api_key.startswith(("http://", "https://")):
@@ -1293,7 +1298,11 @@ class SearchClient:
         if searxng_base_url is None and not injected_client:
             from config.settings import SEARXNG_BASE_URL
             searxng_base_url = SEARXNG_BASE_URL
+        if searxng_api_key is None and not injected_client:
+            from config.settings import SEARXNG_API_KEY
+            searxng_api_key = SEARXNG_API_KEY
         self.searxng_base_url = (searxng_base_url or "").strip().rstrip("/")
+        self.searxng_api_key = (searxng_api_key or "").strip()
         # Decouple official Reddit OAuth client from the general fallback flag.
         self._owns_reddit = reddit_client is None and not injected_client
         self.reddit_client = reddit_client if reddit_client is not None else (
@@ -1560,14 +1569,15 @@ class SearchClient:
             return ()
         return self._hits_to_results(hits, request)
 
-    async def _run_searxng(self, query, request, deadline):
+    async def _run_searxng(self, query, request, deadline, *, categories=None):
         hits, meta = await fetch_searxng_fallback(
             self.crawler.http_client,
             self.searxng_base_url,
             query,
             deadline,
             time_range=request.time_range,
-            categories="news" if request.categories == "news" else "general",
+            categories=categories or ("news" if request.categories == "news" else "general"),
+            api_key=self.searxng_api_key or None,
         )
         if not hits and meta.get("unresponsive_engines"):
             logger.warning(
@@ -1698,12 +1708,26 @@ class SearchClient:
                 intent=request.intent,
                 categories=request.categories,
             ) or request.query
-            sx_hits = await self._run_searxng(sx_query, request, deadline)
-            if sx_hits:
-                hits_by_angle["searxng"] = sx_hits
-                all_hits.extend(sx_hits)
-                succeeded.append("searxng")
-                angles_run += 1
+            sx_queries: list[tuple[str, str]] = [("searxng", sx_query)]
+            # Use SearXNG for multi-query follow-up/verification when linked topics were discovered.
+            for idx, linked_q in enumerate(linked_queries[:2], 1):
+                clean = " ".join((linked_q or "").split()).strip()
+                if clean and clean.lower() != sx_query.lower():
+                    sx_queries.append((f"searxng_linked_{idx}", clean))
+            # For news/homepage-style questions, also try an "original article" discovery query.
+            if len(sx_queries) < 3 and request.categories == "news" and request.entity:
+                orig_q = f"{request.entity} original report"
+                if orig_q.lower() not in {q.lower() for _, q in sx_queries}:
+                    sx_queries.append(("searxng_original", orig_q))
+            for name, query_text in sx_queries:
+                if _deadline_remaining(deadline) <= 0.8:
+                    break
+                sx_hits = await self._run_searxng(query_text, request, deadline)
+                if sx_hits:
+                    hits_by_angle[name] = sx_hits
+                    all_hits.extend(sx_hits)
+                    succeeded.append(name)
+                    angles_run += 1
 
         if not all_hits:
             return None
@@ -1973,6 +1997,146 @@ class SearchClient:
             chunks = _make_chunks(merged, request)[:2 if request.requires_multiple else 1]
             enriched.append(replace(result, content=merged[:4000], chunks=chunks, published_at=published))
         return tuple(enriched)
+
+    async def _search_followup(self, request, deadline, on_event, started):
+        """Follow-up research: read known articles, then discover and open additional sources."""
+        known_urls = tuple(getattr(request, "known_source_urls", ()) or getattr(request, "urls", ()) or ())
+        # 1) Fetch known/original article URLs first.
+        base_results: list[SearchResult] = []
+        url_outcomes: list[dict] = []
+        if known_urls:
+            direct_req = SearchRequest(
+                query=request.query,
+                categories=request.categories,
+                intent="url",
+                entity=request.entity,
+                urls=known_urls,
+                requires_multiple=len(known_urls) > 1,
+            )
+            direct = await self._crawl_direct_urls(direct_req, deadline, on_event, started)
+            base_results = list(direct.results)
+            url_outcomes = list(getattr(direct, "url_outcomes", ()) or ())
+
+        # 2) Run targeted discovery queries for missing details / verification / updates.
+        followup_queries = list(getattr(request, "followup_queries", ()) or ())
+        subject = (getattr(request, "followup_subject", "") or request.query or "").strip()
+        if subject and subject.lower() not in {q.lower() for q in followup_queries}:
+            followup_queries.insert(0, subject)
+        # Keep bounded.
+        followup_queries = followup_queries[:4]
+
+        scoring_request = SearchRequest(
+            query=subject or request.query,
+            categories=request.categories,
+            intent="news" if request.categories == "news" else "general",
+            entity=(getattr(request, "followup_subject", "") or request.entity or "")[:120],
+            requires_multiple=bool(request.requires_multiple),
+        )
+
+        discovered: list[FallbackHit] = []
+        if self.crawler is not None and followup_queries and _deadline_remaining(deadline) > 1.5:
+            await self._emit(on_event, SearchProgress("researching", query_label=f"{len(followup_queries)} follow-up angles"))
+            tasks = []
+            for q in followup_queries:
+                if _deadline_remaining(deadline) <= 1.0:
+                    break
+                tasks.append(self._run_searxng(q, scoring_request, deadline))
+                # Also use Rasp search when available for independent discovery.
+                if self.base_url and not self._rasp_circuit_open() and _deadline_remaining(deadline) > 1.0:
+                    tasks.append(self._rasp_followup_hits(q, scoring_request, deadline))
+            if tasks:
+                batches = await asyncio.gather(*tasks, return_exceptions=True)
+                for batch in batches:
+                    if isinstance(batch, list):
+                        discovered.extend(batch)
+
+        # 3) Convert discovered hits to results and open the best ones.
+        extra_results: list[SearchResult] = []
+        if discovered:
+            candidates = list(self._hits_to_results(discovered, scoring_request))
+            # Remove URLs we already have.
+            existing = {_canonical_url(r.url) for r in base_results if getattr(r, "url", "")}
+            existing |= {_canonical_url(u) for u in known_urls}
+            filtered = []
+            for r in candidates:
+                canon = _canonical_url(r.url)
+                if canon and canon in existing:
+                    continue
+                if canon:
+                    existing.add(canon)
+                filtered.append(r)
+            # Prefer diverse, relevant sources.
+            selected = _select_results(filtered, request, limit=max(4, min(6, self.max_crawl_pages)))
+            if self.enable_direct_crawl and self.crawler is not None and selected and _deadline_remaining(deadline) > 1.2:
+                selected, _pages = await self._enrich_with_articles_pages(selected, request, deadline, on_event)
+            extra_results.extend(selected)
+
+        # Preserve known follow-up sources; add discovered extras without dropping them.
+        known_set = {_canonical_url(u) for u in known_urls}
+        ordered: list[SearchResult] = []
+        seen: set[str] = set()
+        for r in base_results:
+            canon = _canonical_url(r.url)
+            if canon and canon in seen:
+                continue
+            if canon:
+                seen.add(canon)
+            ordered.append(r)
+        merged_extras = _merge_results([], extra_results) if extra_results else []
+        for r in merged_extras:
+            canon = _canonical_url(r.url)
+            if canon and canon in seen:
+                continue
+            if canon:
+                seen.add(canon)
+            ordered.append(r)
+        # Bounded total.
+        max_total = max(6, min(10, self.max_crawl_pages + len([r for r in ordered if _canonical_url(r.url) in known_set])))
+        ordered = ordered[:max_total]
+        # Renumber source IDs.
+        ordered = [replace(r, source_id=str(i)) for i, r in enumerate(ordered, 1)]
+
+        status = "ok" if ordered else "empty"
+        partial = False
+        for o in url_outcomes:
+            st = o.get("status") if isinstance(o, dict) else getattr(o, "status", "")
+            if st not in {"ok"}:
+                partial = True
+                break
+        # Partial if we had known URLs but couldn't fetch some.
+        known_found = len([r for r in ordered if _canonical_url(r.url) in known_set])
+        if known_urls and known_found < len(known_urls):
+            partial = True
+        if discovered and not extra_results:
+            partial = True
+        return SearchOutcome(status, tuple(ordered), request.query, url_outcomes=tuple(url_outcomes), partial=partial)
+
+    async def _rasp_followup_hits(self, query, request, deadline):
+        """Use Rasp search as an independent discovery source for follow-up queries."""
+        if not self.base_url or self._rasp_circuit_open():
+            return []
+        outcome = await self._search_once(
+            query,
+            request,
+            min(deadline, asyncio.get_running_loop().time() + self.rasp_timeout_seconds),
+            "search",
+            {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0},
+        )
+        if outcome.status in {"ok", "empty"}:
+            self._record_rasp_result(outcome.status)
+        else:
+            self._record_rasp_result(outcome.status)
+            return []
+        return [
+            FallbackHit(
+                title=r.title,
+                url=r.url,
+                content=r.content,
+                source=r.source or "rasp",
+                published_at=r.published_at,
+            )
+            for r in outcome.results
+        ]
 
     async def _crawl_direct_urls(self, request, deadline, on_event, started):
         if self.crawler is None and self.reddit_client is None and not self.base_url:
@@ -2411,6 +2575,8 @@ class SearchClient:
         started = time.perf_counter()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.deadline_seconds
+        if getattr(request, "intent", "") == "research_followup":
+            return await self._search_followup(request, deadline, on_event, started)
         if getattr(request, "urls", ()):
             return await self._crawl_direct_urls(request, deadline, on_event, started)
         cache_key = f"{request.categories}|{request.time_range}|{request.intent}|{request.query.lower()}"
@@ -2591,6 +2757,7 @@ def create_search_client():
         raise ValueError(
             "Required environment variable RASP_API_KEY is not set."
         )
+    searxng_api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
     return SearchClient(
         api_key=api_key,
         base_url=base_url,
@@ -2602,6 +2769,7 @@ def create_search_client():
         enable_fallbacks=SEARCH_FALLBACK_ENABLED,
         enable_research=SEARCH_RESEARCH_ENABLED,
         max_research_angles=SEARCH_RESEARCH_MAX_ANGLES,
+        searxng_api_key=searxng_api_key,
     )
 
 

@@ -191,6 +191,7 @@ SEARCH_JS_RENDER_ENABLED = _bool_setting(
     False,
 )
 SEARXNG_BASE_URL = (os.environ.get("SEARXNG_BASE_URL") or "").strip().rstrip("/")
+SEARXNG_API_KEY = (os.environ.get("SEARXNG_API_KEY") or "").strip()
 REDDIT_MAX_POST_CHARS = _int_setting(
     "REDDIT_MAX_POST_CHARS",
     28000,

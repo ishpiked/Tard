@@ -282,6 +282,131 @@ def _url_operation(urls: tuple[str, ...], question: str) -> str:
     return "answer_document"
 
 
+_FOLLOWUP_DETAIL_CUE = re.compile(
+    r"\b(?:more\s+details?|elaborate|dig\s+deeper|what\s+actually\s+happened|"
+    r"who\s+was\s+involved|why\s+did\s+this\s+happen|what\s+happened\s+after(?:wards)?|"
+    r"any\s+updates?|explain\s+(?:the\s+second\s+one|the\s+first\s+one|the\s+second|the\s+first)|"
+    r"verify\s+(?:this|that|it)|fact\s*check\s+(?:this|that|it)|other\s+sources?|"
+    r"tell\s+me\s+(?:more|everything)\s+about|gimme\s+more|give\s+me\s+more|"
+    r"what\s+about\s+this|go\s+deeper|full\s+story|more\s+info|more\s+context|"
+    r"latest\s+on\s+this|what'?s\s+the\s+latest|source\s+for\s+this|sources\s+for\s+this|"
+    r"aur\s+bata|iske\s+baare\s+mein|is\s+par\s+aur|is\s+pe\s+aur)\b",
+    re.IGNORECASE,
+)
+
+_LOCAL_EDIT_CUE = re.compile(
+    r"\b(?:shorter|summari[sz]e|rewrite|rephrase|translate|table|bullet|list|format|"
+    r"explain\s+(?:the\s+)?whole\s+message|what\s+does\s+this\s+mean|meaning|grammar|"
+    r"fix\s+this|make\s+it)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_followup_detail(question: str) -> bool:
+    text = (question or "").strip()
+    if not text:
+        return False
+    if _LOCAL_EDIT_CUE.search(text) and not re.search(r"\b(?:more\s+details?|latest|updates?|verify|sources?|who\s+was|what\s+actually\s+happened|what\s+happened\s+after|full\s+story|dig\s+deeper|aur\s+bata)\b", text, re.I):
+        return False
+    if _FOLLOWUP_DETAIL_CUE.search(text):
+        return True
+    return False
+
+
+def _build_followup_plan(
+    message,
+    question: str,
+    *,
+    research_context=None,
+    has_media: bool = False,
+):
+    from services.research_memory import build_followup_queries, select_sources_for_quote, split_followup_topics
+    from services.search import SearchRequest
+
+    quote_obj = getattr(message, "quote", None)
+    quote = ""
+    if quote_obj is not None:
+        quote = (getattr(quote_obj, "text", None) or "").strip()
+        if not quote:
+            api_kwargs = getattr(quote_obj, "api_kwargs", None) or {}
+            rich = getattr(quote_obj, "rich_texts", None) or api_kwargs.get("rich_texts")
+            if rich:
+                from services.conversation import _rich_text
+                quote = (_rich_text(rich, separator="") or "").strip()
+    quote = " ".join(quote.split())[:800]
+
+    parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+    has_parent = parent is not None
+    followup = _looks_like_followup_detail(question)
+    if not followup:
+        return None
+    # Need an anchor: selected quote, stored research context, or a reply to bot with text context.
+    if not (quote or research_context is not None or has_parent):
+        return None
+
+    subject = quote or question or (getattr(research_context, "subject", "") if research_context else "")
+    subject = " ".join((subject or "").split())[:500]
+    if not subject:
+        return None
+
+    selected_sources = select_sources_for_quote(research_context, quote or subject, limit=4)
+    known_urls = tuple(dict.fromkeys(s.url for s in selected_sources if s.url))
+    # If the question names an ordinal, prefer that article when the quote did not already narrow it.
+    lowered_q = (question or "").lower()
+    ordinal_map = {"first": 0, "second": 1, "third": 2, "1st": 0, "2nd": 1, "3rd": 2}
+    if quote == "" or len(selected_sources) > 1:
+        for word, idx in ordinal_map.items():
+            if word in lowered_q and research_context is not None:
+                article_sources = [s for s in getattr(research_context, "sources", ()) if s.parent_url]
+                if idx < len(article_sources):
+                    picked = article_sources[idx]
+                    selected_sources = [picked]
+                    known_urls = (picked.url,)
+                    if not subject or subject == question:
+                        subject = picked.title or picked.content[:200] or subject
+                break
+
+    topics = split_followup_topics(subject, max_topics=3)
+    queries = build_followup_queries(subject, max_queries=6)
+    # Also add the user's own request when it contains concrete detail.
+    cleaned_question = " ".join((question or "").split()).strip()
+    if cleaned_question and len(cleaned_question) > 18 and not _FOLLOWUP_DETAIL_CUE.fullmatch(cleaned_question.lower()):
+        queries = [cleaned_question[:220], *queries]
+        # dedupe while preserving order
+        seen_q = set()
+        deduped = []
+        for q in queries:
+            k = q.lower()
+            if k in seen_q:
+                continue
+            seen_q.add(k)
+            deduped.append(q)
+        queries = deduped[:6]
+
+    req = SearchRequest(
+        query=(cleaned_question or subject)[:500],
+        categories="news" if re.search(r"\b(news|killed|attack|strike|protest|election|war|government|court|police)\b", subject, re.I) else "general",
+        intent="research_followup",
+        entity=topics[0][:120] if topics else subject[:120],
+        optional=False,
+        urls=known_urls,
+        requires_multiple=len(topics) > 1 or len(known_urls) > 1,
+        followup_subject=subject,
+        followup_queries=tuple(queries[:6]),
+        known_source_urls=known_urls,
+        selected_quote=quote,
+    )
+    return RequestPlan(
+        operation="research",
+        question=question,
+        urls=known_urls,
+        subject=subject[:200],
+        has_media=has_media,
+        is_reply_target=bool(has_parent),
+        search_request=req,
+    )
+
+
 def plan_request(
     message,
     request_text: str,
@@ -291,6 +416,7 @@ def plan_request(
     allow_optional: bool = False,
     has_media: bool = False,
     max_urls: int = SEARCH_MAX_DIRECT_URLS,
+    research_context=None,
 ) -> RequestPlan:
     """Single shared planner for chat and Guest Mode before any network activity."""
     from services.search import SearchRequest, build_search_request
@@ -355,6 +481,15 @@ def plan_request(
             include_comments=_wants_comments(question),
             search_request=req,
         )
+
+    followup_plan = _build_followup_plan(
+        message,
+        question,
+        research_context=research_context,
+        has_media=has_media,
+    )
+    if followup_plan is not None:
+        return followup_plan
 
     # Suppress automatic web search on media-only turns unless user explicitly requests a lookup.
     if has_media and not re.search(
