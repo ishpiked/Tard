@@ -602,8 +602,10 @@ class ExtendedRichFormattingTests(unittest.TestCase):
             async def handler(request):
                 host = request.url.host
                 path = request.url.path
+                if path == "/robots.txt":
+                    return httpx.Response(404)
                 if host == "en.wikipedia.org" and path.startswith("/wiki/"):
-                    return httpx.Response(403)
+                    return httpx.Response(200, text="<main>Loading article</main>")
                 if host == "en.wikipedia.org" and path == "/w/api.php":
                     return httpx.Response(200, json={"query": {"pages": {"1": {
                         "title": "Rust (programming language)",
@@ -613,7 +615,7 @@ class ExtendedRichFormattingTests(unittest.TestCase):
                         "links": [{"title": "Cargo (software)"}],
                     }}}})
                 if host == "stackoverflow.com":
-                    return httpx.Response(403)
+                    return httpx.Response(200, text="<main>Loading question</main>")
                 if host == "api.stackexchange.com" and "/answers" in path:
                     return httpx.Response(200, json={"items": [{
                         "score": 55, "is_accepted": True,

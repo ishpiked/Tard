@@ -246,22 +246,20 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
         )
     if search_intent == "market":
         details.append(
-            "Market/price layout: lead with the live price wrapped in ==...==, show a compact table "
-            "of Price, 24h Change, Market Cap, and Volume/Range when supplied, and add a short "
-            ":::footer with the recency timestamp (no URLs)."
+            "For one price give a concise quote with the observation time. "
+            "Only use a table for a requested breakdown or comparison."
         )
     elif search_intent == "sports":
         details.append(
             "Sports layout: for standings use a clean native Markdown table (Pos, Team, GP/W/D/L/GD/Pts) "
-            "with all supplied teams; for fixtures use a compact table of Date (UTC), Fixture, and "
-            "Competition plus **bold** headline bullets for key team news."
+            "with all supplied teams. For one fixture give opponent, competition, date and time in prose."
         )
     if search_intent or _SEARCH_INTENT.search(body):
         details.append(
             "Web result layout: lead with the answer, use **bold** headline bullets for roundups, "
             "compact tables (<=4 cols, inline cells only) for comparisons/specs/scores/forecasts, "
-            "==mark== for key numbers or dates, :::note/:::warning for caveats or conflicts, "
-            ":::details for depth, and :::footer for a recency note without URLs."
+            "and :::details for optional depth. A simple fact needs only a sentence and citation. "
+            "Skip extra tables, footers and warnings for a single answer."
         )
     room = "private chat" if chat_type == "private" else "group chat"
     guide = (

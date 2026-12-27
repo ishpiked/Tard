@@ -208,6 +208,8 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
                     {"title": "Orion malformed", "url": "https://bad.example:bad/path"},
                 ])
             if host.endswith(".example"):
+                if request.url.path == "/robots.txt":
+                    return httpx.Response(404)
                 opened.append(host)
                 link = '<a href="https://docs.example/docs/orion">Orion official documentation</a>'
                 body = "Orion certified specification" if host == "docs.example" else f"Orion reports from {host}"

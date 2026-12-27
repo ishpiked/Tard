@@ -45,7 +45,7 @@ context when available, and Telegram rich messages.
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A Munito API key with access to the configured models
 - An optional NVIDIA API key for final fallback
-- A Rasp deployment URL and API key for live web search and article retrieval
+- Optional Rasp credentials for search discovery, OpenRouter for public clips and Groq for speech
 - Guest Mode enabled in BotFather if you want to handle Guest Mode updates
 
 Dependencies are pinned in [`requirements.txt`](requirements.txt).
@@ -77,9 +77,25 @@ Edit `.env` and set the required values:
 ```dotenv
 BOT_TOKEN=your_telegram_bot_token
 MUNITO_API_KEY=your_munito_api_key
-RASP_BASE_URL=https://your-rasp-deployment.example
-RASP_API_KEY=your_rasp_api_key
 ```
+
+Munito, NVIDIA and Groq each accept two independent credentials. Configure these in the
+environment of the running service. Leave unused keys blank.
+
+| Provider | Primary | Backup | Used for |
+| --- | --- | --- | --- |
+| Munito | `MUNITO_API_KEY` | `MUNITO_API_KEY_2` | Chat, images, video and OCR |
+| NVIDIA | `NVIDIA_API_KEY` | `NVIDIA_API_KEY_2` | Backup chat completions |
+| Groq | `GROQ_API_KEY` | `GROQ_API_KEY_2` | Transcription and English speech |
+| OpenRouter | `OPENROUTER_API_KEY` | | Native NVIDIA video for public clips |
+
+One Munito key is required at startup. Groq is needed for speech features.
+Identical keys are used only once. A rejected credential, rate limit, connection
+failure or transient server error can switch the request to the second key.
+Invalid inputs are not retried on a different key. Retry delays apply to the
+affected credential or model. The model request deadline and attempt budget
+still cover all chat attempts. A timed out generation may have been processed
+by the provider before failover.
 
 The Munito model order is configurable. By default, Tard tries these models
 in this order:
@@ -136,7 +152,9 @@ already set in the process environment take precedence. `.env` is excluded by
 `.gitignore`; never commit it or put real credentials in source code,
 documentation, or screenshots.
 
-Tard uses Rasp for live web search and article retrieval. It sends the API key in
+To enable Rasp for web discovery and article retrieval, set `RASP_BASE_URL`
+and `RASP_API_KEY` together. With both blank, public providers and the
+direct reader can still run. Tard sends the Rasp API key in
 the `X-API-Key` header, never in the URL, and does not follow redirects.
 Explicit lookup requests and clear requests for changing public facts trigger
 search before generation. For other standalone factual questions the model can
@@ -150,6 +168,41 @@ lookups through public feeds, specialist APIs and the configured SearXNG
 instance. With crawling enabled, Tard can also send a screened public topic
 to Mwmbl for discovery. It must read a matching page before citing a Mwmbl
 result. Supplied URLs go through the separate document reader.
+
+A follow up such as “Who scored the most?” can inherit the competition
+from the same speaker's earlier question or a precise reply to a saved
+research answer. “Compare their performance” can reuse two named subjects.
+The search planner uses the task, time frame, place, relevant entities and
+desired format to select sources. Comparisons reserve space for both sides.
+The reader checks the opened text against the subject and distinguishes
+snippets, excerpts and structured records. It collapses syndicated copies,
+groups sibling hostnames and flags matching numerical passages for review.
+
+For player totals, the bot checks the competition and season before reading
+scoring tables. It can answer directly when two sources agree on leaders
+and totals. Completed games and future fixtures use different filters.
+A simple standings request can be answered from a single structured table.
+Coverage depends on competition, date, provider access and available rows.
+
+Direct URLs skip search discovery. Use “follow links” or “research” to explore
+an article's related pages, including pagination. Direct page bodies bypass
+the shared page and answer caches. The reader checks robots policies on
+each origin, stops on denials and reports access, format, timeout and
+extraction failures separately. Reddit requires configured OAuth access.
+The HTML reader handles embedded JSON, RSS, XML and ordinary markup.
+For sites requiring scripts, an optional operator managed isolated renderer
+can be enabled with `SEARCH_JS_RENDER_ENABLED=true` and `SEARCH_RENDER_URL`.
+The HTTPS endpoint receives a POST with `{"url": "...", "follow_redirects": false}`
+and must return HTML. It must enforce public network egress, reject redirects
+and avoid retaining requests or sharing browser state. Enabling this sends
+permitted thin page URLs to the renderer, including supplied URLs. Leave
+it disabled unless you operate or trust that endpoint.
+
+A new question with its own subject takes priority over links in the message
+being replied to. A live spot price takes priority over news predictions.
+Simple football standings requests use the available ESPN rows directly.
+For a record win, the search checks for a record claim and a score near
+the named teams. A single match result alone cannot establish the record.
 
 Research runs searches in parallel and reserves time for opening pages.
 The default public search budget is 24 seconds and eight page candidates,
@@ -211,11 +264,14 @@ Stop the bot with `Ctrl+C`.
 | `/memory`, `/memory status` | Shows Telegram visibility, recent message count and age, collection and saved history settings. |
 | `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
 | `/memory clear` | Group admins erase saved group messages and in-memory group context. |
+| `/ocr` | Extract text from a PDF or image. |
+| `/transcribe` | Return the words in a recording or video. |
+| `/tts` | Generate an English voice note from text. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention (bot username or `@tard`) or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
 
-The bot publishes its `/start`, `/memory` and `/reset` slash menu automatically during
+The bot publishes its slash menu automatically during
 startup. `/reset` remains restricted to group administrators. The menu uses
 Telegram's default command scope and is verified with `getMyCommands`.
 
@@ -301,6 +357,12 @@ with related replies, so unrelated history stays out of the model context.
 Retrieved text is untrusted context. The model can request older saved messages
 only from the active topic.
 
+For explicit recall such as “What did I say about the telescope?” Tard checks
+the current topic before the model answers. It uses the sender's group reference
+for personal recall and keeps the request out of web search. If an exact match
+fails, a partial keyword match can help locate the conversation. A different
+member's reply text is never used as the automatic search topic.
+
 `/memory off` empties recent discussion and pauses both kinds of collection.
 Already saved messages remain until they expire or an admin uses `/memory clear`.
 Clear also removes in-memory group conversation context. `/reset` clears the
@@ -349,6 +411,64 @@ prepared image goes to the model provider. Image bytes are excluded from
 conversation history. Captions and generated answers can remain in the
 usual bounded history. Automatic search triggers are suppressed for image
 requests. Explicit web searches use the typed request only.
+
+## Documents, voice and video
+
+Use a caption or reply to the file with your request. In a group, address the
+bot, for example with `/ocr@YourBotUsername fast`. Telegram uploads are limited
+to 20 MB here. Images use the smaller limit described above.
+
+* Ask a question with a PDF or send it without a caption for a summary.
+  `/ocr auto` uses `munito/ocr-auto` to choose how to read each page.
+  `/ocr fast` uses `munito/ocr-fast` for PDF text layers only and flags blank
+  pages. `/ocr markdown` uses `lightonai/lightonocr-3-4b` for PDFs and images.
+  The default for image OCR is Markdown. Ordinary photo questions use vision.
+  Add a question after a mode to ask about the extracted content.
+* Send a Telegram voice note to ask a question by voice. For a transcript,
+  reply with `/transcribe`. Audio files without a caption return text.
+  `/transcribe turbo` starts with `whisper-large-v3-turbo`. Use
+  `/transcribe full` to try `whisper-large-v3` first. On an empty transcript
+  or temporary failure the bot can try the other model.
+* Send a video, a video file, or one public HTTPS link ending in MP4, MOV,
+  MKV, WebM or AVI. The reader checks content type, redirects, size and
+  actual streams. Uploads and links are limited to 20 MB, ten minutes and
+  4K pixel count. Native video is limited to two minutes. For dialogue,
+  ask about speech in an MP4 or WebM clip to include a Groq transcript.
+* For a public clip with no personal data, faces, voices or confidential
+  material, use a caption such as `public video: What changes at the end?`.
+  If configured, OpenRouter receives only the current question, a generic
+  system prompt and a silent video. The bot checks the live model catalog
+  before using [Nemotron Super VL](https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free)
+  or [Nemotron Nano Omni](https://openrouter.ai/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free).
+  The caption is an explicit declaration by the sender. Tard cannot verify
+  that a clip is free of identifying information.
+* Ordinary uploads skip the free NVIDIA endpoints. Munito's
+  `zai-org/glm-5.3-flash` is eligible for native input until December 29,
+  2026 UTC per [Munito's retirement schedule](https://docs.munito.ai/deprecations).
+  If native video is unavailable, the bot sends up to four timestamped
+  frames to a configured, compatible image model and labels the result.
+  Brief events and movement between frames may be missed.
+* Use `/tts [cheerful] Welcome home!`, reply with `/tts`, or say
+  “read this aloud” to have Tard read text. “Reply in voice and tell me
+  a short story” requests a spoken answer. `VOICE_REPLY_MODE=explicit`
+  keeps voice questions in text by default. Set it to `voice_notes` to
+  prefer speech for short, suitable replies to incoming voice notes.
+  Explicit text instructions take priority. Long or structured answers,
+  errors and Guest Mode use text.
+* All synthesis uses Daniel on [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus).
+  Readings are limited to 1,000 characters. Tard joins chunks of up to
+  200 characters into a single Ogg Opus voice note. If synthesis or a send
+  fails, Tard sends the text. It never retries an ambiguous voice delivery.
+
+Uploads go to the provider handling the requested feature. Groq receives
+recordings for transcription, including video files for dialogue requests,
+and text for speech synthesis. The chat model can receive extracted text or
+video frames for questions. These media turns do not initiate web searches.
+Media processing uses memory only. The bot does not store the extracted text,
+generated audio, or answers from these turns in conversation history. The
+normal group policy still applies to Telegram captions and media placeholders.
+Long extractions are sent as a text file in regular chats. Guest replies
+are bounded. Long documents may be excerpted for model questions.
 
 ## YouTube captions
 
@@ -407,7 +527,7 @@ No Telegram message has been sent for live visual verification.
 
 The provider endpoints and model order are configured in
 [`config/settings.py`](config/settings.py). Tard uses one asynchronous OpenAI
-SDK client per provider, streaming responses, and the configured generation
+SDK client per distinct provider credential, streaming responses, and the configured generation
 settings. NVIDIA-specific chat-template parameters are sent only on the NVIDIA
 path. Reasoning deltas are not sent to Telegram. Provider HTTPX clients are
 shared for the application's lifetime and closed during shutdown.
@@ -428,10 +548,17 @@ services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history
 services/images.py     Image validation, resizing and Telegram file handling
+services/media.py      Telegram uploads, OCR and attachment handling
+services/footage.py    In memory video frame sampling
+services/speech.py     Groq transcription, speech generation and Opus encoding
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
-services/search.py     Bounded Rasp search and evidence formatting
+services/understanding.py Screened query interpretation and follow ups
+services/scoring.py    Football statistics and completed match checks
+services/research.py   Multi source discovery and linked pages
+services/crawler.py    Public page reader and structured providers
+services/search.py     Bounded search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
 services/youtube.py    YouTube captions and subtitle uploads
 ```
@@ -439,7 +566,8 @@ services/youtube.py    YouTube captions and subtitle uploads
 ## Privacy and troubleshooting
 
 - Messages and relevant conversation context are sent to Munito for model
-  generation, with NVIDIA used only as configured backup. A profile photo is
+  generation. NVIDIA can serve as a chat backup or process public videos
+  through the separate OpenRouter route described above. A profile photo is
   fetched and sent only if the model requests
   it as relevant context; routine text requests do not fetch photos.
 - Conversation history is held in Telegram application's in-memory
@@ -450,7 +578,8 @@ services/youtube.py    YouTube captions and subtitle uploads
   context. On Render Free the database is lost on restart or redeploy.
 - Operational errors are logged without logging message contents or API keys.
 - If startup reports a missing variable, check that `.env` is beside `bot.py`
-  and that `BOT_TOKEN`, `MUNITO_API_KEY`, `RASP_BASE_URL`, and `RASP_API_KEY` are set.
+  and that `BOT_TOKEN` and a Munito key are set. A configured Rasp URL
+  also requires its matching key.
 - If Guest Mode updates are not received, enable Guest Mode in BotFather.
 - If the bot is quiet in a group, mention it or reply to one of its text
   messages.
@@ -463,6 +592,11 @@ Run the isolated regression suite with bytecode generation disabled:
 ```sh
 python -B -m unittest discover -s tests -v
 ```
+
+The optional live probe reads public pages without messaging Telegram or
+calling a chat model. Run `python -B -m unittest discover -s tests -p benchmark.py`
+with `PYTHONDONTWRITEBYTECODE=1`. See [the audit](AUDIT.md) for the
+measurement definitions, test coverage and remaining limits.
 
 ## License
 

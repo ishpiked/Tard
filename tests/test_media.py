@@ -1,0 +1,403 @@
+import base64
+import io
+import json
+import os
+import unittest
+import wave
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+import av
+import httpx
+import openai
+from PIL import Image
+from telegram.error import TimedOut
+
+from handlers.chat import chat
+from handlers.guest import _generate_guest
+from services.addressing import ContextMedia
+from services.budget import check_input_budget
+from services.media import MediaError, prepare
+from services.model import ModelClients, create_client, generate_answer
+from config.settings import OPENROUTER_VIDEO_MODELS
+from services.crawler import WebCrawler
+from services.speech import ORPHEUS, WHISPER, _chunks, speak, spoken_answer, voice_request
+
+
+def _wav():
+    out = io.BytesIO()
+    with wave.open(out, "wb") as audio:
+        audio.setparams((1, 2, 24000, 0, "NONE", ""))
+        audio.writeframes(bytes(4800))
+    return out.getvalue()
+
+
+def _video():
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as target:
+        stream = target.add_stream("mpeg4", rate=4)
+        stream.width = stream.height = 64
+        for i in range(8):
+            frame = av.VideoFrame.from_image(Image.new("RGB", (64, 64), (i * 30, 0, 0)))
+            for packet in stream.encode(frame):
+                target.mux(packet)
+        for packet in stream.encode():
+            target.mux(packet)
+    return out.getvalue()
+
+
+def _bot(data):
+    file = NS(download_as_bytearray=AsyncMock(return_value=bytearray(data)), file_size=len(data))
+    return NS(get_file=AsyncMock(return_value=file), username="tardbot", id=99)
+
+
+def _message(**kwargs):
+    return NS(reply_text=AsyncMock(), reply_voice=AsyncMock(), reply_document=AsyncMock(),
+              message_id=1, message_thread_id=None, business_connection_id=None,
+              text=kwargs.pop("text", None), caption=kwargs.pop("caption", None), **kwargs)
+
+
+def _stream(text):
+    chunk = {"id": "x", "model": "test", "created": 1, "object": "chat.completion.chunk",
+             "choices": [{"index": 0, "delta": {"content": text}}]}
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          text="data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n")
+
+
+class MediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_voice_is_intentional(self):
+        for text in ("Hello", "What is a voice reply?", "How can I send a voice message?",
+                     "Don't reply in voice", "I prefer voice, but text only today"):
+            self.assertFalse(voice_request(text)[1], text)
+        for text in ("reply in voice", "send me a voice note", "I prefer audio", "answer with a voice message"):
+            self.assertTrue(voice_request(text)[1], text)
+        with patch("services.speech.VOICE_REPLY_MODE", "voice_notes"):
+            self.assertTrue(voice_request("What's new?", incoming_voice=True)[1])
+            self.assertFalse(voice_request("Just text", incoming_voice=True)[1])
+            self.assertFalse(voice_request("Good morning")[1])
+        with patch("services.speech.VOICE_REPLY_MODE", "explicit"):
+            self.assertFalse(voice_request("What's new?", incoming_voice=True)[1])
+        for answer in ("", "OK", "I couldn't verify that.", "1. First\n2. Second",
+                       "| A | B |", "https://site.example", "Hello! " * 100):
+            self.assertFalse(spoken_answer("reply in voice", answer), answer)
+        self.assertFalse(spoken_answer("give me code", "An example."))
+        self.assertFalse(spoken_answer("reply in voice", "Sorry about that", failed=True))
+        self.assertEqual(spoken_answer("whisper", "**Good morning.**"), "[whisper] Good morning.")
+
+    async def test_requested_answer_and_literal_fall_back_once(self):
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        for text in ("Reply in voice, tell me a joke", "Say this aloud: I like trains."):
+            message = _message(text=text)
+            message.reply_voice.side_effect = TimedOut()
+            update = NS(effective_message=message, message=message, guest_message=None,
+                        effective_chat=NS(type="private", id=10), effective_user=NS(id=7, username=None, full_name="Sam"))
+            context = NS(bot=_bot(b""), chat_data={}, application=NS(bot_data={"model_client": clients}))
+            with (patch("handlers.chat._keep_typing", AsyncMock()),
+                  patch("handlers.chat.generate_answer", return_value="I like trains.") as generate,
+                  patch("handlers.chat.send_answer", AsyncMock()) as send):
+                await chat(update, context)
+                message.reply_voice.assert_awaited_once()
+                if text.startswith("Say"):
+                    generate.assert_not_awaited()
+                    self.assertIn("I like trains.", message.reply_text.await_args.args[0])
+                else:
+                    generate.assert_awaited_once()
+                    self.assertEqual(send.await_args.args[1], "I like trains.")
+        self.assertEqual([json.loads(r.content)["voice"] for r in self.calls], ["daniel"] * 2)
+
+    async def test_router_checks_native_video_and_preserves_public_scope(self):
+        calls = []
+        def handler(req):
+            if req.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": [
+                    {"id": model, "architecture": {"input_modalities": ["video", "text"]}, "context_length": 256000}
+                    for model in OPENROUTER_VIDEO_MODELS]})
+            body = json.loads(req.content)
+            self.assertNotIn("private context", str(body["messages"]))
+            self.assertNotIn("tools", body)
+            calls.append(body["model"])
+            parts = body["messages"][-1]["content"]
+            self.assertEqual(parts[0]["text"], "What changes?")
+            payload = parts[1]["video_url"]["url"]
+            self.assertTrue(payload.startswith("data:video/mp4;base64,"))
+            with av.open(io.BytesIO(base64.b64decode(payload.split(",")[1]))) as movie:
+                self.assertEqual(len(movie.streams.audio), 0)
+                self.assertEqual([float(f.time) for f in movie.decode(video=0)], [i / 4 for i in range(8)])
+            return httpx.Response(415, json={}) if len(calls) == 1 else _stream("Red gets brighter.")
+        clients = self.clients(handler, "openrouter", backup=False)
+        item = NS(file_id="x", file_name="demo.mp4", mime_type="video/mp4")
+        p = await prepare(_message(document=item), "public video: What changes?", _bot(_video()), clients)
+        messages = [{"role": "system", "content": "private context"}, {"role": "user", "content": p.request}]
+        p.attach(messages[-1], messages[0])
+        self.assertEqual(await generate_answer(messages, clients, **p.video_options()), "Red gets brighter.")
+        self.assertEqual(tuple(calls), OPENROUTER_VIDEO_MODELS)
+        self.assertEqual(await clients.native_video_models(), OPENROUTER_VIDEO_MODELS)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_image_only_catalog_never_gets_video_or_history(self):
+        def handler(req):
+            if req.url.host == "openrouter.test":
+                self.assertEqual(req.method, "GET")
+                return httpx.Response(200, json={"data": [
+                    {"id": m, "architecture": {"input_modalities": ["text", "image"]}, "context_length": 256000}
+                    for m in OPENROUTER_VIDEO_MODELS]})
+            data = json.loads(req.content)
+            parts = data["messages"][-1]["content"]
+            self.assertFalse(any(p["type"] == "video_url" for p in parts))
+            self.assertEqual([p["text"] for p in parts if p.get("text", "").startswith("Frame at ")],
+                             [f"Frame at {i/2:.3f} seconds" for i in range(4)])
+            return _stream("The image changes.")
+        clients = self.clients(handler, "openrouter", "munito", backup=False)
+        self.assertEqual(await clients.native_video_models(), ())
+        p = await prepare(_message(video=self.file), "What changes?", _bot(_video()), clients)
+        self.assertIsNone(p.public_video_question)
+        messages = [{"role": "system", "content": "chat"}, {"role": "user", "content": p.request}]
+        p.attach(messages[-1], messages[0])
+        self.assertIn("still frames", await generate_answer(messages, clients, frames_only=True))
+
+    async def test_video_link_is_bounded_and_skips_offline_or_private_redirect(self):
+        urls = []
+        def handler(req):
+            urls.append(str(req.url))
+            if req.url.path == "/robots.txt":
+                return httpx.Response(404)
+            if req.url.path == "/bad.mp4":
+                return httpx.Response(302, headers={"Location": "https://127.0.0.1/local.mp4"})
+            return httpx.Response(200, content=_video(), headers={"content-type": "video/mp4"})
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(http.aclose)
+        crawler = WebCrawler(http_client=http, verify_dns=False)
+        link = "https://video.example/demo.mp4?key=private"
+        self.assertIsNone(await prepare(_message(), "Stay offline " + link, None, None, crawler=crawler))
+        self.assertFalse(urls)
+        p = await prepare(_message(), "public video: What changes? " + link, None, None, crawler=crawler)
+        self.assertEqual(p.public_video_question, "What changes?")
+        self.assertNotIn("key=private", str(p))
+        with self.assertRaises(MediaError):
+            await prepare(_message(), "https://video.example/bad.mp4", None, None, crawler=crawler)
+        self.assertEqual(len(urls), 3)
+
+    def setUp(self):
+        self.calls = []
+        self.file = NS(file_id="file", file_size=20)
+        self.doc = NS(file_id="file", file_size=20, mime_type="application/pdf", file_name="doc.pdf")
+
+    def clients(self, handler, *providers, backup=True):
+        def record(request):
+            self.calls.append(request)
+            return handler(request)
+        def client(name, n):
+            return openai.AsyncOpenAI(
+                api_key=f"{name}{n}", max_retries=0, base_url=f"https://{name}.test/v1",
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(record)),
+            )
+        pool = ModelClients(**{p: client(p, 1) for p in providers},
+                            backups={p: client(p, 2) for p in providers if backup})
+        self.addAsyncCleanup(pool.close)
+        return pool
+
+    async def test_environment_dedup_and_secondary_only(self):
+        env = {"MUNITO_API_KEY": "", "MUNITO_API_KEY_2": "secondary", "NVIDIA_API_KEY": "one",
+               "NVIDIA_API_KEY_2": " two ", "GROQ_API_KEY": "dup", "GROQ_API_KEY_2": "dup"}
+        with patch.dict(os.environ, env):
+            clients = create_client()
+        self.addAsyncCleanup(clients.close)
+        self.assertEqual(set(clients.backups), {"nvidia"})
+        self.assertEqual(clients.munito.api_key, "secondary")
+        self.assertEqual(clients.backups["nvidia"].api_key, "two")
+
+    async def test_chat_and_nvidia_both_keys_and_cooldowns(self):
+        def handle(r):
+            if r.headers["authorization"] == "Bearer nvidia2":
+                return _stream("Done.")
+            return httpx.Response(401, json={"error": "unavailable"})
+        clients = self.clients(handle, "munito", "nvidia")
+        for _ in range(2):
+            self.assertEqual(await generate_answer([{"role": "user", "content": "hey"}], clients), "Done.")
+        self.assertEqual([r.headers["authorization"] for r in self.calls], [
+            "Bearer munito1", "Bearer munito2", "Bearer nvidia1", "Bearer nvidia2", "Bearer nvidia2",
+        ])
+
+    async def test_invalid_request_does_not_rotate(self):
+        clients = self.clients(lambda r: httpx.Response(400, json={"error": "bad"}), "munito")
+        with self.assertRaises(openai.BadRequestError):
+            await generate_answer([{"role": "user", "content": "hey"}], clients)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_pdf_async_poll_same_slot_and_blank_layer(self):
+        def handle(r):
+            if r.headers["authorization"] == "Bearer munito1":
+                return httpx.Response(429, json={}, headers={"retry-after": "20"})
+            if r.method == "POST":
+                data = json.loads(r.content)
+                self.assertEqual(data["model"], "munito/ocr-fast")
+                self.assertEqual(data["document"]["type"], "base64")
+                return httpx.Response(202, json={"request_id": "safe-id", "status": "accepted",
+                                                 "location": "https://outside.test/steal"})
+            self.assertEqual(str(r.url), "https://munito.test/v1/ocr/safe-id")
+            return httpx.Response(200, json={"status": "completed", "pages": [
+                {"markdown": "First page"}, {"markdown": ""}]})
+        clients = self.clients(handle, "munito")
+        message = _message(document=self.doc)
+        self.assertTrue(ContextMedia().filter(message))
+        result = await prepare(message, "/ocr fast", _bot(b"%PDF-1"), clients)
+        self.assertIn("Page 2\n[No text layer]", result.direct)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_pdf_question_and_image_markdown(self):
+        clients = self.clients(lambda r: httpx.Response(200, json={"pages": [{"markdown": "## Heading"}]}), "munito")
+        result = await prepare(_message(document=self.doc), "Explain", _bot(b"%PDF-test"), clients)
+        self.assertEqual(result.evidence, "## Heading")
+        photo = NS(width=64, height=64, file_id="x")
+        data = io.BytesIO()
+        Image.new("RGB", (64, 64)).save(data, "PNG")
+        result = await prepare(_message(reply_to_message=NS(photo=[photo])), "/ocr markdown", _bot(data.getvalue()), clients)
+        self.assertEqual(result.direct, "## Heading")
+        self.assertEqual([json.loads(r.content)["model"] for r in self.calls],
+                         ["munito/ocr-auto", "lightonai/lightonocr-3-4b"])
+
+    async def test_whisper_fallback_and_explicit_full(self):
+        def handle(r):
+            if WHISPER[0].encode() in r.content:
+                return httpx.Response(503, json={})
+            return httpx.Response(200, json={"text": "What day is it?"})
+        clients = self.clients(handle, "groq")
+        message = _message(voice=self.file)
+        result = await prepare(message, "", _bot(b"sample"), clients)
+        self.assertEqual(result.request, "What day is it?")
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn(b'filename="recording.ogg"', self.calls[0].content)
+        self.assertTrue(all(r.url.path == "/v1/audio/transcriptions" for r in self.calls))
+        result = await prepare(_message(reply_to_message=message), "/transcribe full", _bot(b"sample"), clients)
+        self.assertEqual(result.direct, "What day is it?")
+        self.assertNotIn(b"turbo", self.calls[-1].content)
+
+    async def test_tts_voice_note_chunks_and_directions(self):
+        def handle(r):
+            if r.headers["authorization"] == "Bearer groq1":
+                return httpx.Response(429, json={})
+            return httpx.Response(200, content=_wav(), headers={"content-type": "audio/wav"})
+        clients = self.clients(handle, "groq")
+        result = await prepare(_message(), "/tts hannah [cheerful] " + "welcome " * 45, _bot(b""), clients)
+        voice = await speak(clients, result.reading)
+        self.assertTrue(voice.startswith(b"OggS"))
+        self.assertIn(b"OpusHead", voice)
+        with av.open(io.BytesIO(voice)) as f:
+            samples = sum(frame.samples for frame in f.decode(audio=0))
+        self.assertEqual(samples, 9600)
+        self.assertEqual(len(self.calls), 3)
+        for request in self.calls:
+            data = json.loads(request.content)
+            self.assertEqual((data["model"], data["voice"], data["response_format"]), (ORPHEUS, "daniel", "wav"))
+            self.assertLessEqual(len(data["input"]), 200)
+        self.assertIn("[cheerful]", json.loads(self.calls[0].content)["input"])
+
+    def test_exact_speech_limit_does_not_emit_empty_chunk(self):
+        self.assertEqual(list(_chunks("x" * 200)), ["x" * 200])
+
+    async def test_telegram_command_forwards_one_opus_note(self):
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq")
+        message = _message(text="/tts@tardbot troy [whisper]", reply_to_message=NS(
+            text="A quiet welcome", from_user=NS(id=5),
+        ))
+        update = NS(effective_message=message, message=message, guest_message=None,
+                    effective_chat=NS(type="group", id=10), effective_user=NS(id=7))
+        context = NS(bot=_bot(b""), chat_data={}, application=NS(bot_data={"model_client": clients}))
+        await chat(update, context)
+        message.reply_voice.assert_awaited_once()
+        self.assertIn(b"OpusHead", message.reply_voice.await_args.kwargs["voice"])
+        self.assertEqual(json.loads(self.calls[0].content)["input"], "[whisper] A quiet welcome")
+        message.reply_text.assert_not_awaited()
+
+    async def test_guest_transcription_timeout_is_not_retried(self):
+        clients = self.clients(lambda r: httpx.Response(200, json={"text": "Hi"}), "groq")
+        guest = _message(voice=self.file, caption="/transcribe")
+        update = NS(guest_message=guest)
+        context = NS(bot=_bot(b"sample"), application=NS(bot_data={"model_client": clients}))
+        with patch("handlers.guest.answer_guest_query", side_effect=TimedOut()) as answer:
+            with self.assertRaises(TimedOut):
+                await _generate_guest(update, context, guest.caption, None, None)
+        answer.assert_awaited_once_with(update, context, "Hi", plain=True)
+
+    async def test_video_dialogue_includes_transcript_and_native_video(self):
+        def handle(request):
+            if request.url.host == "groq.test":
+                return httpx.Response(200, json={"text": "Wait for the bus"})
+            return _stream("They say to wait for the bus.")
+        clients = self.clients(handle, "munito", "groq")
+        result = await prepare(_message(video=self.file), "What are they saying?", _bot(_video()), clients)
+        messages = [{"role": "system", "content": "chat"}, {"role": "user", "content": result.request}]
+        result.attach(messages[-1], messages[0])
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 27, tzinfo=timezone.utc)
+        with patch("services.model.datetime", Clock):
+            answer = await generate_answer(messages, clients)
+        self.assertEqual(answer, "They say to wait for the bus.")
+        data = json.loads(self.calls[1].content)
+        self.assertEqual(data["model"], "zai-org/glm-5.3-flash")
+        parts = data["messages"][-1]["content"]
+        self.assertIn("Wait for the bus", parts[0]["text"])
+        self.assertTrue(parts[1]["video_url"]["url"].startswith("data:video/mp4;base64,"))
+
+    async def test_video_and_frame_fallback(self):
+        def handle(request):
+            data = json.loads(request.content)
+            if any(part["type"] == "video_url" for part in data["messages"][-1]["content"]):
+                self.assertEqual(data["model"], "zai-org/glm-5.3-flash")
+                return httpx.Response(415, json={})
+            self.assertEqual(len([part for part in data["messages"][-1]["content"]
+                                  if part["type"] == "image_url"]), 4)
+            return _stream("It turns red.")
+        clients = self.clients(handle, "munito")
+        result = await prepare(_message(video=self.file), "What changes?", _bot(_video()), clients)
+        messages = [{"role": "system", "content": "chat"}, {"role": "user", "content": result.request}]
+        result.attach(messages[-1], messages[0])
+        self.assertTrue(check_input_budget(messages)[0])
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 27, tzinfo=timezone.utc)
+        with patch("services.model.datetime", Clock):
+            answer = await generate_answer(messages, clients)
+        self.assertIn("still frames", answer)
+        self.assertIn("It turns red.", answer)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_rejected_media_and_guest_tts_have_no_provider_call(self):
+        clients = self.clients(lambda r: self.fail("unexpected request"), "groq", "munito")
+        bot = _bot(b"")
+        for message, text in [
+            (_message(voice=NS(file_id="x", file_size=21*1024**2)), ""),
+            (_message(video=self.file, has_protected_content=True), ""),
+            (_message(), "/tts hello"),
+            (_message(), "/transcribe"),
+        ]:
+            with self.assertRaises(MediaError):
+                await prepare(message, text, bot, clients, guest=True)
+        bot.get_file.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_chat_and_guest_voice_use_the_request_without_web_or_history(self):
+        clients = self.clients(lambda r: httpx.Response(200, json={"text": "Tell me a joke"}), "groq")
+        message = _message(voice=self.file)
+        update = NS(effective_message=message, message=message, guest_message=None,
+                    effective_chat=NS(type="private", id=10), effective_user=NS(id=7, username=None, full_name="Sam"))
+        context = NS(bot=_bot(b"voice"), chat_data={}, application=NS(bot_data={"model_client": clients}))
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.generate_answer", return_value="Hello") as generate,
+              patch("handlers.chat.send_answer", AsyncMock()) as send,
+              patch("handlers.chat.plan_request") as plan):
+            await chat(update, context)
+            send.assert_awaited_once()
+            self.assertIn("Tell me a joke", str(generate.await_args.args[0]))
+            self.assertNotIn("Tell me a joke", str(context.chat_data))
+            plan.assert_not_called()
+        update.guest_message = message
+        with (patch("handlers.guest.generate_answer", return_value="Guest answer") as generate,
+              patch("handlers.guest.answer_guest_query", AsyncMock()) as send):
+            await _generate_guest(update, context, "", None, None)
+            send.assert_awaited_once_with(update, context, "Guest answer")
+            self.assertIn("Tell me a joke", str(generate.await_args.args[0]))

@@ -607,20 +607,28 @@ class GroupMemoryStore:
                 db.create_function("participant_ref", 3, participant_ref)
             self._purge(db, chat_id, now)
             hits = []
+            retrieval_source = "full_text"
             use_fallback = not self.fts_available
             if self.fts_available and words:
-                match = " AND ".join(f'"{word.replace(chr(34), chr(34)*2)}"' for word in words[:12])
+                terms = [f'"{word}"' for word in dict.fromkeys(words[:12])]
+                statement = (
+                    "SELECT m.* FROM group_memory_fts f "
+                    "JOIN group_messages m ON m.id=f.rowid "
+                    f"WHERE group_memory_fts MATCH ? AND {where_sql} "
+                    "ORDER BY bm25(group_memory_fts), m.timestamp DESC LIMIT ?"
+                )
                 try:
-                    hits = db.execute(
-                        "SELECT m.* FROM group_memory_fts f "
-                        "JOIN group_messages m ON m.id=f.rowid "
-                        f"WHERE group_memory_fts MATCH ? AND {where_sql} "
-                        "ORDER BY bm25(group_memory_fts), m.timestamp DESC LIMIT ?",
-                        (match, *params, limit),
-                    ).fetchall()
+                    hits = db.execute(statement, (" AND ".join(terms), *params, limit)).fetchall()
+                    # A single shared word in a short, unscoped phrase is
+                    # weak evidence. Only relax short queries for a known speaker.
+                    if not hits and len(terms) >= (2 if speaker else 3):
+                        hits = db.execute(statement, (" OR ".join(terms), *params, limit)).fetchall()
+                        if hits:
+                            retrieval_source = "partial_match"
                 except sqlite3.OperationalError:
                     use_fallback = True
             if use_fallback:
+                retrieval_source = "text_fallback"
                 if words:
                     like = " AND ".join("lower(m.message_text) LIKE ?" for _ in words[:8])
                     fallback_params = [f"%{word.casefold()}%" for word in words[:8]]
@@ -629,7 +637,6 @@ class GroupMemoryStore:
                         f"AND ({like}) ORDER BY m.timestamp DESC LIMIT ?",
                         (*params, *fallback_params, limit),
                     ).fetchall()
-            retrieval_source = "text_fallback" if use_fallback else "full_text"
             if not hits:
                 retrieval_source = "recent_fallback"
                 hits = db.execute(
@@ -788,6 +795,35 @@ _FILLER = _STOP_WORDS | {"we", "is", "do", "was", "it", "he", "she", "his", "her
                          "to", "so", "if", "at", "of", "in", "my", "be", "said"}
 
 
+_RECALL = re.compile(
+    r"\b(?:what|which|when|where|how much|how many)\s+(?:did|have|had)\s+"
+    r"(?P<speaker>i|we|@\w+)\s+(?:just\s+|last\s+|previously\s+)?"
+    r"(?:say|said|tell|told|mention(?:ed)?|ask(?:ed)?|decide[ds]?|agree[ds]?|"
+    r"choose|pick(?:ed)?|plan(?:ned)?|vote[ds]?|discuss(?:ed)?|promise[ds]?)\b"
+    r"|\bremind me (?:what|which|when) (?:i|we) (?:said|agreed|decided|picked)\b"
+    r"|\bwho (?:here |in (?:this|the) (?:chat|group) )(?:said|suggested|mentioned|asked)\b",
+    re.I,
+)
+
+
+def recall_request(text, chat_id, user_id, sender_chat_id=None):
+    """Recognize local recall before considering any outbound search."""
+    match = _RECALL.search(text)
+    if not match:
+        return None
+    target = (match["speaker"] or "").lower()
+    speaker = ""
+    if target == "i" or re.search(r"\bi\b", match[0], re.I):
+        if sender_chat_id or not user_id:
+            return {"mode": "recent"}
+        speaker = participant_ref(chat_id, user_id)
+    elif target.startswith("@"):
+        speaker = target
+    skip = _FILLER | {"yesterday", "today", "last", "earlier", "here", "chat", "group", "please"}
+    terms = [word for word in _WORDS.findall(text[match.end():].casefold()) if word not in skip]
+    return {"mode": "search", "speaker": speaker, "query": " ".join(terms[:8]), "limit": 6}
+
+
 def _expire_discussion(data):
     """One wakeup per group, even when several topics are active."""
     data.pop("discussion_timer", None)
@@ -913,7 +949,7 @@ def _rank_discussion(rows, query, speaker, parent_id):
         body = row["text"].casefold()
         names = _terms(row["name"] + " " + row.get("username", ""))
         quote = row.get("quote", "").casefold()
-        matches = sum(word in body or word in quote for word in query)
+        matches = len(query & _terms(body + " " + quote))
         score = 10 / (1 + distance / 8) + 14 * min(3, matches)
         if names & query:
             score += 18
@@ -986,6 +1022,13 @@ def recent_discussion(data, scope, before_id, *, exclude=(), request="", speaker
     )
     query = set(sorted(_terms(request), key=lambda word: (-len(word), word))[:12])
     scores = _rank_discussion(rows, query, speaker, parent_id)
+    recall = _RECALL.search(request)
+    if recall and recall["speaker"]:
+        target = recall["speaker"].casefold()
+        for row in rows:
+            if ((target == "i" and row["participant_ref"] == speaker)
+                    or (target.startswith("@") and (row.get("username") or "").casefold() == target[1:])):
+                scores[row["message_id"]] += 32
     selected = {}
     for row in sorted(rows, key=lambda row: (scores[row["message_id"]], row["message_id"]), reverse=True):
         mid = row["message_id"]

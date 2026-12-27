@@ -383,6 +383,13 @@ def lookup_history(history, update, context):
         return []
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     if parent is not None:
+        if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
+            # Reply text is model context, not permission to send another
+            # member's words to public search. Delivered research has its own scope.
+            author_id = getattr(getattr(parent, "from_user", None), "id", None)
+            if (not author_id or author_id != speaker_key(update)
+                    or getattr(parent, "sender_chat", None) or getattr(parent, "has_protected_content", False)):
+                return []
         text = message_text(parent)
         if text and len(text) <= 140 and "\n" not in text:
             return [{"role": "user", "content": f"Latest message from conversation:\n{text}"}]

@@ -15,7 +15,17 @@ services:
         sync: false
       - key: MUNITO_API_KEY
         sync: false
+      - key: MUNITO_API_KEY_2
+        sync: false
       - key: NVIDIA_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY_2
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_API_KEY_2
+        sync: false
+      - key: OPENROUTER_API_KEY
         sync: false
       - key: RASP_BASE_URL
         sync: false

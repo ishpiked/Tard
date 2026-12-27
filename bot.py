@@ -62,6 +62,9 @@ ALLOWED_UPDATES = [
 COMMANDS = (
     ("start", start, "Start a conversation"),
     ("memory", memory_command, "Group memory controls"),
+    ("ocr", chat, "Read a PDF or image"),
+    ("transcribe", chat, "Transcribe a recording"),
+    ("tts", chat, "Read English text aloud"),
     ("reset", reset, "Clear this chat or topic’s history"),
 )
 
@@ -312,9 +315,10 @@ def main():
 
     try:
         bot_token = required_env("BOT_TOKEN")
-        required_env("MUNITO_API_KEY")
-        required_env("RASP_BASE_URL")
-        required_env("RASP_API_KEY")
+        if not os.environ.get("MUNITO_API_KEY_2", "").strip():
+            required_env("MUNITO_API_KEY")
+        if os.environ.get("RASP_BASE_URL", "").strip():
+            required_env("RASP_API_KEY")
         port = _port_from_environment()
     except ValueError as error:
         parser.error(str(error))

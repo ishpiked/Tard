@@ -2,6 +2,7 @@ import logging
 import re
 import time
 import asyncio
+import html
 from html import escape
 
 from telegram import (
@@ -46,6 +47,7 @@ from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
+from services.media import MediaError, attachment, media_slot, prepare
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.slang import add_slang_hint
 from services.user import user_message
@@ -395,7 +397,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not request_text.strip() and subtitle_file(guest_message):
             request_text = "Summarize the attached captions."
-        if not request_text.strip() and request_image(guest_message):
+        if not request_text.strip() and (request_image(guest_message) or attachment(guest_message)):
             request_text = "(The latest message only mentions the bot.)"
         if not request_text.strip() and not any(reply_context(guest_message).values()):
             logger.warning("Guest update did not contain usable text.")
@@ -455,7 +457,8 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         async def run_generation():
             try:
-                await _generate_guest(update, context, request_text, edit_stream, edit_task)
+                async with media_slot(context, guest_message):
+                    await _generate_guest(update, context, request_text, edit_stream, edit_task)
             finally:
                 await stop_edit_stream()
 
@@ -573,10 +576,35 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await edit_stream.set_status(format_search_progress(event))
 
     try:
-        video = video_lookup(guest, intent_text, on_search_event, bot=context.bot)
-        photo_needed = not video and not media and profile_photo_requested(intent_text)
+        prepared = await prepare(
+            guest, intent_text, context.bot, context.application.bot_data.get("model_client"), guest=True,
+            crawler=getattr(search_client, "crawler", None),
+        )
+    except MediaError as error:
+        if edit_stream is not None:
+            await edit_stream.finish(str(error))
+            await edit_task
+        else:
+            await answer_guest_query(update, context, str(error), plain=True)
+        return
+    # A timed out delivery may already have been accepted by Telegram. Keep
+    # this outside generation error handling so it never sends a second answer.
+    if prepared and prepared.direct:
+        plain = _bounded_plain(prepared.direct)
+        if edit_stream is not None:
+            await edit_stream.finish("<pre>" + html.escape(plain) + "</pre>")
+            await edit_task
+        else:
+            await answer_guest_query(update, context, plain, plain=True)
+        return
+    try:
+        if prepared:
+            request_text = intent_text = prepared.request
+            media = None
+        video = None if prepared else video_lookup(guest, intent_text, on_search_event, bot=context.bot)
+        photo_needed = not prepared and not video and not media and profile_photo_requested(intent_text)
         search_request = None
-        if not video and not photo_needed:
+        if not prepared and not video and not photo_needed:
             plan = plan_request(
                 guest,
                 guest_request_text(guest),
@@ -606,7 +634,9 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             },
             request,
         ]
-        if not (search_request or video or media or photo_needed):
+        if prepared:
+            prepared.attach(request, messages[0])
+        if not (prepared or search_request or video or media or photo_needed):
             add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
         answer = await lookup.prefetch(messages)
         if not answer:
@@ -625,7 +655,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 return await execute_profile_photo_tool(call, update, context)
 
             tool_handler = profile_tool if photo_needed else None
-            options = {}
+            options = prepared.video_options() if prepared else {}
             if lookup.optional:
                 tool_handler = lookup.tool
                 options["tool_schemas"] = [WEB_SEARCH_TOOL]
@@ -641,7 +671,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             answer = lookup.resolve(answer)
     except InputBudgetExceeded:
         answer = INPUT_TOO_LARGE_MESSAGE
-    except ImageUnavailable as error:
+    except (ImageUnavailable, MediaError) as error:
         answer = str(error)
     except Exception as error:
         log_generation_error(error)

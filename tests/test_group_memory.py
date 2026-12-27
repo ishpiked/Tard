@@ -132,6 +132,25 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0]["username"], "aryan")
         self.assertNotIn("Python is unrelated.", json.dumps(messages))
 
+    async def test_partial_keyword_recall_keeps_the_speaker_topic_and_cutoff(self):
+        if not self.store.fts_available:
+            self.skipTest("SQLite full text search is unavailable")
+        await self.store.set_enabled(-100, True, 7)
+        for record in (
+            self.record(10, 1, "Jo", "Telescope at eight"),
+            self.record(11, 2, "Jo", "Telescope at nine"),
+            self.record(12, 1, "Jo", "Telescope at ten", topic=4),
+            self.record(13, 1, "Jo", "Something unrelated"),
+            self.record(14, 1, "Jo", "Telescope at midnight"),
+        ):
+            await self.store.store_message(record)
+        result = await self.store.retrieve(-100, 0, {
+            "mode": "search", "query": "telescope meetup",
+            "speaker": participant_ref(-100, 1), "limit": 1,
+        }, before_id=14)
+        self.assertEqual(result["retrieval_source"], "partial_match")
+        self.assertEqual([row["message_id"] for row in result["messages"]], [10])
+
     async def test_search_reports_simple_text_fallback(self):
         await self.store.set_enabled(-100, True, 7)
         self.store.fts_available = False
@@ -951,6 +970,27 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
             await chat_handler(update, context)
         return generate
 
+    async def test_personal_recall_is_prefetched_and_scoped_to_sender_and_topic(self):
+        await self.store.set_enabled(-100, True, 7)
+        for mid, sender, topic, text in [
+            (8, 18, 12, "I picked the red telescope"),
+            (9, 19, 12, "I picked the blue telescope"),
+            (10, 18, 17, "I picked the purple telescope"),
+            (110, 18, 12, "I picked the yellow telescope"),
+        ]:
+            await self.store.store_message({
+                "chat_id": -100, "thread_id": topic, "message_id": mid,
+                "sender_key": f"u:{sender}", "sender_id": sender, "display_name": "Alex",
+                "text": text, "timestamp": time.time(), "ingested_at": time.time(),
+            })
+        with patch("handlers.chat.plan_request") as web:
+            model = await self.run_chat("@tardbot what did I say about the telescope?", AsyncMock(return_value="Red."))
+            web.assert_not_called()
+        content = model.await_args.args[0][-1]["content"]
+        self.assertIn("red telescope", content)
+        for color in ("blue", "purple", "yellow"):
+            self.assertNotIn(color + " telescope", content)
+
     async def test_chat_exposes_memory_only_after_opt_in_and_retrieves_on_tool_call(self):
         async def no_memory_tools(_messages, _client, tool_handler=None,
                                   tool_schemas=None, **_kwargs):
@@ -985,7 +1025,7 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         await self.run_chat("@tardbot hello", direct_answer)
 
-        async def retrieve_answer(_messages, _client, tool_handler=None,
+        async def retrieve_answer(messages, _client, tool_handler=None,
                                   tool_schemas=None, **_kwargs):
             self.assertEqual(len(tool_schemas), 1)
             result = await tool_handler({
@@ -998,10 +1038,8 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
             })
             payload = json.loads(result["content"])
             self.assertEqual(payload["scope"], "topic")
-            self.assertEqual(
-                [item["text"] for item in payload["messages"]],
-                ["We decided to move the telescope build to Friday."],
-            )
+            self.assertEqual(payload["messages"], [])
+            self.assertIn("We decided to move the telescope build to Friday.", messages[-1]["content"])
             return "Friday."
 
         await self.run_chat("@tardbot what did we decide about the telescope?", retrieve_answer)

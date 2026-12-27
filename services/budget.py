@@ -169,6 +169,8 @@ def estimate_message_tokens(messages):
                     total_chars += len(str(part.get("text") or ""))
                 elif part.get("type") == "image_url":
                     images += 1
+                elif part.get("type") == "video_url":
+                    images += 4
                 else:
                     total_chars += len(str(part))
         elif content is not None:
@@ -188,7 +190,7 @@ def _input_chars(messages):
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
                     total_chars += len(str(part.get("text") or ""))
-                elif isinstance(part, dict) and part.get("type") == "image_url":
+                elif isinstance(part, dict) and part.get("type") in {"image_url", "video_url"}:
                     # image bytes are already capped at download time
                     total_chars += 0
                 else:

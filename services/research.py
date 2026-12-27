@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from services.understanding import publisher
 
 from services.crawler import (
     FallbackHit,
@@ -42,6 +43,8 @@ from services.crawler import (
     fetch_sports_scoreboard_fallback,
     fetch_sports_standings_fallback,
     fetch_sports_team_fallback,
+    fetch_club_records,
+    record_teams,
     fetch_stackexchange_fallback,
     fetch_tech_rss_fallback,
     fetch_wikidata_fallback,
@@ -159,6 +162,8 @@ def should_swarm_research(request) -> bool:
     if getattr(request, "urls", ()):
         return False
     if getattr(request, "requires_multiple", False):
+        return True
+    if getattr(getattr(request, "understanding", None), "domain", "") in {"academic", "product"}:
         return True
     if intent in {"comparison", "news"}:
         return True
@@ -306,8 +311,19 @@ def plan_research_angles(
         query, re.I,
     ))
 
+    info = getattr(request, "understanding", None)
+    if info and info.metric:
+        for idx, variant in enumerate(info.variants):
+            add(f"statistics_{idx}", variant, "rasp" if include_rasp else "mwmbl")
+        add("statistics_news", info.variants[0], "bing_news", recent=True)
+        return tuple(angles[:max_angles])
+    if info and info.task != "comparison" and info.domain not in {"general", "news", "sports", "market", "weather"}:
+        if info.domain == "academic":
+            add("original_papers", entity, "openalex")
+        for idx, variant in enumerate(info.variants):
+            add(f"source_{idx}", variant, "rasp" if include_rasp else "mwmbl")
     # Intent-specific specialist angles with multi-query & multi-domain expansion.
-    if intent == "market" or market is not None or market_overview is not None:
+    if intent == "market" or (intent not in {"product", "comparison"} and (market is not None or market_overview is not None)):
         if market is not None:
             market_label = market.get("label") or topic
             market_sym = market.get("symbol") or ""
@@ -341,10 +357,13 @@ def plan_research_angles(
             if include_rasp:
                 add("compare_direct", f"{left} vs {right}", "rasp")
             add("side_a", left, "wiki")
-            add("side_b", right, "wiki")
             add("community_compare", f"{left} {right}", "hn", recent=wants_recent)
             if include_reddit:
                 add("reddit_compare", f"{left} vs {right}", "reddit")
+            if info:
+                for idx, variant in enumerate(info.variants):
+                    add(f"source_{idx}", variant, "rasp" if include_rasp else "mwmbl")
+            add("side_b", right, "wiki")
             add("bing_compare", f"{left} vs {right}", "bing_news")
             add("ddg_compare", f"{left} vs {right}", "ddg")
             if include_rasp and related_queries:
@@ -371,6 +390,14 @@ def plan_research_angles(
         add("bing_research", core, "bing_news")
         if include_reddit:
             add("reddit_discussion", core, "reddit")
+    elif record_teams(query):
+        pair = " vs ".join(record_teams(query))
+        add("club_history", query, "club_history")
+        if include_rasp:
+            add("biggest_win", pair + " biggest win", "rasp")
+            add("head_to_head", pair + " largest victory head to head", "rasp")
+        add("rivalry", pair + " rivalry", "wiki")
+        add("records", pair + " biggest win", "mwmbl")
     elif team is not None and (intent == "sports" or categories == "news" or wants_fixtures_or_scores or wants_standings):
         team_name = team[0]
         fixtures = wants_fixture(query)
@@ -647,6 +674,20 @@ def plan_linked_angles(
     for gap in plan_gap_angles(request, existing_hits, include_reddit=include_reddit):
         add(gap)
 
+    info = getattr(request, "understanding", None)
+    if info and len(info.entities) == 2:
+        # Only probe registries when the comparison or its sources point to software.
+        context = " ".join(h.title for h in existing_hits[:20])
+        ecosystem = re.search(r"\b(python|pypi|npm|javascript|typescript|node)\b", query + " " + context, re.I)
+        if ecosystem:
+            for index, side in enumerate(info.entities):
+                if re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{1,39}", side):
+                    add(ResearchAngle(f"registry_{index}", f"{side} {ecosystem[0]}", "package"))
+        for index, side in enumerate(info.entities):
+            if not any(side.lower() in h.title.lower() for h in existing_hits):
+                add(ResearchAngle(f"missing_{index}", side, "mwmbl"))
+        angles.sort(key=lambda a: not a.name.startswith(("registry_", "missing_")))
+
     related = extract_related_terms(
         existing_hits,
         crawled_pages,
@@ -852,6 +893,8 @@ async def run_swarm_wave_detailed(
                     hits = await fetch_sports_scoreboard_fallback(
                         http_client, angle.query, deadline,
                     )
+                elif angle.kind == "club_history":
+                    hits = await fetch_club_records(http_client, angle.query, deadline)
                 elif angle.kind == "sports_team":
                     hits = await fetch_sports_team_fallback(
                         http_client, angle.query, deadline,
@@ -990,7 +1033,7 @@ def summarize_research(
     linked_pages_crawled: int = 0,
     related_topics: tuple[str, ...] = (),
 ) -> ResearchSummary:
-    domains = {urlsplit(r.url).hostname for r in results if getattr(r, "url", "")}
+    domains = {publisher(r.url) for r in results if getattr(r, "url", "")}
     domains.discard(None)
     crawled = sum(1 for r in results if getattr(r, "crawled", False))
     has_community = any(

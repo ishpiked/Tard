@@ -70,6 +70,75 @@ def rasp_search_response(results, query="q"):
 
 
 class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_league_request_ignores_cited_reply_and_renders_full_table(self):
+        from services.formatting import format_answer
+        from services.messaging import is_valid_rich_html
+        from services.crawler import detect_sports_league
+        from services.research_memory import ResearchMemoryStore
+        url = detect_sports_league("La Liga")[3]
+        rows = ["| Pos | Team | GP | W | D | L | GD | Pts |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        rows.extend(f"| {n} | Club Number {n} | 18 | 7 | 6 | 5 | 3 | 27 |" for n in range(1, 21))
+        table = "\n".join(rows)
+        result = SearchResult("Standings", url, table, source="espn_standings", tables=(table,))
+        outcome = SearchOutcome("ok", (result,), "La Liga")
+        client = FakeSearchClient(outcome)
+        context = self.make_context(client)
+        context.bot.id = 99
+        store = context.application.bot_data["research_memory"] = ResearchMemoryStore()
+        store.remember(chat_id=7, thread_id=0, message_ids=[82], query="TON price", subject="Toncoin")
+        update = self.make_update("what's the standing of laliga")
+        update.message.reply_to_message = SimpleNamespace(
+            message_id=82, text="TON price [1](https://www.coinbase.com/price/ton)",
+            from_user=SimpleNamespace(id=99, full_name="Bot", username="tardbot"),
+        )
+        with (patch("handlers.chat._show_typing", AsyncMock()),
+              patch("handlers.chat.send_answer", return_value=(93,)) as send,
+              patch("handlers.chat.generate_answer") as model):
+            await chat(update, context)
+        model.assert_not_awaited()
+        req = client.requests[0]
+        self.assertEqual((req.intent, req.entity, req.urls), ("sports", "La Liga", ()))
+        self.assertIn("Club Number 20", format_search_evidence(outcome, request=req))
+        answer = send.await_args.args[1]
+        self.assertNotIn("coinbase", answer)
+        rich = format_answer(answer)
+        self.assertTrue(is_valid_rich_html(rich))
+        self.assertIn("Club Number 20", rich)
+        self.assertIn(url, rich)
+
+    async def test_historical_results_require_record_not_any_match(self):
+        from services.crawler import fetch_club_records
+        from services.search import _final_evidence
+        from services.research import plan_research_angles
+        query = "what's the record win of Barcelona against Espanyol?"
+        req = build_search_request(query)
+        self.assertEqual(req.entity, "Barcelona vs Espanyol")
+        kinds = {a.kind for a in plan_research_angles(req)}
+        self.assertIn("club_history", kinds)
+        self.assertFalse(kinds & {"sports_team", "scoreboard", "standings"})
+        old = SearchResult("Espanyol 1–0 Barcelona", "https://example.org", "An old Copa victory")
+        self.assertFalse(_final_evidence([old], req, 3))
+        def handle(request):
+            return httpx.Response(200, text=(
+                "<p>Espanyol beat Barcelona 1–0.</p><p>Against Espanyol, "
+                "Barcelona's <b>biggest win</b> was 5–0.</p>"
+            ))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            hits = await fetch_club_records(http, query, asyncio.get_running_loop().time() + 3)
+        self.assertIn("5–0", hits[0].content)
+        self.assertNotIn("1–0", hits[0].content)
+
+    def test_spot_quotes_exclude_predictions_but_market_research_keeps_them(self):
+        from services.search import _final_evidence
+        quotes = [SearchResult("TON spot", f"https://{source}.example.com", content, source=source)
+                  for source, content in (("coinbase_api", "Coinbase spot rate"),
+                                          ("kraken_api", "Kraken latest price"),
+                                          ("news", "An older prediction"))]
+        request = build_search_request("what's the value of TON in market currently in dollars")
+        self.assertEqual({r.source for r in _final_evidence(quotes, request, 5)}, {"coinbase_api", "kraken_api"})
+        research = build_search_request("research TON price prediction")
+        self.assertIn("news", {r.source for r in _final_evidence(quotes, research, 5)})
+
     def make_update(self, text):
         message = SimpleNamespace(
             text=text,
@@ -1127,11 +1196,12 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         arxiv = build_search_request("Find recent arxiv papers about diffusion models")
         self.assertIsNotNone(arxiv)
 
-    def test_create_search_client_requires_rasp_config(self):
+    async def test_direct_crawler_works_without_rasp_and_configured_rasp_requires_key(self):
+        from services.search import create_search_client
         with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(ValueError):
-                from services.search import create_search_client
-                create_search_client()
+            client = create_search_client()
+            self.addAsyncCleanup(client.close)
+            self.assertIsNotNone(client.crawler)
         with patch.dict(os.environ, {"RASP_BASE_URL": "https://rasp.example"}, clear=True):
             with self.assertRaises(ValueError):
                 from services.search import create_search_client

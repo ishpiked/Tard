@@ -121,7 +121,7 @@ def _section_label(url: str) -> str:
     return "/".join(segments[:2])
 
 
-def discover_articles_from_page(base_url: str, page) -> list[DiscoveredArticle]:
+def discover_articles_from_page(base_url: str, page, *, deeper=False) -> list[DiscoveredArticle]:
     """Extract meaningful editorial links from an index/homepage CrawledPage.
 
     Navigation, social, legal, auth, duplicate, and index-like links are
@@ -149,13 +149,15 @@ def discover_articles_from_page(base_url: str, page) -> list[DiscoveredArticle]:
         if _SKIP_LINK_PATH.search(parsed.path or ""):
             continue
         title = anchor.strip()
-        if _is_noise_anchor(title):
+        internal = deeper and host == urlsplit(base_url).hostname
+        pagination = internal and bool(re.fullmatch(r"next(?: page)?\s*[>›»]?|page \d+", title, re.I))
+        if not pagination and _is_noise_anchor(title):
             continue
         canon = canonicalize_url(link_url)
         if not canon or canon in seen:
             continue
         kind = classify_url(link_url)
-        if kind not in ARTICLE_KINDS:
+        if kind not in ARTICLE_KINDS and not (internal and (pagination or len(title.split()) >= 3)):
             continue
         seen.add(canon)
         description = title

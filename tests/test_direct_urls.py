@@ -186,7 +186,8 @@ class DirectUrlExplorationTests(IsolatedAsyncioTestCase):
             outcome = await client.search(url_request(["https://www.bbc.com/news/2026/12/27/story-1"]))
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(len(outcome.results), 1)
-            self.assertEqual(len(calls), 1)
+            self.assertEqual([url for url in calls if not url.endswith("/robots.txt")],
+                             ["https://www.bbc.com/news/2026/12/27/story-1"])
             self.assertNotIn("https://www.bbc.com/news/2026/12/27/story-2", " ".join(calls))
         finally:
             await client.close()

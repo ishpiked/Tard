@@ -573,6 +573,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         from services.conversation import lookup_history
         from services.search import build_search_request
         parent = FakeMessage("What is the Pixel 9?")
+        parent.from_user = SimpleNamespace(id=18)
         message = FakeMessage("Look it up")
         message.reply_to_message = parent
         update = SimpleNamespace(effective_message=message,
@@ -580,6 +581,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                                  effective_chat=SimpleNamespace(id=-20, type="supergroup"))
         history = lookup_history([], update, self.context)
         self.assertEqual(build_search_request("Look it up", history).query, "Pixel 9")
+        parent.from_user = SimpleNamespace(id=19)
+        self.assertFalse(lookup_history([], update, self.context))
+        parent.from_user = SimpleNamespace(id=18)
         message.quote = SimpleNamespace(text="current price")
         self.assertIsNone(build_search_request(
             "Look it up", lookup_history([], update, self.context)
@@ -2243,19 +2247,22 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 for handler in command_handlers
                 for command in handler.commands
             },
-            {"start", "reset", "memory"},
+            {"start", "reset", "memory", "ocr", "transcribe", "tts"},
         )
         self.assertEqual(
             command_menu(),
             [
                 ("start", "Start a conversation"),
                 ("memory", "Group memory controls"),
+                ("ocr", "Read a PDF or image"),
+                ("transcribe", "Transcribe a recording"),
+                ("tts", "Read English text aloud"),
                 ("reset", "Clear this chat or topic’s history"),
             ],
         )
         self.assertEqual(
             [command for command, _, _ in COMMANDS],
-            ["start", "memory", "reset"],
+            ["start", "memory", "ocr", "transcribe", "tts", "reset"],
         )
 
     async def test_initialize_publishes_and_verifies_default_menu(self):

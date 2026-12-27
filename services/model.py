@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 
 from config.settings import (
     ENABLE_THINKING,
+    GROQ_API_BASE_URL,
     MAX_TOKENS,
     MODEL_COOLDOWN_SECONDS,
     MODEL,
@@ -22,17 +23,22 @@ from config.settings import (
     NVIDIA_API_BASE_URL,
     NVIDIA_MODEL,
     NVIDIA_RESERVE_SECONDS,
+    OPENROUTER_API_BASE_URL,
+    OPENROUTER_VIDEO_MODELS,
     NEMOTRON_MODEL,
     REQUEST_DEADLINE_SECONDS,
     STEP5_MODEL,
     SYSTEM_PROMPT,
     TEMPERATURE,
     TOP_P,
+    VIDEO_MODEL,
+    VISION_MODELS,
     MAX_PROVIDER_ATTEMPTS_PER_REQUEST,
     MAX_OUTPUT_TOKENS_PER_REQUEST,
 )
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.images import ImageUnavailable
+from services.footage import public_part, sampled_messages
 from services.profile import PROFILE_PHOTO_TOOL
 from services.search import has_leaked_search_tool_call, strip_leaked_tool_calls
 
@@ -205,9 +211,82 @@ class _StreamOutputTracker:
 
 
 class ModelClients:
-    def __init__(self, munito=None, nvidia=None):
+    def __init__(self, munito=None, nvidia=None, groq=None, *, backups=None, openrouter=None):
         self.munito = munito
         self.nvidia = nvidia
+        self.groq = groq
+        self.openrouter = openrouter
+        self._catalog_lock = asyncio.Lock()
+        self._video_catalog = ()
+        self._catalog_until = 0
+        self.backups = backups or {}
+        self.cooldowns = {}
+
+    async def native_video_models(self):
+        if self.openrouter is None:
+            return ()
+        async with self._catalog_lock:
+            if self._catalog_until > time.monotonic():
+                return self._video_catalog
+            self._video_catalog = ()
+            try:
+                response = await asyncio.wait_for(
+                    self.openrouter.get("/models", cast_to=httpx.Response), 4,
+                )
+                models = {entry["id"]: entry for entry in response.json()["data"]
+                          if isinstance(entry, dict) and isinstance(entry.get("id"), str)}
+                self._video_catalog = tuple(
+                    name for name in OPENROUTER_VIDEO_MODELS
+                    if name in models and isinstance(models[name].get("architecture"), dict)
+                    and isinstance(models[name]["architecture"].get("input_modalities"), list)
+                    and {"text", "video"}.issubset(models[name]["architecture"]["input_modalities"])
+                    and isinstance(models[name].get("context_length"), int)
+                    and models[name]["context_length"] >= 32768
+                )
+            except (openai.APIError, asyncio.TimeoutError, KeyError, ValueError, TypeError):
+                logger.warning("OpenRouter video capability check unavailable.")
+            self._catalog_until = time.monotonic() + (900 if self._video_catalog else 45)
+            return self._video_catalog
+
+    async def request(self, provider, model, operation, timeout, reset=None):
+        primary = getattr(self, provider)
+        if primary is None:
+            raise ValueError("Provider unavailable.")
+        slots = [primary]
+        if provider in self.backups:
+            slots.append(self.backups[provider])
+        # Keep model-specific limits separate from credential-wide failures.
+        now = time.monotonic()
+        deadline = now + timeout
+        ready = [
+            (index, slot) for index, slot in enumerate(slots)
+            if self.cooldowns.get((provider, index, None), 0) <= now
+            and self.cooldowns.get((provider, index, model), 0) <= now
+        ]
+        if not ready:
+            raise ProviderUnavailable("All credentials cooling down.")
+        for position, (index, slot) in enumerate(ready):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            try:
+                return await asyncio.wait_for(
+                    operation(slot), timeout=remaining / (len(ready) - position),
+                )
+            except (openai.APIError, asyncio.TimeoutError) as error:
+                status = getattr(error, "status_code", None)
+                if status in (401, 402, 403, 429):
+                    scope = model if status == 429 else None
+                    delay = min(_retry_after(error) or MODEL_COOLDOWN_SECONDS, 86400)
+                    self.cooldowns[provider, index, scope] = time.monotonic() + delay
+                elif not (isinstance(error, (openai.APIConnectionError, asyncio.TimeoutError))
+                          or status in (408, 409, 425) or (status or 0) >= 500):
+                    raise
+                if position + 1 >= len(ready):
+                    raise
+                if reset is not None:
+                    await reset()
+                logger.info("Trying alternate credential (provider=%s, status=%s).", provider, status)
 
     @property
     def base_url(self):
@@ -222,12 +301,16 @@ class ModelClients:
         return self.munito.max_retries if self.munito else self.nvidia.max_retries
 
     async def close(self):
-        clients = [self.munito, self.nvidia]
+        clients = [self.munito, self.nvidia, self.groq, self.openrouter, *self.backups.values()]
         await asyncio.gather(*[
             client.close()
             for client in clients
             if client is not None
         ])
+
+
+class ProviderUnavailable(Exception):
+    pass
 
 
 def _create_provider_client(base_url, api_key):
@@ -244,32 +327,21 @@ def _create_provider_client(base_url, api_key):
 
 
 def create_client():
-    munito_key = os.environ.get("MUNITO_API_KEY")
-    nvidia_key = os.environ.get("NVIDIA_API_KEY")
-
-    if munito_key:
-        return ModelClients(
-            munito=_create_provider_client(
-                MUNITO_API_BASE_URL,
-                munito_key,
-            ),
-            nvidia=(
-                _create_provider_client(
-                    NVIDIA_API_BASE_URL,
-                    nvidia_key,
-                )
-                if nvidia_key
-                else None
-            ),
-        )
-
-    if nvidia_key:
-        return _create_provider_client(
-            NVIDIA_API_BASE_URL,
-            nvidia_key,
-        )
-
-    raise ValueError("Required environment variable MUNITO_API_KEY is not set.")
+    primary, backups = {}, {}
+    if not any(os.environ.get(f"{name}_API_KEY{suffix}", "").strip()
+               for name in ("MUNITO", "NVIDIA") for suffix in ("", "_2")):
+        raise ValueError("Required environment variable MUNITO_API_KEY is not set.")
+    for name, url in (("munito", MUNITO_API_BASE_URL), ("nvidia", NVIDIA_API_BASE_URL),
+                      ("groq", GROQ_API_BASE_URL)):
+        keys = [os.environ.get(f"{name.upper()}_API_KEY{suffix}", "").strip()
+                for suffix in ("", "_2")]
+        for key in dict.fromkeys(filter(None, keys)):
+            pool = backups if name in primary else primary
+            pool[name] = _create_provider_client(url, key)
+    router_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if router_key:
+        primary["openrouter"] = _create_provider_client(OPENROUTER_API_BASE_URL, router_key)
+    return ModelClients(**primary, backups=backups)
 
 
 def _request_settings(model, provider, *, max_tokens=None):
@@ -523,7 +595,7 @@ def _error_kind(error, capability=None):
         return "model", 0.0
     if isinstance(error, openai.APIStatusError):
         status = error.status_code
-        if capability == "image" and status in _IMAGE_REJECTIONS:
+        if capability in {"image", "frames"} and status in _IMAGE_REJECTIONS:
             return "model", 0.0
         if status in {401, 403, 400, 422}:
             return "surface", 0.0
@@ -535,6 +607,7 @@ def _error_kind(error, capability=None):
             return "provider", 0.0
         return "surface", 0.0
     if isinstance(error, (
+        ProviderUnavailable,
         openai.APIConnectionError,
         openai.APITimeoutError,
         asyncio.TimeoutError,
@@ -559,7 +632,11 @@ def _attempts(client, capability=None):
     if not isinstance(client, ModelClients):
         return _legacy_attempt(client)
 
-    if capability == "tool":
+    if capability == "video":
+        return [("munito", VIDEO_MODEL, client.munito)] if client.munito else []
+    if capability == "frames":
+        munito_models = [name for name in MUNITO_IMAGE_MODELS if name in VISION_MODELS]
+    elif capability == "tool":
         munito_models = MUNITO_TOOL_MODELS
     elif capability == "image":
         munito_models = MUNITO_IMAGE_MODELS
@@ -576,7 +653,7 @@ def _attempts(client, capability=None):
             0.0,
         ) <= now
     ]
-    if client.nvidia is not None:
+    if client.nvidia is not None and capability != "frames":
         attempts.append(("nvidia", NVIDIA_MODEL, client.nvidia))
     return attempts
 
@@ -595,6 +672,8 @@ async def _run_attempts(
         budget = GenerationBudget()
     attempts = _attempts(client, capability)
     if not attempts:
+        if capability == "frames":
+            raise ImageUnavailable("There is no compatible video or image model available right now.")
         raise ValueError("No inference provider is configured.")
 
     overall_deadline = (
@@ -619,7 +698,11 @@ async def _run_attempts(
         else:
             if munito_provider_wide or munito_budget_exhausted:
                 continue
-            deadline = munito_deadline
+            if (index > 0 and isinstance(client, ModelClients) and client.nvidia is not None
+                    and capability not in {"video", "frames"} and budget.attempts_used >= budget.max_attempts - 1):
+                # Keep at least one attempt for NVIDIA after repeated caps.
+                continue
+            deadline = overall_deadline if capability == "frames" else munito_deadline
 
         now = time.perf_counter()
         remaining = deadline - now
@@ -631,21 +714,27 @@ async def _run_attempts(
             continue
 
         try:
-            result = await asyncio.wait_for(
-                _stream_completion(
+            async def complete(slot):
+                return await _stream_completion(
                     messages,
-                    provider_client,
+                    slot,
                     model,
                     provider,
                     tools,
                     on_text_delta,
                     budget,
-                ),
-                timeout=remaining,
-            )
+                )
+
+            if isinstance(client, ModelClients):
+                result = await client.request(provider, model, complete, remaining, on_text_reset)
+            else:
+                result = await asyncio.wait_for(complete(provider_client), timeout=remaining)
         except Exception as error:
             last_error = error
             kind, retry_after = _error_kind(error, capability)
+            if (getattr(error, "status_code", None) in (401, 402, 403)
+                    and provider == "munito" and getattr(client, "nvidia", None) is not None):
+                kind = "provider"
             if kind == "surface":
                 raise
             if kind == "budget":
@@ -653,7 +742,7 @@ async def _run_attempts(
 
             next_attempt = index + 1 < len(attempts)
             if (
-                capability == "image"
+                capability in {"image", "frames"}
                 and isinstance(error, openai.APIStatusError)
                 and error.status_code in _IMAGE_REJECTIONS
             ):
@@ -670,6 +759,9 @@ async def _run_attempts(
                 )
 
             if provider == "nvidia":
+                if not budget.can_attempt():
+                    last_error = GenerationBudgetExceeded("Generation budget exhausted.")
+                    break
                 raise
 
             if kind == "provider":
@@ -677,13 +769,10 @@ async def _run_attempts(
                 fallback_reason = "Munito provider unavailable"
             elif kind == "cap":
                 fallback_reason = "Munito model capped"
-                retry_remaining = munito_deadline - time.perf_counter()
-                cooldown = retry_after or MODEL_COOLDOWN_SECONDS
+                cooldown = min(retry_after or MODEL_COOLDOWN_SECONDS, 86400)
                 _MODEL_COOLDOWN_UNTIL[
                     ("munito", model)
                 ] = time.perf_counter() + cooldown
-                if retry_after > 0 and retry_after <= retry_remaining and budget.can_attempt():
-                    await asyncio.sleep(retry_after)
             else:
                 fallback_reason = "Munito model unavailable"
 
@@ -717,6 +806,40 @@ async def _run_attempts(
     raise ValueError("No inference attempt completed.")
 
 
+async def _public_video(client, part, question, budget, deadline):
+    # Free NVIDIA endpoints prohibit personal data. Never send Telegram
+    # identities, transcripts, chat history, previous turns or audio tracks.
+    models = await client.native_video_models()
+    if not models:
+        return None
+    try:
+        visual = await asyncio.wait_for(asyncio.to_thread(public_part, part), 6)
+    except (ValueError, OSError, RuntimeError, asyncio.TimeoutError):
+        return None
+    if not visual:
+        return None
+    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": [{"type": "text", "text": question}, visual]}]
+    if not check_input_budget(messages)[0]:
+        return None
+    for index, model in enumerate(models):
+        remaining = deadline - time.perf_counter()
+        if remaining < 1 or not budget.can_attempt() or budget.attempts_used >= budget.max_attempts - 1:
+            break
+        async def complete(slot):
+            return await _stream_completion(messages, slot, model, "openrouter", budget=budget)
+        try:
+            result = await client.request(
+                "openrouter", model, complete, min(22, remaining / (len(models) - index)),
+            )
+            answer = strip_leaked_tool_calls(result[0])
+            if answer and not result[1] and answer != BUDGET_LIMIT_MESSAGE:
+                return answer
+        except (openai.APIError, asyncio.TimeoutError, EmptyStreamError, ProviderUnavailable, GenerationBudgetExceeded):
+            logger.info("Public video model unavailable (model=%s).", model)
+    return None
+
+
 async def generate_answer(
     messages,
     client,
@@ -725,12 +848,48 @@ async def generate_answer(
     timings=None,
     on_text_delta=None,
     on_text_reset=None,
+    public_video_question=None,
+    frames_only=False,
 ):
     allowed, _ = check_input_budget(messages)
     if not allowed:
         raise InputBudgetExceeded("Input budget exceeded.")
     pipeline_started = time.perf_counter()
     budget = GenerationBudget()
+    has_video = any(
+        isinstance(message.get("content"), list)
+        and any(part.get("type") == "video_url" for part in message["content"])
+        for message in messages if message.get("role") == "user"
+    )
+    sampled = False
+    if has_video:
+        if public_video_question and not frames_only and isinstance(client, ModelClients):
+            part = next(p for p in messages[-1]["content"] if p["type"] == "video_url")
+            answer = await _public_video(client, part, public_video_question, budget,
+                                         pipeline_started + REQUEST_DEADLINE_SECONDS * 0.45)
+            if answer:
+                return answer
+        # Munito replaces this ID with an image-only alias on 29 December.
+        if (not frames_only and isinstance(client, ModelClients) and client.munito is not None
+                and VIDEO_MODEL in MUNITO_MODELS
+                and datetime.now(timezone.utc) < datetime(2026, 12, 29, tzinfo=timezone.utc)):
+            try:
+                result = await asyncio.wait_for(_run_attempts(
+                    messages, client, "video", None, on_text_delta, on_text_reset,
+                    pipeline_started, budget,
+                ), timeout=REQUEST_DEADLINE_SECONDS * 0.45)
+                answer = strip_leaked_tool_calls(result[0])
+                if answer:
+                    return answer
+            except (openai.APIError, asyncio.TimeoutError, EmptyStreamError, ProviderUnavailable):
+                logger.info("Native video unavailable, trying sampled frames.")
+            if on_text_reset is not None:
+                await on_text_reset()
+        messages = await asyncio.wait_for(asyncio.to_thread(sampled_messages, messages), 10)
+        if not check_input_budget(messages)[0]:
+            raise InputBudgetExceeded("Video exceeds the input budget.")
+        sampled = True
+        tool_handler = tool_schemas = None
     has_image = any(
         isinstance(message.get("content"), list)
         and any(part.get("type") == "image_url" for part in message["content"])
@@ -748,7 +907,7 @@ async def generate_answer(
     result = await _run_attempts(
         messages,
         client,
-        "image" if has_image else ("tool" if tool_handler is not None else None),
+        "frames" if sampled else ("image" if has_image else ("tool" if tool_handler is not None else None)),
         tools,
         on_text_delta,
         on_text_reset,
@@ -802,6 +961,8 @@ async def generate_answer(
                 "I couldn't run a live web lookup for that turn. "
                 "Try naming the specific topic, league, or team and I'll check it directly."
             )
+        if sampled and cleaned and cleaned != BUDGET_LIMIT_MESSAGE:
+            return "I could only check still frames from the video.\n\n" + cleaned
         return cleaned
 
     for call in tool_calls:

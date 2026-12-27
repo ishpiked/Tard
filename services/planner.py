@@ -36,7 +36,7 @@ _OFFLINE_DIRECT_REQUEST = re.compile(
 )
 _LINK_REFERENCE_CUE = re.compile(
     r"\b(?:summari[sz]\w*|summary|recap|overview|tl;?dr|explain|read|open|check|"
-    r"verify|fact[ -]?check|compare|what(?:'s| is| does)|key\s+points?|main\s+points?|"
+    r"verify|fact[ -]?check|compare|what(?:'s| is| does)\s+(?:this|that|it)|key\s+points?|main\s+points?|"
     r"break\s+(?:this|it)\s+down|about\s+(?:this|that|it)|according\s+to|"
     r"this\s+(?:link|url|post|article|story|page|pdf|thread|paper)|"
     r"that\s+(?:link|url|post|article|story|page|pdf|thread|paper)|"
@@ -455,6 +455,26 @@ def plan_request(
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
     is_reply_target = False
     subject = _research_subject(research_context)
+    if question and not urls and not has_media and not getattr(message, "quote", None):
+        from services.understanding import contextual_query, football_stat
+        from services.search import _latest_prior_request
+
+        anchor = subject or _latest_prior_request(prior_messages)
+        resolved = contextual_query(question, anchor)
+        if resolved != question or football_stat(question):
+            request = build_search_request(resolved)
+            if request and not request.urls:
+                return RequestPlan(operation="search", question=question, subject=request.subject,
+                                   is_reply_target=bool(subject), search_request=request)
+    if (question and not urls and not has_media and not getattr(message, "quote", None)
+            and not _looks_like_followup_detail(question)
+            and not re.search(r"\b(?:this|that|it|they|their|them|these|those|link|article|sources?)\b", question, re.I)):
+        # A native reply often starts a new subject. Don't open citations or
+        # reuse a prior entity when the latest request stands on its own.
+        standalone = build_search_request(question)
+        if standalone and standalone.entity and not standalone.optional:
+            return RequestPlan(operation="search", question=question, subject=standalone.entity,
+                               search_request=standalone)
     if not urls and not has_media and not getattr(message, "quote", None) and subject:
         # Use only the stored topic of this exact delivered reply. Its citations
         # aren't user-supplied links to open instead of searching a new question.

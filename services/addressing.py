@@ -1,3 +1,5 @@
+import re
+
 from telegram import Update
 from telegram.constants import ChatType
 from telegram.ext import ContextTypes, filters
@@ -10,12 +12,13 @@ from services.conversation import (
     strip_bot_triggers,
 )
 from services.images import image_file
+from services.media import attachment
 from services.youtube import subtitle_file
 
 
 class ContextMedia(filters.MessageFilter):
     def filter(self, message):
-        return bool(image_file(message) or subtitle_file(message) or has_message_content(message))
+        return bool(image_file(message) or attachment(message) or subtitle_file(message) or has_message_content(message))
 
 
 async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -42,6 +45,9 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current = _parent_text(message).strip()
     if not current:
         return False
+    addressed = re.match(r"^/(?:ocr|transcribe|tts)@(\w+)(?:\s|$)", current, re.I)
+    if addressed:
+        return addressed[1].casefold() == (getattr(context.bot, "username", None) or "").casefold()
 
     return contains_bot_trigger(current, getattr(context.bot, "username", None))
 

@@ -1,0 +1,184 @@
+"""Understand already screened public queries. No message metadata or page text enters rewrites."""
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from difflib import get_close_matches
+from urllib.parse import urlsplit
+
+from services.crawler import detect_sports_league, detect_sports_team, wants_fixture
+
+
+def publisher(url):
+    """Collapse sibling hosts, including common second level country domains."""
+    parts = (urlsplit(url).hostname or "").rstrip(".").lower().split(".")
+    if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in {"co", "ac", "com", "net", "org", "gov", "edu"}:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+@dataclass(frozen=True)
+class QueryProfile:
+    task: str
+    domain: str
+    topic: str
+    entities: tuple[str, ...]
+    current: bool
+    location: str
+    answer: str
+    metric: str = ""
+    season: int | None = None
+    player: str = ""
+    variants: tuple[str, ...] = ()
+
+
+_LEADERS = re.compile(
+    r"\b(?:top\s*(?:goal\s*)?scorers?|goalscorers?|golden boot|leading\s+(?:goal\s*)?scorer|"
+    r"most\s+(?:league\s+)?(?:goals?|assists?)|(?:scored|scores?)\s+(?:the\s+)?most|"
+    r"scoring leaders?|top (?:goal )?assists?|assist leaders?)\b", re.I,
+)
+_LAST = re.compile(r"^(?:and |so )?(?:what(?:'s| is|s) )?(?:the )?(?:latest|any updates?|what happened next)(?: on (?:it|that))?\W*$", re.I)
+_COMPARE = re.compile(r"^(?:compare|contrast)\s+(?:their|them|these|both)(?:\s+(.*?))?\W*$", re.I)
+_PAIR = re.compile(r"\s+(?:vs\.?|versus|and|or|against|with)\s+", re.I)
+_CORRECTIONS = ("laliga", "barcelona", "premier", "standings", "scorers", "fixtures", "champions", "bundesliga")
+_LEAGUES = {"esp.1": "La Liga", "eng.1": "Premier League", "ita.1": "Serie A",
+            "ger.1": "Bundesliga", "fra.1": "Ligue 1", "usa.1": "MLS"}
+# Recognize the type of source a question needs. Unknown subjects use open web discovery.
+_SOURCE_TYPES = (
+    ("academic", r"peer.reviewed|meta.analysis|research papers?|scientific|clinical trials?|studies|arxiv|pubmed|preprints?"),
+    ("technical", r"documentation|api|sdk|frameworks?|programming|release notes|changelog|cve|software|\w+ \d+\.\d+(?:\.\d+)?"),
+    ("product", r"specs?|specifications?|buy|retail|cheapest|in stock|prices? (?:of|for) .*\d\w*"),
+    ("community", r"reviews?|reddit|forums?|community|public opinion|user experiences?"),
+    ("local", r"near|nearby|directions|flights?|hotels?|travel|opening hours|visa"),
+    ("historical", r"history|historical|biography|archives?"),
+    ("government", r"legislation|government|election|parliament|treaty|diplomacy|policy"),
+    ("education", r"university|curriculum|syllabus|admissions|scholarships?|course material"),
+    ("entertainment", r"box office|trailer|episodes?|cast|anime|film|gameplay|video game"),
+    ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?"),
+)
+_CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this (?:week|year|season)|live|upcoming|right now|price)\b", re.I)
+
+
+def correct_terms(query):
+    if not re.search(r"\b(?:league|liga|football|soccer|goals?|standings?|match|scores?|scor\w+|fixtures?|laliga|epl)\b", query, re.I):
+        return query
+    def correct(m):
+        word = m[0].lower()
+        if word in _CORRECTIONS or word in {"scorer", "fixture", "standing"}:
+            return m[0]
+        match = get_close_matches(word, _CORRECTIONS, n=1, cutoff=0.85)
+        return match[0] if match else m[0]
+    return re.sub(r"\b[a-zA-Z]{6,13}\b", correct, query)
+
+
+def entities(text):
+    core = re.sub(r"^(?:(?:what(?:'s| is| are)|how do|tell me about|compare|(?:the )?differences? between|(?:the )?spec(?:s|ifications) of|"
+                  r"research|contrast|between|explain)\s+)+", "", text.strip(), flags=re.I)
+    core = re.sub(r"\s+(?:performance|specs?|specifications?|differences?|comparison|compare|benchmarks?)\W*$", "", core, flags=re.I)
+    sides = _PAIR.split(core.strip(" .?!"))
+    if len(sides) == 2 and all(0 < len(side.split()) <= 6 for side in sides):
+        return tuple(sides)
+    return ()
+
+
+def contextual_query(text, prior):
+    """Resolve references using a single bounded, user-authored public subject."""
+    text = correct_terms(text)
+    prior = correct_terms(prior or "")
+    if (prior and not detect_sports_league(text) and (competition := detect_sports_league(prior))
+            and competition[1] == "soccer" and re.fullmatch(
+                r"(?:and )?how many (?:goals|assists) (?:has|did) [\w .’'-]{2,55} (?:score[de]?|make|have|get|record)(?: this season)?\W*",
+                text, re.I)):
+        return f"{text.strip(' ?!.')} in {competition[0]}"
+    if _LEADERS.search(text) and not detect_sports_league(text) and not detect_sports_team(text):
+        league = detect_sports_league(prior)
+        team = detect_sports_team(prior)
+        label = league[0] if league and league[1] == "soccer" else _LEAGUES.get(team[2]) if team else None
+        if label and not re.search(r"\b(?:nba|nfl|hockey|world cup|international|all time|ever|career|in history|for \w+|in \w+)\b", text, re.I):
+            if team and re.search(r"\b(?:their|the club|their team)\b", text, re.I):
+                label = team[0] + " " + label
+            return f"{label} " + ("top assists" if "assist" in text.lower() else "top scorers") + " this season"
+    if not prior:
+        return text
+    compare = _COMPARE.fullmatch(text)
+    if compare and (pair := entities(prior)):
+        return f"compare {pair[0]} vs {pair[1]} {compare[1] or ''}".strip()
+    if _LAST.fullmatch(text):
+        topic = re.sub(r"^(?:(?:what(?:'s| is)|tell me|about|lookup|research|search for|the|latest|news|on)\s+)+",
+                       "", prior, flags=re.I).strip(" .!?")
+        if topic and len(topic.split()) <= 12 and not _LAST.fullmatch(topic):
+            return f"{topic} latest"
+    return text
+
+
+def needs_context(text):
+    return bool(_LAST.fullmatch(text) or _COMPARE.fullmatch(text) or (
+        _LEADERS.search(text) and not detect_sports_league(text) and not detect_sports_team(text)))
+
+
+def football_stat(query):
+    league = detect_sports_league(query)
+    if not league or league[1] != "soccer" or re.search(r"\b(?:ever|career|all.time|history|women|u\d\d|team goals)\b", query, re.I):
+        return ""
+    if _LEADERS.search(query) or (not detect_sports_team(query) and
+                                  re.search(r"\b(?:goals|assists)\b", query, re.I) and
+                                  re.search(r"\b(?:scored|player|how many|stats?|total)\b|'s ", query, re.I)):
+        return "assists" if re.search(r"\bassists?\b", query, re.I) else "goals"
+    return ""
+
+
+def source_type(query):
+    return next((kind for kind, cues in _SOURCE_TYPES if re.search(rf"\b(?:{cues})\b", query, re.I)), "")
+
+
+def profile(query, entity, intent, multiple):
+    league = detect_sports_league(query)
+    metric = football_stat(query) if intent == "sports" else ""
+    current = bool(_CURRENT.search(query) or intent in {"sports", "weather", "market", "news"})
+    task = ("comparison" if intent == "comparison" or re.search(r"\b(?:compare|differences? between)\b", query, re.I)
+            else "research" if multiple else "discovery" if re.search(r"\b(?:find|discover|best|recommend)\b", query, re.I)
+            else "explanation" if re.search(r"\b(?:explain|why|how does)\b", query, re.I) else "lookup")
+    domain = intent if intent in {"sports", "weather", "market"} else source_type(query) or intent
+    subjects = entities(query) if task == "comparison" and not re.search(r"\bcoverage\b", query, re.I) else ()
+    location = re.search(r"\b(?:near|in|around|to)\s+([\w .'-]{2,50})$", query, re.I) if domain in {"weather", "local", "product"} else None
+    place = entity if domain == "weather" else location[1] if location else ""
+    answer = "table" if task == "comparison" or re.search(r"\b(?:table|standings|list|top \d+)\b", query, re.I) else "briefing" if multiple else "direct"
+    topic = metric or ("schedule" if wants_fixture(query) else "standings" if league and re.search(
+        r"\b(?:standings?|table|position)\b", query, re.I) else "results" if intent == "sports" and re.search(
+        r"\b(?:last|latest|result)\b", query, re.I) else entity)
+    season, player = None, ""
+    variants = []
+    if metric:
+        now = datetime.now(timezone.utc)
+        year = re.search(r"\b((?:19|20)\d{2})(?:[/–-]\d{2,4})?\b", query)
+        season = int(year[1]) if year else now.year - int(now.month < 7 and league[2] != "usa.1")
+        if not year and re.search(r"\blast season\b", query, re.I):
+            season -= 1
+        if not _LEADERS.search(query):
+            name = re.sub(r"\b(?:how|many|much|goals?|assists?|has|have|did|does|by|for|in|scored?|this|the|season|"
+                          r"current|currently|last|what|are|is|player|stats?|so|far|total|make|get|record|la\s*liga|epl|ucl|\d+)\b|'s\b", " ", query, flags=re.I)
+            name = re.sub(re.escape(league[0]), " ", name, flags=re.I)
+            player = " ".join(name.strip(" ,./-?").split())[:75]
+        scope = f"{league[0]} {season}/{(season + 1) % 100:02d}"
+        variants = [f"{scope} {player or 'player'} {metric} statistics",
+                    f"{league[0]} official {metric} rankings {season}",
+                    f"{scope} " + ("golden boot standings" if metric == "goals" else "assist leaders")]
+    elif task == "comparison" and subjects:
+        detail = "specifications" if domain == "product" else "official documentation" if domain == "technical" else "performance"
+        variants = [f"{s} {detail}" for s in subjects] + [f"{' vs '.join(subjects)} independent benchmarks"]
+    elif domain == "technical":
+        variants = [f"{entity} official documentation", f"{entity} release notes" if current else f"{entity} examples"]
+    elif domain == "academic":
+        variants = [f"{entity} original research DOI", f"{entity} systematic review"]
+    elif domain == "product":
+        variants = [f"{entity} manufacturer specifications", f"{entity} retail price {place}".strip()]
+    elif domain in {"government", "business", "education", "entertainment", "historical", "local", "community"}:
+        source = {"government": "official publication", "business": "annual report",
+                  "education": "official course catalog", "entertainment": "official announcement",
+                  "historical": "archive", "local": "official visitor information", "community": "discussion"}[domain]
+        variants = [f"{entity} {source}", f"{entity} independent coverage"]
+    elif multiple:
+        variants = [f"{entity} primary sources", f"{entity} independent analysis"]
+    elif current:
+        variants = [f"{entity} latest update"]
+    return QueryProfile(task, domain, topic, subjects or ((entity,) if entity else ()), current, place, answer,
+                        metric, season, player, tuple(dict.fromkeys(q for q in variants if entity and len(q) <= 230)))

@@ -13,7 +13,7 @@ import time
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -21,14 +21,11 @@ from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
+from protego import Protego
 
 logger = logging.getLogger(__name__)
 
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
+_USER_AGENT = "TardBot/1.0"
 _ACCEPT_HEADER = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,"
     "text/markdown;q=0.8,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.2"
@@ -437,6 +434,7 @@ _FX_NAME_MAP = {
     "yen": "JPY",
 }
 _FOOTBALL_CLUBS = (
+    (re.compile(r"\b(?:rcd\s+)?espanyol\b", re.I), "Espanyol", "soccer", "esp.1"),
     (re.compile(r"\b(?:fc\s+)?(?:barcelona|bar[cç]a)\b", re.I), "Barcelona", "soccer", "esp.1"),
     (re.compile(r"\breal\s+madrid\b", re.I), "Real Madrid", "soccer", "esp.1"),
     (re.compile(r"\batl[eé]tico\s+madrid\b", re.I), "Atletico Madrid", "soccer", "esp.1"),
@@ -472,10 +470,62 @@ _MARKET_PRICE_HINT = re.compile(
 def detect_sports_team(query: str) -> tuple[str, str, str] | None:
     """Return (team_name, sport, league_code) for known clubs."""
     q = query or ""
-    for pattern, name, sport, code in _FOOTBALL_CLUBS:
-        if pattern.search(q):
-            return name, sport, code
-    return None
+    matches = [(match.start(), name, sport, code) for pattern, name, sport, code in _FOOTBALL_CLUBS
+               if (match := pattern.search(q))]
+    return min(matches)[1:] if matches else None
+
+
+RECORD_WIN = re.compile(
+    r"\b(?:biggest|largest|record|greatest|widest|highest|heaviest)\s+"
+    r"(?:(?:ever|winning|margin|score|goal|league)\s+){0,2}(?:win(?:s)?|victor(?:y|ies)|defeat|margin|scoreline)\b", re.I,
+)
+
+
+def record_teams(query):
+    if not RECORD_WIN.search(query or ""):
+        return ()
+    matches = sorted((match.start(), name) for pattern, name, _, _ in _FOOTBALL_CLUBS
+                     if (match := pattern.search(query)))
+    return tuple(name for _, name in matches)
+
+
+def record_passage(text, teams):
+    """Require a record claim and a score near both clubs, not just an old result."""
+    for match in RECORD_WIN.finditer(text):
+        passage = text[max(0, match.start() - 320):match.end() + 300]
+        if (re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b", passage)
+                and all(pattern.search(passage) for pattern, name, _, _ in _FOOTBALL_CLUBS if name in teams)):
+            return passage
+    return ""
+
+
+async def fetch_club_records(client, query, deadline):
+    teams = record_teams(query)
+    remaining = deadline - asyncio.get_running_loop().time()
+    if not teams or remaining <= 0.4 or other_squad(query):
+        return []
+    titles = {
+        "Barcelona": "FC Barcelona", "Espanyol": "RCD Espanyol", "Real Madrid": "Real Madrid CF",
+        "Atletico Madrid": "Atlético Madrid", "Bayern Munich": "FC Bayern Munich",
+        "Dortmund": "Borussia Dortmund", "Internazionale": "Inter Milan",
+        "Paris Saint-Germain": "Paris Saint-Germain FC", "AC Milan": "AC Milan",
+    }
+    title = titles.get(teams[0], teams[0] + " FC")
+    url = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
+    body = await _safe_get_text(client, url, None, min(remaining, 5))
+    if not body:
+        return []
+
+    def extract():
+        for paragraph in re.findall(r"<p\b[^>]*>(.*?)</p>", body, re.S | re.I):
+            plain = _clean_ws(unescape(re.sub(r"<[^>]+>", "", paragraph)))
+            passage = record_passage(plain, teams)
+            if passage:
+                return [FallbackHit(title=title + " match records", url=url,
+                                    content=passage, source="club_history")]
+        return []
+
+    return await asyncio.to_thread(extract)
 
 
 def wants_fixture(query: str) -> bool:
@@ -807,7 +857,7 @@ _DNS_CACHE = _TTLCache(max_entries=256, ttl_seconds=_DNS_CACHE_TTL_SECONDS)
 
 
 async def _resolves_to_public_ip(url: str) -> bool:
-    if not is_safe_public_url(url):
+    if not is_safe_public_url(url, allow_pdf=True):
         return False
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
@@ -1509,14 +1559,16 @@ def _normalize_extracted_links(
     limit: int = 60,
 ) -> tuple[tuple[str, str], ...]:
     """Filter, resolve, and deduplicate discovered outbound/internal links."""
-    base_norm = base_url.split("#", 1)[0].rstrip("/")
+    from services.planner import canonicalize_url
+    base_norm = canonicalize_url(base_url)
     in_main = [item for item in raw_links if item[0]]
     source = in_main if len(in_main) >= 3 else raw_links
     out: list[tuple[str, str]] = []
     seen: set[str] = {base_norm}
     for _, href, anchor in source:
         clean_anchor = _clean_ws(anchor)[:120]
-        if len(clean_anchor) < 4 or _GENERIC_ANCHOR.match(clean_anchor):
+        if len(clean_anchor) < 4 or (_GENERIC_ANCHOR.match(clean_anchor) and not
+                                    re.fullmatch(r"next(?: page)?\s*[>›»]?|page \d+", clean_anchor, re.I)):
             continue
         try:
             abs_url = urljoin(base_url, href).split("#", 1)[0].strip()
@@ -1527,8 +1579,8 @@ def _normalize_extracted_links(
         parsed = urlsplit(abs_url)
         if _SKIP_LINK_PATH.search(parsed.path):
             continue
-        norm = f"{parsed.scheme}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
-        if norm in seen:
+        norm = canonicalize_url(abs_url)
+        if not norm or norm in seen:
             continue
         seen.add(norm)
         out.append((abs_url, clean_anchor))
@@ -1650,7 +1702,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
     if parser.canonical_url:
         try:
             cand = urljoin(url, parser.canonical_url).split("#", 1)[0].strip()
-            if is_safe_public_url(cand):
+            if is_safe_public_url(cand) and urlsplit(cand).hostname == urlsplit(url).hostname:
                 canonical = cand
         except ValueError:
             pass
@@ -1734,6 +1786,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 description=desc,
                 published_at=pub,
                 text=text,
+                source_adapter="json",
                 sections=sections,
                 facts=_extract_facts_from_text(text),
                 word_count=wc,
@@ -1781,6 +1834,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 return CrawledPage(
                     url=url,
                     title=feed_title,
+                    source_adapter="xml",
                     published_at=pub,
                     text=full_text,
                     sections=tuple(sections),
@@ -1788,6 +1842,12 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                     word_count=wc,
                     quality_score=min(3.0, wc / 160.0),
                 )
+            if not items and root.tag.split("}")[-1] not in {"rss", "feed"}:
+                text = "\n".join(f"{elem.tag.split('}')[-1]}: {_clean_ws(elem.text)}"
+                                 for elem in root.iter() if elem.text and elem.text.strip())[:9000]
+                if text:
+                    return CrawledPage(url=url, text=text, word_count=len(text.split()),
+                                       sections=(PageSection("", text),), source_adapter="xml")
 
     if ("markdown" in ctype or url.lower().endswith((".md", ".rst"))) and not re.search(r"<\s*html\b", sample, re.I):
         text = re.sub(r"\n{3,}", "\n\n", raw_text.strip())[:9000]
@@ -2314,7 +2374,8 @@ class WebCrawler:
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
         self._cache = _TTLCache()
-        self._last_document_status: dict[str, DocumentResult] = {}
+        self._robots = _TTLCache(max_entries=256, ttl_seconds=900)
+        self._robots_locks = [asyncio.Lock() for _ in range(32)]
         self._owns_client = http_client is None
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
@@ -2341,6 +2402,87 @@ class WebCrawler:
     async def close(self):
         if self._owns_client:
             await self.http_client.aclose()
+
+    async def permitted(self, url, timeout):
+        """Check the origin on every hop. Cache only its robots policy."""
+        parsed = urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        if not is_safe_public_url(origin):
+            return False
+        if self.verify_dns and not await _resolves_to_public_ip(origin):
+            return False
+        async with self._robots_locks[hash(origin) % len(self._robots_locks)]:
+            rules = self._robots.get(origin)
+            if rules is None:
+                try:
+                    rules = await asyncio.wait_for(self._read_policy(origin), min(3, timeout))
+                except httpx.TimeoutException:
+                    raise
+                except httpx.RequestError:
+                    raise
+                self._robots.set(origin, rules, ttl_seconds=30 if rules is False else 900)
+        return rules if isinstance(rules, bool) else rules.can_fetch(url, "TardBot")
+
+    async def _read_policy(self, origin):
+        current = origin + "/robots.txt"
+        visited = set()
+        for _ in range(_MAX_REDIRECTS + 1):
+            if current in visited or not is_safe_public_url(current):
+                return False
+            visited.add(current)
+            async with self.http_client.stream(
+                "GET", current, follow_redirects=False,
+                headers={"User-Agent": _USER_AGENT, "Accept": "text/plain"}, timeout=3,
+            ) as response:
+                if response.is_redirect and response.headers.get("location"):
+                    target = urljoin(current, response.headers["location"])
+                    if (urlsplit(target).hostname != urlsplit(origin).hostname
+                            or urlsplit(target).port != urlsplit(origin).port
+                            or (current.startswith("https:") and not target.startswith("https:"))):
+                        return False
+                    current = target
+                    continue
+                if response.status_code in {404, 410}:
+                    return True
+                if response.status_code != 200:
+                    return False
+                data = await self._read_bounded_bytes(response)
+                if len(data) >= self.max_bytes:
+                    return False
+                return await asyncio.to_thread(Protego.parse, data.decode("utf-8-sig", "replace"))
+        return False
+
+    async def video_bytes(self, url, limit):
+        """Read a single HTTPS video into request-local memory, never into the page cache."""
+        seen = set()
+        async with self._semaphore:
+            for _ in range(_MAX_REDIRECTS + 1):
+                parsed = urlsplit(url)
+                origin = f"{parsed.scheme}://{parsed.netloc}"
+                if (parsed.scheme != "https" or parsed.port not in {None, 443}
+                        or not is_safe_public_url(origin) or url in seen
+                        or _LOGIN_REDIRECT_PATH.search(parsed.path)
+                        or not await self.permitted(url, self.timeout_seconds)):
+                    raise ValueError("restricted")
+                seen.add(url)
+                async with self._host_semaphore(parsed.hostname):
+                    async with self.http_client.stream("GET", url, follow_redirects=False,
+                                                       headers={"Accept": "video/*"}) as response:
+                        if response.is_redirect and response.headers.get("location"):
+                            url = urljoin(url, response.headers["location"])
+                            continue
+                        if response.status_code != 200:
+                            raise ValueError("unavailable")
+                        mime = response.headers.get("content-type", "").split(";")[0].lower()
+                        if mime not in {"video/mp4", "video/webm", "video/quicktime", "video/x-matroska", "video/x-msvideo"}:
+                            raise ValueError("unsupported")
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(65536):
+                            if len(data) + len(chunk) > limit:
+                                raise ValueError("too_large")
+                            data.extend(chunk)
+                        return bytes(data), mime.split("/")[1]
+        raise ValueError("redirect")
 
     async def _read_bounded_bytes(self, response: httpx.Response) -> bytes:
         chunks = []
@@ -2670,10 +2812,37 @@ class WebCrawler:
 
         return None
 
+    async def read_page(self, url, deadline=None, *, allow_pdf=False, cache=False):
+        state = {}
+        loop = asyncio.get_running_loop()
+        deadline = deadline or loop.time() + self.timeout_seconds
+        started = loop.time()
+        page = None
+        try:
+            page = await asyncio.wait_for(self._fetch_page(url, deadline, allow_pdf, cache, state),
+                                          max(0, deadline - loop.time()))
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            state["status"] = "timeout"
+        except (ValueError, UnicodeError, httpx.HTTPError):
+            state["status"] = "transient_error"
+        status = ("partial" if state.get("truncated") else "full") if page else state.get("status", "inaccessible")
+        logger.info("Page read (status=%s, elapsed_ms=%.1f, extraction_ms=%.1f).",
+                    status, (loop.time() - started) * 1000, state.get("extraction_ms", 0.0))
+        return page, state.get("pdf") or DocumentResult(
+            requested_url=url, final_url=page.url if page else url, status=status,
+            coverage=status if page else "none", reader="crawler", truncated=bool(state.get("truncated")),
+            failure_reason="" if page else status,
+        )
+
     async def fetch_page(self, url: str, deadline: float | None = None, *, allow_pdf: bool = False) -> CrawledPage | None:
+        page, _ = await self.read_page(url, deadline, allow_pdf=allow_pdf, cache=not allow_pdf)
+        return page
+
+    async def _fetch_page(self, url, deadline, allow_pdf, cache, state):
         if not is_safe_public_url(url, allow_pdf=allow_pdf):
+            state["status"] = "restricted"
             return None
-        cached = self._cache.get(url)
+        cached = self._cache.get(url) if cache else None
         if cached is not None:
             return cached
 
@@ -2682,16 +2851,22 @@ class WebCrawler:
             accept_override = None
             retried_transient = False
             best_thin: CrawledPage | None = None
+            visited = set()
             for _ in range(_MAX_REDIRECTS + 1):
                 if deadline is not None:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0.25:
-                        break
+                        state["status"] = "timeout"
+                        return None
                     req_timeout = min(self.timeout_seconds, remaining)
                 else:
                     req_timeout = self.timeout_seconds
 
-                if self.verify_dns and not await _resolves_to_public_ip(current_url):
+                if current_url in visited:
+                    state["status"] = "redirect"
+                    return None
+                if not await self.permitted(current_url, req_timeout):
+                    state["status"] = "restricted"
                     return None
 
                 host = (urlsplit(current_url).hostname or "").lower()
@@ -2704,15 +2879,18 @@ class WebCrawler:
                                 current_url,
                                 timeout=req_timeout,
                                 headers=extra_headers,
+                                follow_redirects=False,
                             ) as response:
                                 if 300 <= response.status_code < 400:
                                     location = response.headers.get("location")
+                                    visited.add(current_url)
                                     if not location:
-                                        break
-                                    next_url = urljoin(current_url, location)
-                                    if not is_safe_public_url(next_url):
+                                        state["status"] = "redirect"
                                         return None
-                                    if _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path):
+                                    next_url = urljoin(current_url, location)
+                                    if (not is_safe_public_url(next_url, allow_pdf=allow_pdf)
+                                            or _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path)):
+                                        state["status"] = "restricted"
                                         return None
                                     current_url = next_url
                                     accept_override = None
@@ -2721,14 +2899,31 @@ class WebCrawler:
                                     accept_override = "*/*"
                                     continue
                                 if response.status_code >= 400:
+                                    code = response.status_code
+                                    if code in (401, 403, 407, 451):
+                                        state["status"] = "restricted"
+                                        return None
+                                    if code in (408, 429, 500, 502, 503, 504) and not retried_transient:
+                                        value = response.headers.get("retry-after")
+                                        delay = 0.2 if not value else float(value) if value.isdecimal() else None
+                                        if delay is not None and delay < min(2, req_timeout / 2):
+                                            retried_transient = True
+                                            await asyncio.sleep(delay)
+                                            continue
+                                    if code == 429:
+                                        state["status"] = "rate_limited"
+                                        return None
+                                    state["status"] = "not_found" if code in (404, 410) else "transient_error"
                                     break
                                 ctype = (response.headers.get("content-type") or "").lower()
                                 raw_bytes = await self._read_bounded_bytes(response)
+                                state["truncated"] = len(raw_bytes) >= self.max_bytes
                                 if not raw_bytes:
+                                    state["status"] = "empty_content"
                                     break
                                 if "application/pdf" in ctype or raw_bytes.lstrip().startswith(b"%PDF-"):
-                                    pdf_doc = extract_pdf_document(raw_bytes, current_url)
-                                    self._last_document_status[url] = pdf_doc
+                                    pdf_doc = await asyncio.to_thread(extract_pdf_document, raw_bytes, current_url)
+                                    state["pdf"] = pdf_doc
                                     if pdf_doc.body:
                                         pdf_page = CrawledPage(
                                             url=current_url,
@@ -2739,7 +2934,6 @@ class WebCrawler:
                                             quality_score=min(3.0, len(pdf_doc.body.split()) / 150.0),
                                             source_adapter="pdf",
                                         )
-                                        self._cache.set(url, pdf_page)
                                         return pdf_page
                                     return None
                                 allowed_ctype = (not ctype) or any(a in ctype for a in _ALLOWED_CONTENT_TYPES)
@@ -2747,8 +2941,10 @@ class WebCrawler:
                                     if "octet-stream" in ctype and _looks_like_text(raw_bytes):
                                         ctype = "text/plain"
                                     else:
+                                        state["status"] = "unsupported_content"
                                         return None
                                 if not ctype and not _looks_like_text(raw_bytes):
+                                    state["status"] = "unsupported_content"
                                     return None
                                 header_enc = None
                                 m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ctype, re.IGNORECASE)
@@ -2757,36 +2953,50 @@ class WebCrawler:
                                 elif response.encoding and response.encoding.lower() != "iso-8859-1":
                                     header_enc = response.encoding
                                 body = _decode_bytes(raw_bytes, header_enc)
-                                page = extract_page_content(body, current_url, ctype)
+                                started = time.perf_counter()
+                                page = await asyncio.to_thread(extract_page_content, body, current_url, ctype)
+                                state["extraction_ms"] = (time.perf_counter() - started) * 1000
                                 # Follow safe HTML <meta http-equiv="refresh"> redirects.
                                 if page.meta_refresh and page.word_count < 40 and not page.blocked:
                                     next_url = page.meta_refresh
                                     if is_safe_public_url(next_url) and not _LOGIN_REDIRECT_PATH.search(urlsplit(next_url).path):
                                         if next_url != current_url:
+                                            visited.add(current_url)
                                             current_url = next_url
                                             continue
                                 if page.blocked:
-                                    break
-                                if page.word_count < 40 and not page.tables and not page.faqs:
+                                    state["status"] = "restricted"
+                                    return None
+                                if (page.word_count < 40 and not page.tables and not page.faqs
+                                        and not (page.text and page.source_adapter in {"json", "xml"})):
                                     best_thin = page
+                                    state["status"] = "extraction_failed"
                                     break
-                                self._cache.set(url, page)
+                                if cache:
+                                    self._cache.set(url, page)
                                 return page
                 except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError):
+                    state["status"] = "transient_error"
                     if not retried_transient:
                         retried_transient = True
                         continue
                     break
-                except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    state["status"] = "timeout"
+                    break
+                except httpx.RequestError:
+                    state["status"] = "transient_error"
                     break
                 except Exception as error:
+                    state["status"] = "extraction_failed"
                     logger.debug("Crawl skipped (%s).", type(error).__name__)
                     break
 
-            # Direct HTML failed, was blocked, or returned a thin JS shell: try official API adapter.
+            # Recover thin documents through a structured adapter, never bypass access denials.
             api_page = await self._fetch_via_official_api(url, deadline)
             if api_page is not None:
-                self._cache.set(url, api_page)
+                if cache:
+                    self._cache.set(url, api_page)
                 return api_page
             # Optional isolated JS renderer hook for empty JS shells when explicitly enabled.
             if (
@@ -2798,14 +3008,16 @@ class WebCrawler:
                 try:
                     rendered_html = await self.js_renderer(current_url, deadline)
                     if isinstance(rendered_html, str) and rendered_html.strip():
-                        js_page = extract_page_content(rendered_html, current_url, "text/html")
-                        if not js_page.blocked and (js_page.word_count >= 40 or js_page.tables or js_page.faqs):
-                            self._cache.set(url, js_page)
+                        js_page = await asyncio.to_thread(extract_page_content, rendered_html, current_url, "text/html")
+                        if not js_page.blocked and (js_page.word_count >= 15 or js_page.tables or js_page.faqs):
+                            if cache:
+                                self._cache.set(url, js_page)
                             return js_page
                 except Exception as error:
                     logger.debug("Optional JS renderer skipped (%s).", type(error).__name__)
             if best_thin is not None and best_thin.word_count >= 15:
-                self._cache.set(url, best_thin)
+                if cache:
+                    self._cache.set(url, best_thin)
                 return best_thin
             return None
 
@@ -2817,16 +3029,16 @@ class WebCrawler:
         max_pages: int = 6,
         min_ready: int = 3,
         straggler_grace_seconds: float = 1.5,
+        failures=None,
+        cache=True,
     ) -> dict[str, CrawledPage]:
+        from services.planner import canonicalize_url
         unique_urls = []
         seen = set()
         for url in urls:
             if not url or not is_safe_public_url(url):
                 continue
-            parsed = urlsplit(url)
-            canon = f"{parsed.scheme}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
-            if parsed.query:
-                canon += f"?{parsed.query}"
+            canon = canonicalize_url(url)
             if canon in seen:
                 continue
             seen.add(canon)
@@ -2837,7 +3049,7 @@ class WebCrawler:
             return {}
         target_ready = min(max(1, min_ready), len(unique_urls))
         task_to_url = {
-            asyncio.create_task(self.fetch_page(u, deadline=deadline)): u
+            asyncio.create_task(self.read_page(u, deadline, cache=cache)): u
             for u in unique_urls
         }
         pending = set(task_to_url)
@@ -2865,8 +3077,13 @@ class WebCrawler:
                 for task in done:
                     url = task_to_url[task]
                     try:
-                        res = task.result()
-                    except Exception:
+                        res, report = task.result()
+                        if failures is not None and res is None:
+                            failures[url] = report.status
+                    except Exception as error:
+                        logger.warning("Page task failed (%s).", type(error).__name__)
+                        if failures is not None:
+                            failures[url] = "extraction_failed"
                         continue
                     if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs):
                         pages[url] = res
@@ -2876,6 +3093,8 @@ class WebCrawler:
                         grace_deadline = min(grace_deadline, deadline)
         finally:
             for task in pending:
+                if failures is not None:
+                    failures[task_to_url[task]] = "timeout"
                 if not task.done():
                     task.cancel()
             if pending:
@@ -3286,7 +3505,7 @@ def _parse_espn_standings_html(html: str, label: str, url: str) -> FallbackHit |
     ]
     summary_lines = []
     pair_count = min(len(left_rows), len(right_rows))
-    for r_idx in range(1, min(pair_count, 21)):
+    for r_idx in range(1, min(pair_count, 65)):
         raw_team = left_rows[r_idx][0] if left_rows[r_idx] else ""
         # Format like "1 BAR Barcelona" -> pos="1", team="Barcelona"
         m = re.match(r"^(\d{1,2})\s+[A-Z]{2,4}\s+(.+)$", raw_team)
@@ -3317,7 +3536,7 @@ def _parse_espn_standings_html(html: str, label: str, url: str) -> FallbackHit |
         content=content[:2800],
         source="espn_standings",
         published_at=datetime.now(timezone.utc),
-        extra_tables=(table_md[:2400],),
+        extra_tables=(table_md[:6000],),
     )
 
 
@@ -3382,7 +3601,7 @@ def _parse_espn_standings_json(data: dict, label: str, url: str) -> FallbackHit 
         "| --- | --- | " + " | ".join("---" for _ in cols) + " |",
     ]
     summary_lines = []
-    for idx, entry in enumerate(entries[:20], 1):
+    for idx, entry in enumerate(entries[:64], 1):
         team_obj = entry.get("team") or {}
         team_name = _clean_ws(str(team_obj.get("displayName") or team_obj.get("shortDisplayName") or team_obj.get("name") or ""))
         if not team_name:
@@ -3413,7 +3632,7 @@ def _parse_espn_standings_json(data: dict, label: str, url: str) -> FallbackHit 
         content=content[:3200],
         source="espn_standings",
         published_at=datetime.now(timezone.utc),
-        extra_tables=(table_md[:2800],),
+        extra_tables=(table_md[:6000],),
     )
 
 
@@ -3613,7 +3832,8 @@ async def fetch_sports_team_fallback(
     fixtures = wants_fixture(query)
     league = detect_sports_league(query)
     schedule_code = code
-    if fixtures:
+    results_only = bool(not fixtures and re.search(r"\b(?:latest|last|recent|result|results|finished)\b", query, re.I))
+    if fixtures or results_only:
         # Resolve the club in its domestic league, then fetch the requested
         # competition or all competitions (a cup tie can precede a league game).
         schedule_code = league[2] if league and league[1] == sport else "all"
@@ -3625,7 +3845,7 @@ async def fetch_sports_team_fallback(
         data = await _safe_get_json(
             client,
             f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{schedule_code}/teams/{team_id}/schedule",
-            {"fixture": "true"},
+            {"fixture": "true"} if fixtures else None,
             timeout=min(4.5, rem),
         )
         events = (data or {}).get("events") if isinstance(data, dict) else None
@@ -3649,10 +3869,13 @@ async def fetch_sports_team_fallback(
             if not isinstance(event_league, dict):
                 continue
             league_name = _clean_ws(str(event_league.get("name") or ""))
+            if results_only and (not completed or not ev_date or ev_date > now):
+                continue
             if fixtures:
                 if (completed or not ev_date or ev_date <= now or status_obj.get("state") == "in"
                         or re.search(r"cancel|postpon|suspend|abandon", str(status_obj), re.I)):
                     continue
+            if fixtures or results_only:
                 event_code = str(event_league.get("slug") or "").lower()
                 if league and ((event_code and event_code != league[2])
                                or (league_name and not event_code and detect_sports_league(league_name) != league)):
@@ -3661,7 +3884,9 @@ async def fetch_sports_team_fallback(
             venue = _clean_ws(str(venue_obj.get("fullName") or "")) if isinstance(venue_obj, dict) else ""
             score_note = ""
             competitors = comp.get("competitors") or []
-            if fixtures and isinstance(competitors, list):
+            if not isinstance(competitors, list):
+                continue
+            if fixtures or results_only:
                 ids = {str(c["team"]["id"]) for c in competitors if isinstance(c, dict)
                        and isinstance(c.get("team"), dict) and c["team"].get("id")}
                 if ids and team_id not in ids:
@@ -3671,14 +3896,16 @@ async def fetch_sports_team_fallback(
             if completed and len(competitors) == 2:
                 parts = []
                 for c in competitors:
-                    if isinstance(c, dict):
+                    if isinstance(c, dict) and isinstance(c.get("team"), dict):
                         cname = _clean_ws(str((c.get("team") or {}).get("shortDisplayName") or (c.get("team") or {}).get("displayName") or ""))
-                        sc = (c.get("score") or {})
+                        sc = c.get("score")
                         sc_val = sc.get("displayValue") if isinstance(sc, dict) else sc
-                        if cname and sc_val is not None:
+                        if cname and re.fullmatch(r"\d{1,3}", str(sc_val)):
                             parts.append(f"{cname} {sc_val}")
-                if parts:
+                if len(parts) == 2:
                     score_note = " | ".join(parts)
+            if results_only and not score_note:
+                continue
             row = (ev_date, name, league_name, venue, score_note, ev.get("timeValid") is not False)
             if completed:
                 recent.append(row)
@@ -3709,8 +3936,8 @@ async def fetch_sports_team_fallback(
                 lines.append(f"- {ds}: {label_txt}" + (f" [{league_name}]" if league_name else ""))
         if lines:
             out.append(FallbackHit(
-                title=f"{display_name} Fixtures & Schedule (Football)"[:240],
-                url=f"https://www.espn.com/{sport}/team/fixtures/_/id/{team_id}",
+                title=f"{display_name} Results" if results_only else f"{display_name} Fixtures & Schedule (Football)"[:240],
+                url=f"https://www.espn.com/{sport}/team/{'results' if results_only else 'fixtures'}/_/id/{team_id}",
                 content="\n".join(lines)[:2800],
                 source="espn_schedule",
                 published_at=now,
@@ -4683,6 +4910,12 @@ async def fetch_package_fallback(
                 source="pypi_api",
                 published_at=datetime.now(timezone.utc),
             ))
+            links = info.get("project_urls")
+            if isinstance(links, dict):
+                docs = next((href for key, href in links.items()
+                             if key.casefold() in {"documentation", "docs"} and is_safe_public_url(href)), "")
+                if docs:
+                    hits.append(FallbackHit(f"{name} documentation", docs, summary or name, "package_docs"))
         elif kind == "npm" and data.get("version"):
             name = str(data.get("name") or pkg)
             ver = str(data.get("version") or "")
@@ -5254,6 +5487,9 @@ async def run_fallback_providers(
         tasks.append(fetch_bing_news_rss_fallback(client, mkt_q, deadline, limit=6))
         tasks.append(fetch_google_news_rss_fallback(client, mkt_q, deadline, section=mkt_sec if mkt_sec in {"crypto", "business"} else "business", limit=6))
         tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=mkt_sec if mkt_sec in {"crypto", "business"} else "business", limit=5))
+    elif record_teams(query):
+        tasks.append(fetch_club_records(client, query, deadline))
+        tasks.append(fetch_wikipedia_fallback(client, " ".join(record_teams(query)) + " rivalry", deadline))
     elif team_info is not None and (intent == "sports" or categories == "news" or wants_fixtures_or_scores or wants_standings):
         team_name = team_info[0]
         tasks.append(fetch_sports_team_fallback(client, query, deadline))

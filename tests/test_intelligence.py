@@ -1,0 +1,380 @@
+"""Run the actual readers against deterministic HTTP fixtures. No provider keys required."""
+import asyncio
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from services.crawler import DocumentResult, WebCrawler
+from services.formatting import format_answer
+from services.messaging import is_valid_rich_html
+from services.planner import plan_request
+from services.research import plan_research_angles
+from services.search import (SearchClient, SearchOutcome, SearchResult, WebLookup, _merge_results,
+                             _shared_figures, build_search_request)
+from services.understanding import publisher
+
+
+def html(body, title="Report"):
+    return httpx.Response(200, text=f"<html><title>{title}</title><main>{body}</main></html>",
+                          headers={"Content-Type": "text/html"})
+
+
+def article(fact, title="Report"):
+    return html(f"<p>{fact} The full report supplies further details about the measurements, context, and method "
+                "used during the study. The rest of the analysis is included here as supporting information.</p>", title)
+
+
+def table(*rows):
+    return "<table>" + "".join("<tr>" + "".join(f"<td>{v}</td>" for v in r) + "</tr>" for r in rows) + "</table>"
+
+
+def history(text):
+    return [{"role": "user", "content": text}]
+
+
+class Retrieval(unittest.IsolatedAsyncioTestCase):
+    def client(self, handler, **options):
+        self.urls = []
+        async def read(request):
+            self.urls.append(str(request.url))
+            if request.url.path == "/robots.txt":
+                return httpx.Response(404)
+            return handler(request)
+        http = httpx.AsyncClient(transport=httpx.MockTransport(read))
+        crawler = WebCrawler(http_client=http, verify_dns=False)
+        client = SearchClient(http_client=http, base_url="https://rasp.example", crawler=crawler,
+                              deadline_seconds=8, enable_direct_crawl=True, enable_fallbacks=True, **options)
+        self.addAsyncCleanup(client.close)
+        return client
+
+    async def answer(self, client, request):
+        messages = [{"role": "system", "content": "Use evidence."}, {"role": "user", "content": request.query}]
+        lookup = WebLookup(client, request, None)
+        answer = await lookup.prefetch(messages)
+        return lookup, answer, messages[-1]["content"]
+
+    def test_resolution_and_scope(self):
+        for text in ("Who scored the most?", "Who has scored the most goals individually?"):
+            plan = plan_request(SimpleNamespace(), text, prior_messages=history("Barcelona position in LaLiga"))
+            info = plan.search_request.understanding
+            self.assertEqual((info.metric, info.entities), ("goals", ("La Liga",)))
+            angles = plan_research_angles(plan.search_request)
+            self.assertGreaterEqual(len({a.query for a in angles}), 3)
+            self.assertFalse({"scoreboard", "standings"} & {a.kind for a in angles})
+        cases = (("LaLiga standings", "What's the latest?", "La Liga"),
+                 ("Compare React vs Vue", "Compare their performance.", "React"),
+                 ("La Liga standings", "How many goals has Raphinha scored?", "La Liga"),
+                 ("EPL standings", "Who scored the most?", "Premier League"))
+        for prior, question, entity in cases:
+            request = build_search_request(question, history(prior))
+            self.assertIn(entity, request.understanding.entities)
+        for prior in ("my password is 12345678", "Read https://private.example", "Native Telegram reply:\nLaLiga"):
+            self.assertIsNone(build_search_request("Compare their performance.", history(prior)))
+        self.assertEqual(build_search_request("LaLiga top scorres").understanding.metric, "goals")
+        chain = history("Barcelona's position in LaLiga") + history("Who scored the most?")
+        self.assertEqual(build_search_request("What's the latest?", chain).understanding.metric, "goals")
+        self.assertEqual(publisher("https://a.news.site.co.uk/1"), publisher("https://b.site.co.uk/2"))
+        self.assertNotEqual(publisher("https://a.co.uk"), publisher("https://b.co.uk"))
+
+    async def test_goals_followup_named_player_conflict_and_wrong_season(self):
+        for question, goals, offset in [
+            ("Who has scored the most goals individually?", 15, 0),
+            ("Who is currently the LaLiga top scorer?", 15, 0),
+            ("How many goals has Raphinha scored?", 15, 0),
+            ("La Liga top scorer", 18, 0), ("La Liga top scorer", 15, -1),
+        ]:
+            req = build_search_request(question, history("Barcelona position in LaLiga"))
+            season = req.understanding.season
+            def get(r):
+                if r.url.host == "www.laliga.com":
+                    data = {"season": season, "statsData": {"player_rankings": [
+                        {"nickname": "Raphinha", "team": {"name": "Barcelona"},
+                         "stats": [{"name": "total_goals", "stat": 15}]}]}}
+                    payload = json.dumps({"props": {"pageProps": data}})
+                    return html(f'<script id="__NEXT_DATA__">{payload}</script>')
+                if r.url.host == "www.espn.com":
+                    return html(table(("RK", "Name", "Team", "P", "G"), (1, "Raphinha", "Barcelona", 17, goals)),
+                                f"Spanish LaLiga {season+offset} scoring")
+                if r.url.host == "rasp.example":
+                    return httpx.Response(200, json={"items": [
+                        {"title": "Goal jokes", "url": "https://dictionary.example/goal", "snippet": "Define a goal"}]})
+                return httpx.Response(404)
+            lookup, answer, evidence = await self.answer(self.client(get), req)
+            if goals == 15 and offset == 0:
+                self.assertIn("Raphinha", answer)
+                self.assertIn("15 goals", answer)
+                self.assertIn("laliga.com", answer)
+                self.assertIn("espn.com", answer)
+                self.assertTrue(is_valid_rich_html(format_answer(answer)))
+                self.assertEqual(len({publisher(r.url) for r in lookup.outcome.results}), 2)
+                self.assertFalse(any("rasp.example" in url for url in self.urls))
+            else:
+                self.assertIsNone(answer)
+                self.assertIn("Raphinha: 15", evidence)
+                self.assertEqual("Raphinha: 18" in evidence, goals == 18)
+                self.assertNotIn("jokes", evidence)
+                self.assertEqual(len(lookup.outcome.results), 1 if offset else 2)
+
+    async def test_completed_match_and_standings(self):
+        day = datetime.now(timezone.utc) - timedelta(days=2)
+        def get(r):
+            if r.url.host == "www.laliga.com":
+                return html(table(("DATE", "DATETIME", "MATCH", "COMPETITION"),
+                                  (day.strftime("%d.%m.%Y"), "20:00", "FC Barcelona3 - 0Valencia", "LaLiga")),
+                            "FC Barcelona Results")
+            if "standings" in r.url.path and "esp.1" in r.url.path:
+                return article('<a href="/soccer/team/_/id/83/barcelona">Barcelona</a>')
+            if "results" in r.url.path:
+                return html(table(("DATE", "MATCH", "RESULT", "COMPETITION", "", ""),
+                                  (day.strftime("%a, %b %d"), "Barcelona", "3 - 0", "Valencia", "FT", "LaLiga")),
+                            "Barcelona Results")
+            if r.url.host == "www.espn.com" and "eng.1" in r.url.path:
+                return html(table(("2026-27",), ("1 ARS Arsenal",), ("2 CHE Chelsea",)) +
+                            table(("GP", "W", "D", "L", "F", "A", "GD", "P"),
+                                  (3, 3, 0, 0, 6, 1, 5, 9), (3, 2, 1, 0, 4, 2, 2, 7)))
+            return httpx.Response(404)
+        client = self.client(get)
+        lookup, answer, _ = await self.answer(client, build_search_request("Barcelona's latest match result"))
+        self.assertIn("Barcelona 3, Valencia 0", answer)
+        self.assertEqual(len(lookup.outcome.results), 2)
+        for row in lookup.outcome.results:
+            self.assertIn(row.url, answer)
+        lookup, answer, _ = await self.answer(client, build_search_request("current Premier League standings"))
+        self.assertIn("| 1 | Arsenal | 3 | 9 |", answer)
+        self.assertIn("| 2 | Chelsea | 3 | 7 |", answer)
+        self.assertIn(lookup.outcome.results[0].url, answer)
+
+    async def test_research_quality_matrix(self):
+        # Synthetic facts for recognition, extraction and attribution, never live accuracy claims.
+        cases = [
+            ("Latest developments in Ukraine peace talks", "Ukraine peace talks", "The parties met in Vienna."),
+            ("What happened in the Osaka earthquake?", "Osaka earthquake", "Rail service resumed at noon."),
+            ("Compare coverage of the Geneva summit from BBC and AP", "Geneva summit", "Delegates signed a declaration."),
+            ("Explain Python 3.14 template strings", "Python 3.14 template strings", "Interpolation values stay separate."),
+            ("Compare FastAPI vs Litestar", "FastAPI and Litestar", "Both frameworks use ASGI."),
+            ("Retrieve the official Stripe API documentation", "Stripe API documentation", "The endpoint accepts POST."),
+            ("Investigate the scientific claim that zinc prevents colds", "Zinc prevents colds study", "The trial found no benefit."),
+            ("Find original research papers on perovskite cells", "Perovskite cells", "The sample reached 27% efficiency."),
+            ("Compare studies on solar power", "Solar power", "Output varied with the panel angle."),
+            ("Compare the specs of Pixel 9 and Pixel 10", "Pixel 9 and Pixel 10", "Both ship with OLED panels."),
+            ("Find current prices for Pixel 9", "Pixel 9", "The listed price is $499."),
+            ("What is the difference between Pixel 9 and Pixel 10?", "Pixel 9 and Pixel 10", "The processor changed."),
+            ("Compare their performance.", "React Vue performance", "The measured latency was 23 ms."),
+            ("What's the latest?", "Osaka earthquake", "Trains began running again."),
+        ]
+        for question, subject, fact in cases:
+            with self.subTest(question=question):
+                prior = "Compare React vs Vue" if "their" in question else "Osaka earthquake"
+                req = build_search_request(question, history(prior))
+                self.assertIsNotNone(req)
+                hosts = ("bbc.com", "apnews.com") if "Geneva" in subject else (
+                    ("docs.stripe.com", "guide.example") if "Stripe" in subject else ("journal.example", "agency.example"))
+                def get(r):
+                    host = r.url.host
+                    if host == "rasp.example":
+                        return httpx.Response(200, json={"items": [
+                            {"title": subject, "url": f"https://{name}/story", "snippet": f"{subject}. {lead}"}
+                            for name, lead in zip((*hosts, "junk.example"), (
+                                "New release and primary evidence.", "Independent field reports from the trial.",
+                                "Excellent details and analysis of the question."))]})
+                    if host == "junk.example":
+                        return article("Dictionary jokes and silly definitions. A vocabulary puzzle.")
+                    if host in hosts:
+                        lead = ("The research team published an updated analysis of" if host == hosts[0]
+                                else "An independent journalist looked at the original records on")
+                        if "papers" in question:
+                            lead = ("Abstract. This experimental study measured" if host == hosts[0]
+                                    else "Methods. A separate group independently characterized")
+                        return article(f"{lead} {subject}. {fact}", subject)
+                    return httpx.Response(404)
+                lookup, answer, prompt = await self.answer(self.client(get), req)
+                self.assertIsNone(answer)
+                results = lookup.outcome.results
+                self.assertEqual({publisher(r.url) for r in results}, {publisher("https://" + h) for h in hosts})
+                self.assertTrue(all(r.crawled and fact in r.content for r in results))
+                self.assertNotIn("Dictionary jokes", prompt)
+                self.assertGreaterEqual(prompt.count(fact), 2)
+                self.assertEqual(sum(url.endswith("/story") for url in self.urls), 3)
+                # Deterministic extractive model stand-in reads from the supplied evidence only.
+                claim = next(line for line in results[0].content.split(". ") if fact.rstrip(".") in line)
+                final = lookup.resolve(claim + " [1] [2] [77] https://invented.example")
+                self.assertIn(fact.rstrip("."), final)
+                for row in results:
+                    self.assertIn(row.url, final)
+                self.assertNotIn("invented.example", final)
+                self.assertTrue(is_valid_rich_html(format_answer(final)))
+
+    async def test_direct_pages_and_reddit_never_use_discovery(self):
+        for url, body in [
+            ("https://www.bbc.com/news/articles/public", "Officials reopened the bridge."),
+            ("https://github.com/example/project", "The repository includes a Python client."),
+            ("https://docs.example/api/reference", "A cursor selects the next page."),
+            ("https://www.reddit.com/r/python/comments/abc123/test/", "The author published benchmark data."),
+        ]:
+            with self.subTest(url=url):
+                reddit = SimpleNamespace(enabled=True, fetch_document=AsyncMock(return_value=DocumentResult(
+                    requested_url=url, final_url=url, reader="reddit_oauth", status="full", body=body, coverage="full")))
+                client = self.client(lambda r: article(body), reddit_client=reddit)
+                lookup, answer, prompt = await self.answer(client, build_search_request("Summarize " + url))
+                self.assertIsNone(answer)
+                self.assertIn(body, prompt)
+                self.assertEqual(len(lookup.outcome.results), 1)
+                self.assertTrue(lookup.outcome.results[0].crawled)
+                self.assertIn(url, lookup.resolve(body + " [1]"))
+                self.assertFalse(any("rasp.example" in u for u in self.urls))
+
+    async def test_direct_failure_types_and_policy(self):
+        for expected, response in (
+            ("restricted", httpx.Response(403)), ("not_found", httpx.Response(404)),
+            ("unsupported_content", httpx.Response(200, headers={"content-type": "image/png"}, content=b"\x89PNG\x00")),
+            ("empty_content", httpx.Response(200, content=b"")),
+            ("extraction_failed", html("<script>void 0</script>")),
+            ("rate_limited", httpx.Response(429, headers={"retry-after": "3600"})),
+            ("timeout", None),
+        ):
+            def handler(r):
+                if response is None:
+                    raise httpx.ReadTimeout("slow")
+                return response
+            lookup, answer, _ = await self.answer(self.client(handler), build_search_request("https://site.example/path"))
+            self.assertEqual(lookup.outcome.status, "direct_" + expected)
+            self.assertNotIn("live search", answer)
+            self.assertEqual(len(self.urls), 2)
+        calls = []
+        def blocked(r):
+            calls.append(r.url.path)
+            if r.url.path == "/robots.txt":
+                return httpx.Response(200, text="User-agent: *\nDisallow: /restricted/*")
+            return httpx.Response(302, headers={"Location": "/restricted/subpage"})
+        http = httpx.AsyncClient(transport=httpx.MockTransport(blocked))
+        self.addAsyncCleanup(http.aclose)
+        _, report = await WebCrawler(http_client=http, verify_dns=False).read_page("https://site.example/a")
+        self.assertEqual(report.status, "restricted")
+        self.assertEqual(calls, ["/robots.txt", "/a"])
+
+    async def test_cached_request_survives_first_waiter_cancellation(self):
+        client = self.client(lambda r: httpx.Response(404))
+        ready, resume = asyncio.Event(), asyncio.Event()
+        req = build_search_request("latest earthquake news")
+        async def fetch(*args):
+            ready.set()
+            await resume.wait()
+            return SearchOutcome("ok", (SearchResult("News", "https://site.example/", "Earthquake report."),), req.query)
+        with patch.object(client, "_search_public", side_effect=fetch) as worker:
+            task = asyncio.create_task(client.search(req))
+            await asyncio.wait_for(ready.wait(), 2)
+            other = asyncio.create_task(client.search(req))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            resume.set()
+            self.assertEqual(await other, await client.search(req))
+            worker.assert_awaited_once()
+            await asyncio.sleep(0)
+            self.assertFalse(client._inflight)
+
+    async def test_structured_documents_and_deeper_pagination(self):
+        def get(r):
+            if r.url.path == "/feed":
+                return httpx.Response(200, headers={"content-type": "application/rss+xml"},
+                                      text="<rss><channel><item><title>Headline</title><description>New trains</description></item></channel></rss>")
+            if r.url.path == "/xml":
+                return httpx.Response(200, headers={"content-type": "application/xml"}, text="<root><count>42</count></root>")
+            if r.url.path == "/json":
+                return httpx.Response(200, json={"temperature": 24})
+            if r.url.query:
+                return article("Second section contains the safety diagram.")
+            return article('First section. <a href="/guide/part?page=2">Next page</a>')
+        client = self.client(get)
+        for name, expected in (("json", "temperature"), ("xml", "count: 42"), ("feed", "New trains")):
+            _, answer, evidence = await self.answer(client, build_search_request("https://site.example/" + name))
+            self.assertIsNone(answer)
+            self.assertIn(expected, evidence)
+        lookup, _, prompt = await self.answer(client, build_search_request("Follow links https://site.example/guide/part"))
+        self.assertIn("safety diagram", prompt)
+        self.assertEqual(len(lookup.outcome.results), 2)
+
+    async def test_rendering_only_after_a_readable_shell_and_bounded_rate_recovery(self):
+        attempts = []
+        def get(r):
+            attempts.append((r.method, r.url.host))
+            if r.url.host == "renderer.example":
+                self.assertEqual(r.method, "POST")
+                self.assertNotIn("X-API-Key", r.headers)
+                return article("The dynamic document contains a train timetable.")
+            if len(attempts) == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            return html("<div>Loading</div>")
+        client = self.client(get)
+        client.crawler.js_renderer = client._render_page
+        with patch("services.search.SEARCH_RENDER_URL", "https://renderer.example/render"):
+            _, answer, evidence = await self.answer(client, build_search_request("https://site.example/dynamic"))
+        self.assertIsNone(answer)
+        self.assertIn("train timetable", evidence)
+        self.assertEqual(attempts, [("GET", "site.example"), ("GET", "site.example"), ("POST", "renderer.example")])
+
+    async def test_irrelevant_http_success_is_not_evidence(self):
+        def get(r):
+            if r.url.host == "rasp.example":
+                return httpx.Response(200, json={"items": [{
+                    "title": "Orion release notes", "snippet": "The Orion software release is available.",
+                    "url": "https://bad.example/news"}]})
+            if r.url.host == "bad.example":
+                return article("Fishing seasons in the North Atlantic.")
+            return httpx.Response(404)
+        lookup, answer, _ = await self.answer(self.client(get), build_search_request("Orion release notes"))
+        self.assertNotEqual(lookup.outcome.status, "ok")
+        self.assertFalse(lookup.outcome.results)
+        self.assertNotIn("Fishing", answer)
+
+    def test_syndication_is_not_corroboration(self):
+        text = "Independent editorial content repeated by syndicated sites. " * 5
+        items = [SearchResult(str(i), f"https://site{i}.example/article", text) for i in range(2)]
+        self.assertEqual(len(_merge_results(items, [])), 1)
+
+    def test_numbers_require_matching_context_and_distinct_opened_sites(self):
+        def record(i, site, text, coverage="full"):
+            return {"site": site, "source_id": str(i), "coverage": coverage, "excerpts": [text]}
+        row = "Orion battery capacity increased 12% this quarter."
+        docs = [record(1, 1, row), record(2, 1, row), record(3, 2, row, "snippet"),
+                record(4, 3, "Other companies lost 12% of profits.")]
+        self.assertEqual(_shared_figures(docs), [])
+        self.assertEqual(_shared_figures([docs[0], record(5, 4, "Orion battery capacity rose 12%.")]),
+                         [["12%", "1", "5"]])
+
+    async def test_only_presented_records_can_be_cited(self):
+        results = tuple(SearchResult("Report", f"https://site{i}.example/x", "Content", source_id=str(i))
+                        for i in range(1, 10))
+        client = SimpleNamespace(search=AsyncMock(return_value=SearchOutcome("ok", results, "update")))
+        lookup, _, _ = await self.answer(client, build_search_request("Latest news about Orion"))
+        final = lookup.resolve("First [1], unseen [9].")
+        self.assertIn(results[0].url, final)
+        self.assertNotIn(results[-1].url, final)
+
+    async def test_balance_frameworks_before_crawl_budget(self):
+        def get(r):
+            host = r.url.host
+            if host == "rasp.example":
+                return httpx.Response(200, json={"items": [
+                    {"title": "FastAPI vs Flask", "url": "https://wrong.example/page",
+                     "snippet": "FastAPI or Flask? Detailed comparison of Python software."},
+                    {"title": "FastAPI", "url": "https://fastapi.example/page",
+                     "snippet": "FastAPI Python API reference and configuration."},
+                    {"title": "Litestar", "url": "https://litestar.example/page",
+                     "snippet": "Litestar is a Python framework for developing web services."}]})
+            if host == "fastapi.example":
+                return article("FastAPI provides an interactive OpenAPI schema.")
+            if host == "litestar.example":
+                return article("Litestar supports layered configuration and ASGI middleware.")
+            return httpx.Response(404)
+        client = self.client(get, max_crawl_pages=2)
+        lookup, _, evidence = await self.answer(client, build_search_request("Compare FastAPI vs Litestar"))
+        self.assertIn("OpenAPI schema", evidence)
+        self.assertIn("layered configuration", evidence)
+        self.assertNotIn("Flask", evidence)
+        self.assertEqual({publisher(r.url) for r in lookup.outcome.results},
+                         {"litestar.example", "fastapi.example"})
