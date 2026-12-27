@@ -38,6 +38,7 @@ from services.events import GroupEventQueue
 from services.group_memory import GroupMemoryStore
 from services.messaging import stop_message_generation
 from services.search import create_search_client
+from services.slang import UrbanDictionary
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,7 @@ async def _initialize(application):
         )
     application.bot_data["model_client"] = create_client()
     application.bot_data["search_client"] = create_search_client()
+    application.bot_data["slang"] = UrbanDictionary()
     default_scope = BotCommandScopeDefault()
     menu = command_menu()
     try:
@@ -221,9 +223,10 @@ async def _shutdown(application):
         await request_queue.close()
     client = application.bot_data.pop("model_client", None)
     search_client = application.bot_data.pop("search_client", None)
+    slang = application.bot_data.pop("slang", None)
     await asyncio.gather(*[
         provider.close()
-        for provider in (client, search_client)
+        for provider in (client, search_client, slang)
         if provider is not None
     ])
 

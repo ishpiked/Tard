@@ -717,6 +717,59 @@ class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>Price: $5.42</b>", recovered)
         self.assertTrue(is_valid_rich_html(recovered))
 
+    def test_casual_slang_vocatives_do_not_hijack_news_roundup(self):
+        from services.crawler import condense_search_query
+        for text, expected_section in (
+            ("what's the news today gng", "world"),
+            ("what's the news today fam", "world"),
+            ("any tech news today bruh", "technology"),
+            ("today's headlines ngl", "world"),
+        ):
+            with self.subTest(text=text):
+                req = build_search_request(text)
+                self.assertIsNotNone(req)
+                self.assertEqual(req.categories, "news")
+                self.assertEqual(req.entity, "")
+                self.assertTrue(req.requires_multiple)
+                condensed = condense_search_query(
+                    req.query, req.entity, intent=req.intent, categories=req.categories,
+                )
+                self.assertNotIn("gng", condensed.lower())
+                self.assertNotIn("fam", condensed.lower())
+                self.assertNotIn("bruh", condensed.lower())
+                self.assertNotIn("ngl", condensed.lower())
+                angles = plan_research_angles(req, max_angles=8, include_rasp=True)
+                self.assertIn("bbc", {a.kind for a in angles})
+                self.assertIn("gnews", {a.kind for a in angles})
+                self.assertIn("bing_news", {a.kind for a in angles})
+                self.assertIn("publisher_rss", {a.kind for a in angles})
+                self.assertIn(expected_section, {a.section for a in angles})
+
+    def test_league_standing_followup_and_leaked_xml_tool_call_stripping(self):
+        from services.search import has_leaked_search_tool_call, strip_leaked_tool_calls
+
+        prior = [
+            {"role": "user", "content": "Latest message from spike. (@spike):\nany news related to barcelona's fixture"},
+            {"role": "assistant", "content": "Next up is the Catalan derby away at Espanyol on 2 Jan 2027."},
+        ]
+        req = build_search_request("what's the league standing?", prior, allow_optional=True)
+        self.assertIsNotNone(req)
+        self.assertEqual(req.intent, "sports")
+        self.assertEqual(req.entity, "La Liga")
+        self.assertFalse(req.optional)
+
+        self.assertTrue(has_leaked_search_tool_call("<tool_call>search_web</tool_call>"))
+        self.assertEqual(strip_leaked_tool_calls("<tool_call>search_web</tool_call>"), "")
+        self.assertEqual(
+            strip_leaked_tool_calls("Hello\n<tool_call>\n{\"name\":\"search_web\"}\n</tool_call>\nWorld"),
+            "Hello\n\nWorld",
+        )
+        # Preserve literal tags inside code blocks.
+        self.assertIn(
+            "<tool_call>search_web</tool_call>",
+            strip_leaked_tool_calls("`<tool_call>search_web</tool_call>`"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

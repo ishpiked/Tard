@@ -51,6 +51,7 @@ from services.profile import (
 )
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
+from services.slang import add_slang_hint
 from services.user import history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -343,6 +344,8 @@ async def chat(
                         )
 
                 try:
+                    if not (search_request or video or media or photo_needed):
+                        add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
                     answer = await lookup.prefetch(messages)
                     if answer and not video:
                         await on_text_delta(answer)

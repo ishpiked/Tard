@@ -10,9 +10,8 @@ context when available, and Telegram rich messages.
 
 - Streams rich drafts in private chats and edits a single guest reply as
   text arrives. Ordinary groups see typing and one final answer.
-- Uses a calm, conversational voice with occasional dry humour. Sensitive
-  requests receive direct support. Optional explanations can collapse
-  under a summary, with the main answer visible.
+- Responds to the speaker's mood and interests. Celebrating a win, venting,
+  sharing a joke and asking for a fix call for different responses.
 - Keeps bounded conversation history separately for each chat and forum topic.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
@@ -226,6 +225,19 @@ The last few arrival replies from that topic are kept briefly to reduce
 repetition, and event replies are paced per group to keep bursts manageable.
 
 ## Conversation and privacy
+
+Tard uses the current speaker's wording and relevant conversation to match
+their tone. A short casual message can get one local slang cue immediately.
+In the background, the bot can check that expression against Urban Dictionary
+for future turns. Only terms from a fixed public list in `services/slang.py`
+can be sent. Chat text, identities, conversation history and quotes are never
+sent to the dictionary. Research, media requests and offline requests skip it.
+
+Dictionary entries can select up to two approved associations for tone.
+Raw entries stay out of the prompt and have no role in factual answers.
+Successful associations are cached in memory for 24 hours. Empty results
+and failures wait 10 minutes before another attempt. The bot can refresh
+two different terms at a time. Replies never wait for these requests.
 
 For native Reply With Quote, Tard sends the current request, Telegram's
 selected excerpt and the available parent text as separate fields. The

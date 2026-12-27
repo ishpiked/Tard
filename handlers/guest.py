@@ -46,6 +46,7 @@ from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
+from services.slang import add_slang_hint
 from services.user import user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -593,6 +594,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             },
             request,
         ]
+        if not (search_request or video or media or photo_needed):
+            add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
         answer = await lookup.prefetch(messages)
         if not answer:
             if edit_stream is not None and lookup.outcome is not None:

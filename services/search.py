@@ -340,7 +340,43 @@ def _subject_from_prior(text):
     return subject.strip(" \t\r\n.,!?;:")
 
 
+_LEAGUE_CODE_LABELS = {
+    "esp.1": "La Liga",
+    "eng.1": "Premier League",
+    "ita.1": "Serie A",
+    "ger.1": "Bundesliga",
+    "fra.1": "Ligue 1",
+    "uefa.champions": "Champions League",
+    "usa.1": "MLS",
+}
+
+
+def _extract_league_from_prior(prior_messages):
+    """Infer a league name from the most recent user or assistant turn for 'league standing?' follow-ups."""
+    for message in reversed(prior_messages or []):
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        league = detect_sports_league(content)
+        if league is not None:
+            return league[0]
+        team = detect_sports_team(content)
+        if team is not None:
+            label = _LEAGUE_CODE_LABELS.get(team[2])
+            if label:
+                return label
+    return None
+
+
 def _followup_query(text, prior_messages):
+    # Handle "what's the league standing?" / "table?" / "next fixture?" right after a club or league turn.
+    if _SPORTS_SCORE_QUERY.search(text) and re.search(r"\b(?:league|standing|standings|table|points?|top|position)\b", text, re.I):
+        league_label = _extract_league_from_prior(prior_messages)
+        if league_label:
+            return _make_request(f"{league_label} standings")
     prior = _latest_prior_request(prior_messages)
     if not prior:
         return None
@@ -441,7 +477,12 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
             or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None) and _SPORTS_SCORE_QUERY.search(masked))
             or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
-        return _make_request(body)
+        direct_req = _make_request(body)
+        if direct_req is not None:
+            return direct_req
+        if prior_messages and _SPORTS_SCORE_QUERY.search(masked):
+            return _followup_query(body, prior_messages)
+        return None
     if (allow_optional and _FACT_QUESTION.search(body) and len(body) <= 240
             and any(term.isalpha() for term in _query_terms(body))
             and body == masked and "\n" not in body and not _CONTEXTUAL_PRONOUN.search(body)
@@ -553,11 +594,15 @@ def _intent_kind(query):
 _CONVERSATIONAL_NOISE = {
     "most", "very", "really", "actually", "basically", "pretty", "super",
     "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
-    "short", "brief", "hard", "easy", "bro", "dude", "hey", "yo", "pls",
-    "plz", "please", "just", "gonna", "wanna", "roundup", "recap", "overview",
-    "tldr", "rn", "reddit", "pick", "choose", "should", "kindly", "btw",
-    "right", "now", "better", "everything", "everyone", "everybody",
-    "related", "regarding", "concerning", "about",
+    "short", "brief", "hard", "easy", "bro", "bruh", "brah", "dude", "man",
+    "fam", "gng", "gang", "dawg", "blud", "cuh", "homie", "bestie", "twin",
+    "mate", "chief", "boss", "buddy", "pal", "guys", "yall", "bhai", "yaar",
+    "dost", "hey", "yo", "pls", "plz", "please", "just", "gonna", "wanna",
+    "roundup", "recap", "overview", "tldr", "rn", "reddit", "pick", "choose",
+    "should", "kindly", "btw", "right", "now", "better", "everything",
+    "everyone", "everybody", "related", "regarding", "concerning", "about",
+    "fr", "ngl", "tbh", "icl", "smh", "idk", "imo", "imho", "lol", "lmao",
+    "lmfao", "rofl", "deadass", "lowkey", "highkey",
 }
 
 
@@ -2139,7 +2184,7 @@ class WebLookup:
 
     def resolve(self, answer):
         if self.outcome is None:
-            return answer
+            return strip_leaked_tool_calls(answer)
         if self.outcome.status != "ok":
             return search_failure_message(self.outcome)
         return resolve_search_citations(answer, self.outcome)
@@ -2277,16 +2322,34 @@ def _strip_search_citations(text):
 
 
 _LEAKED_TOOL_CALL = re.compile(
-    r"(?im)^[ \t]*(?:search_web|retrieve_group_memory|get_profile_photo)"
+    r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?</(?:tool_call|function_call|tool_use)>"
+    r"|</?(?:tool_call|function_call|tool_use)\b[^>]*>"
+    r"|^[ \t]*(?:search_web|retrieve_group_memory|get_profile_photo)"
     r"(?:[ \t]*\n?[ \t]*\{[^\n]*\})?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_LEAKED_SEARCH_CALL = re.compile(
+    r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?\bsearch_web\b[\s\S]*?</(?:tool_call|function_call|tool_use)>"
+    r"|^[ \t]*search_web(?:[ \t]*\n?[ \t]*\{\s*\})?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
+def has_leaked_search_tool_call(text):
+    """True when model emitted a pseudo search_web tool call as plain text."""
+    if not isinstance(text, str) or not text:
+        return False
+    return bool(_LEAKED_SEARCH_CALL.search(text))
+
+
 def strip_leaked_tool_calls(text):
-    """Remove raw pseudo-tool-call lines accidentally emitted as prose."""
+    """Remove raw pseudo-tool-call lines or XML tool tags accidentally emitted as prose."""
     if not isinstance(text, str) or not text:
         return text
-    cleaned = _LEAKED_TOOL_CALL.sub("", text)
+    parts = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", text)
+    for index in range(0, len(parts), 2):
+        parts[index] = _LEAKED_TOOL_CALL.sub("", parts[index])
+    cleaned = "".join(parts)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 

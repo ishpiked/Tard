@@ -1898,10 +1898,22 @@ _QUERY_TRAILING_REQUEST = re.compile(
     r"[,.;!?]*\s+(?:and\s+)?(?:please\s+|just\s+)?(?:summarize|recap|explain(?:\s+it)?)"
     r"(?:\s+(?:nicely|simply|briefly|shortly|clearly|in\s+detail|for\s+me))*"
     r"|"
+    # Leading/trailing casual vocatives ("what's the news today gng" -> "what's the news today").
+    # Preserve standalone queries like "look up GNG" by checking word count >= 3 or lowercase suffix.
+    r"[,.;!?]*\s+(?:gng|gang|bruh|brah|fam|dawg|blud|cuh|homie|bestie|twin|mate|chief|boss|buddy|pal|guys|yall|bhai|yaar|fr|ngl|tbh|icl|smh|lol|lmao|lmfao|deadass|lowkey|highkey)"
+    r"|"
     r"[,.;!?]*\s+(?:in\s+detail|with\s+details|for\s+me|right\s+now|rn|please|pls|plz|bro|dude|thanks?)"
     r")+$",
     re.IGNORECASE,
 )
+_CASUAL_VOCATIVES = frozenset({
+    "bro", "bruh", "brah", "dude", "man", "fam", "gng", "gang", "dawg", "blud",
+    "cuh", "homie", "bestie", "twin", "mate", "chief", "boss", "bud", "buddy",
+    "pal", "guys", "folks", "yall", "bhaiya", "bhai", "yaar", "dost", "bossman",
+    "fr", "ngl", "tbh", "icl", "smh", "idk", "imo", "imho", "btw", "rn",
+    "pls", "plz", "please", "thanks", "thx", "ty", "lol", "lmao", "lmfao", "rofl",
+    "deadass", "lowkey", "highkey",
+})
 _QUERY_FILLER_WORDS = frozenset({
     "most", "very", "really", "actually", "basically", "pretty", "super",
     "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
@@ -1910,7 +1922,7 @@ _QUERY_FILLER_WORDS = frozenset({
     "summary", "summarize", "tldr", "rn", "reddit", "people", "saying",
     "anything", "something", "stuff", "things", "good", "kindly", "btw",
     "related", "regarding", "concerning",
-})
+}) | _CASUAL_VOCATIVES
 _NEWS_SECTION_QUERY = {
     "world": "top world news today",
     "news": "top world news today",
@@ -1936,7 +1948,7 @@ _GENERIC_NEWS_TOKENS = frozenset({
     "quick", "short", "brief", "tech", "technology", "business", "science",
     "sport", "sports", "india", "uk", "us", "usa", "asia", "football", "cricket",
     "can", "could", "would", "you", "pls", "plz", "hey", "yo", "bro", "just",
-})
+}) | _CASUAL_VOCATIVES
 
 
 def condense_search_query(

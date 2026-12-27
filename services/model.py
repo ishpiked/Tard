@@ -34,7 +34,7 @@ from config.settings import (
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.images import ImageUnavailable
 from services.profile import PROFILE_PHOTO_TOOL
-from services.search import strip_leaked_tool_calls
+from services.search import has_leaked_search_tool_call, strip_leaked_tool_calls
 
 logger = logging.getLogger(__name__)
 _MODEL_COOLDOWN_UNTIL = {}
@@ -706,6 +706,20 @@ async def generate_answer(
         budget,
     )
     answer, tool_calls, first_visible_text_at = result
+    if (
+        not tool_calls
+        and tool_handler is not None
+        and has_leaked_search_tool_call(answer)
+        and any((t.get("function") or {}).get("name") == "search_web" for t in tools)
+        and not strip_leaked_tool_calls(answer)
+    ):
+        logger.info("Recovered pseudo XML search_web tool call from model output.")
+        tool_calls = [{
+            "id": "call_recovered_search_web",
+            "type": "function",
+            "function": {"name": "search_web", "arguments": "{}"},
+        }]
+        answer = ""
     if not tool_calls or tool_handler is None:
         finished_at = time.perf_counter()
         if timings is not None:
