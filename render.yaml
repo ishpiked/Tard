@@ -17,5 +17,15 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
-      - key: SERPER_API_KEY
+      - key: RASP_BASE_URL
+        sync: false
+      - key: RASP_API_KEY
+        sync: false
+      - key: REDDIT_CLIENT_ID
+        sync: false
+      - key: REDDIT_CLIENT_SECRET
+        sync: false
+      - key: REDDIT_USER_AGENT
+        sync: false
+      - key: SEARXNG_BASE_URL
         sync: false

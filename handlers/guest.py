@@ -44,6 +44,7 @@ from services.messaging import (
 from services.formatting import clean_user_text, format_answer
 from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
+from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.slang import add_slang_hint
@@ -575,10 +576,21 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         video = video_lookup(guest, intent_text, on_search_event, bot=context.bot)
         photo_needed = not video and not media and profile_photo_requested(intent_text)
         search_request = None
-        if not video and not photo_needed and (not media or explicit_lookup(intent_text)):
-            search_request = build_search_request(
-                intent_text, allow_optional=search_client is not None and not media,
+        if not video and not photo_needed:
+            plan = plan_request(
+                guest,
+                guest_request_text(guest),
+                bot_username=getattr(context.bot, "username", None),
+                prior_messages=None,
+                allow_optional=search_client is not None and not media,
+                has_media=bool(media),
             )
+            if not plan.offline:
+                search_request = plan.search_request
+            if search_request is None and not plan.offline and (not media or explicit_lookup(intent_text)):
+                search_request = build_search_request(
+                    intent_text, allow_optional=search_client is not None and not media,
+                )
         lookup = video or WebLookup(search_client, search_request, on_search_event)
         request = await user_message(update, context, request_text)
         if media:

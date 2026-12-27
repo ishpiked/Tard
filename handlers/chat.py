@@ -51,6 +51,7 @@ from services.profile import (
     photo_followup,
     profile_photo_requested,
 )
+from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.slang import add_slang_hint
@@ -313,11 +314,23 @@ async def chat(
 
                 video = video_lookup(message, intent_text, on_search_event, bot=context.bot)
                 search_request = None
-                if not video and not photo_needed and (not media or explicit_lookup(intent_text)):
-                    search_request = build_search_request(
-                        intent_text, lookup_history(prior, update, context),
+                if not video and not photo_needed:
+                    plan = plan_request(
+                        message,
+                        current_text,
+                        bot_username=getattr(context.bot, "username", None),
+                        prior_messages=lookup_history(prior, update, context),
                         allow_optional=search_client is not None and not media,
+                        has_media=bool(media),
                     )
+                    if not plan.offline:
+                        search_request = plan.search_request
+                    if search_request is None and not plan.offline and (not media or explicit_lookup(intent_text)):
+                        # Preserve compatibility when tests patch handlers.chat.build_search_request directly.
+                        search_request = build_search_request(
+                            intent_text, lookup_history(prior, update, context),
+                            allow_optional=search_client is not None and not media,
+                        )
                 lookup = video or WebLookup(search_client, search_request, on_search_event)
                 if search_request is not None:
                     messages[0]["content"] = (
@@ -456,7 +469,12 @@ async def chat(
                     typing_task.add_done_callback(_observe_background_task)
                     if preview_task is not None:
                         preview_task.cancel()
-                        preview_task.add_done_callback(_observe_background_task)
+                        try:
+                            await asyncio.wait_for(preview_task, timeout=0.5)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            preview_task.add_done_callback(_observe_background_task)
+                        except Exception as error:
+                            logger.debug("Preview drain ignored (%s).", type(error).__name__)
             except InputBudgetExceeded:
                 await update.effective_message.reply_text(INPUT_TOO_LARGE_MESSAGE)
                 return

@@ -164,6 +164,11 @@ SEARCH_MAX_CRAWL_PAGES = _int_setting(
     8,
     1,
 )
+SEARCH_MAX_DIRECT_URLS = _int_setting(
+    "SEARCH_MAX_DIRECT_URLS",
+    4,
+    3,
+)
 SEARCH_CRAWL_ENABLED = _bool_setting(
     "SEARCH_CRAWL_ENABLED",
     True,
@@ -180,6 +185,16 @@ SEARCH_RESEARCH_MAX_ANGLES = _int_setting(
     "SEARCH_RESEARCH_MAX_ANGLES",
     8,
     2,
+)
+SEARCH_JS_RENDER_ENABLED = _bool_setting(
+    "SEARCH_JS_RENDER_ENABLED",
+    False,
+)
+SEARXNG_BASE_URL = (os.environ.get("SEARXNG_BASE_URL") or "").strip().rstrip("/")
+REDDIT_MAX_POST_CHARS = _int_setting(
+    "REDDIT_MAX_POST_CHARS",
+    28000,
+    2000,
 )
 GUEST_STREAM_EDIT_ENABLED = _bool_setting(
     "GUEST_STREAM_EDIT_ENABLED",
@@ -342,8 +357,10 @@ SYSTEM_PROMPT = (
     "observation times to judge recency. Never assume an undated report is "
     "current. Give the supported part first and identify only what remains "
     "uncertain. Do not reject all evidence because one detail is missing or "
-    "claim you lack web access when evidence is present. Do not mention sources, "
-    "citations, markers, links, URLs, or searching. Do not claim to have opened "
+    "claim you lack web access when evidence is present. Attach compact citation "
+    "markers like [1] only for claims supported by the matching supplied source_id; "
+    "never invent links, URLs, or unknown source IDs. For ordinary conversation omit "
+    "citations. Do not claim to have opened "
     "a page unless page evidence is supplied for it. Never emit tool names or JSON "
     "tool arguments like search_web {...} in your reply text. Never invent verification when a lookup failed.\n\n"
     "Retrieve a profile photo only when necessary. Never infer identity or personal "

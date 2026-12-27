@@ -186,7 +186,8 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
                         fixture["expected_claim"],
                         plain_text(rendered),
                     )
-                self.assertNotIn(result["url"], plain_text(rendered))
+                    self.assertIn(result["url"], plain_text(rendered))
+                self.assertNotIn("https://evil.test", plain_text(rendered))
 
     async def test_messy_fixtures_render_clean_for_every_configured_model(self):
         fixtures = (
@@ -787,7 +788,10 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Sunday departure", second["messages"][-1]["content"])
                 delivery = guest_send if guest else send
                 delivery.assert_awaited_once()
-                self.assertEqual(delivery.await_args.args[2 if guest else 1], "Yes, at noon.")
+                self.assertEqual(
+                    delivery.await_args.args[2 if guest else 1],
+                    "Yes, at noon. [1](https://test.example/ferry)\n\n:::footer\nSources: [1](https://test.example/ferry)\n:::",
+                )
                 self.assertNotIn("Sunday departure", str(context.chat_data))
 
 

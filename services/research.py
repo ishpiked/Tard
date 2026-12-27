@@ -144,25 +144,24 @@ class ResearchSummary:
 
 
 def should_swarm_research(request) -> bool:
-    """Route substantive web searches through multi-angle research; keep weather & direct URLs direct."""
+    """Start simple current facts with a focused lookup; swarm for deeper/ambiguous/multi-source requests."""
     if request is None:
         return False
     intent = getattr(request, "intent", "") or ""
-    if intent in {"weather", "url"}:
+    if intent in {"weather", "url", "market"}:
         return False
     if getattr(request, "urls", ()):
         return False
-    if intent == "sports" and detect_sports_league(getattr(request, "query", "")):
-        return True
     if getattr(request, "requires_multiple", False):
         return True
-    if intent in {"comparison", "technical", "news"}:
+    if intent in {"comparison", "news"}:
+        return True
+    if intent == "sports" and detect_sports_league(getattr(request, "query", "")):
         return True
     query = getattr(request, "query", "") or ""
     if _DEEP_RESEARCH_PATTERN.search(query):
         return True
-    # Any non-empty public query benefits from parallel multi-angle + linked research.
-    return bool(query.strip())
+    return False
 
 
 def _comparison_subjects(query: str) -> tuple[str, str] | None:
@@ -266,8 +265,10 @@ def plan_research_angles(
     core = condense_search_query(query, entity, intent=intent, categories=categories)
     topic = entity or core
     wants_community = bool(_COMMUNITY_INTENT.search(query))
+    from datetime import datetime, timezone
+    current_year = str(datetime.now(timezone.utc).year)
     wants_recent = categories == "news" or intent == "news" or bool(
-        re.search(r"\b(?:latest|recent|today|current|2026|new|update|updates|news)\b", query, re.I)
+        re.search(rf"\b(?:latest|recent|today|current|{current_year}|new|update|updates|news)\b", query, re.I)
     )
     related_queries = plan_related_queries(request)
 
@@ -316,8 +317,6 @@ def plan_research_angles(
             add("community_compare", f"{left} {right}", "hn", recent=wants_recent)
             if include_reddit:
                 add("reddit_compare", f"{left} vs {right}", "reddit")
-            elif include_rasp and wants_community:
-                add("reddit_indexed", f"site:reddit.com {left} vs {right}", "rasp")
             add("bing_compare", f"{left} vs {right}", "bing_news")
             add("ddg_compare", f"{left} vs {right}", "ddg")
             if include_rasp and related_queries:
@@ -400,8 +399,6 @@ def plan_research_angles(
         add("reference", entity or tech_q, "wiki")
         if include_reddit:
             add("reddit_tech", tech_q, "reddit")
-        elif include_rasp and wants_community:
-            add("reddit_indexed", f"site:reddit.com {tech_q}", "rasp")
         if include_rasp and requires_multiple and related_queries:
             add("tech_depth", related_queries[0], "rasp")
     else:
@@ -411,8 +408,6 @@ def plan_research_angles(
         add("community_discussion", core, "hn", recent=wants_recent)
         if include_reddit:
             add("reddit_discussion", topic, "reddit")
-        elif include_rasp and wants_community:
-            add("reddit_indexed", f"site:reddit.com {topic}", "rasp")
         add("bing_web", core, "bing_news", recent=wants_recent)
         add("ddg_instant", core, "ddg")
         add("yahoo_web", core, "yahoo_news", recent=wants_recent)

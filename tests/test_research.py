@@ -431,7 +431,8 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
             "M4 Mac Mini",
         )
         angles = plan_research_angles(r_reddit, max_angles=6, include_rasp=True)
-        self.assertTrue(any(a.name == "reddit_indexed" and "M4 Mac Mini" in a.query for a in angles))
+        self.assertFalse(any(a.name == "reddit_indexed" for a in angles))
+        self.assertTrue(any("M4 Mac Mini" in a.query for a in angles))
 
         # Hop-2 selector skips Reddit JS-shell links.
         crawled = {
@@ -486,7 +487,8 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(outcome.results[0].source, "reddit_oauth")
             self.assertIn("TaskGroup", outcome.results[0].content)
-            self.assertIn("31 pts", outcome.results[0].content)
+            # Bare Reddit URL keeps author text separate and skips comments unless requested.
+            self.assertEqual(outcome.results[0].comments, ())
             self.assertEqual(html_crawls, [])
         finally:
             await client.close()

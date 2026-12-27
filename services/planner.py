@@ -1,0 +1,402 @@
+"""Shared request planner and URL extractor for chat and Guest Mode."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from config.settings import SEARCH_MAX_DIRECT_URLS
+from services.conversation import latest_request_text, rich_message
+from services.intent import lookup_declined, request_body
+
+
+_URL_CANDIDATE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_YOUTUBE_HOST = re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I)
+_TELEGRAM_HOST = re.compile(r"(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog)$", re.I)
+_TRACKING_PARAM_PREFIXES = ("utm_", "mtm_", "pk_", "ga_")
+_TRACKING_PARAMS = frozenset({
+    "fbclid", "gclid", "gclsrc", "dclid", "yclid", "msclkid", "twclid",
+    "mc_cid", "mc_eid", "igshid", "igsh", "si", "ref", "ref_src", "ref_url",
+    "spm", "feature", "mkt_tok", "vero_id", "oly_anon_id", "oly_enc_id",
+})
+_SKIP_EXTENSIONS = (
+    ".zip", ".gz", ".tar", ".rar", ".7z", ".exe", ".dmg", ".apk",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".mp3", ".mp4",
+    ".wav", ".avi", ".mov", ".mkv", ".woff", ".woff2", ".ttf", ".css", ".js",
+)
+_OFFLINE_DIRECT_REQUEST = re.compile(
+    r"\b(?:stay\s+offline|offline\s+only|code[ -]?only|example[ -]?only|"
+    r"just\s+(?:the\s+)?(?:code|example)|"
+    r"(?:do\s+not|don['’]?t|dont|never|without|skip|no)\s+"
+    r"(?:open(?:ing)?|fetch(?:ing)?|read(?:ing)?|visit(?:ing)?|access(?:ing)?|crawl(?:ing)?|load(?:ing)?)"
+    r"(?:\s+(?:this|that|the|it|any))?(?:\s+(?:link|url|page|article|post|site|web))?)\b",
+    re.IGNORECASE,
+)
+_LINK_REFERENCE_CUE = re.compile(
+    r"\b(?:summari[sz]\w*|summary|recap|overview|tl;?dr|explain|read|open|check|"
+    r"verify|fact[ -]?check|compare|what(?:'s| is| does)|key\s+points?|main\s+points?|"
+    r"break\s+(?:this|it)\s+down|about\s+(?:this|that|it)|according\s+to|"
+    r"this\s+(?:link|url|post|article|story|page|pdf|thread|paper)|"
+    r"that\s+(?:link|url|post|article|story|page|pdf|thread|paper)|"
+    r"the\s+(?:link|url|post|article|story|page|pdf|thread|paper))\b",
+    re.IGNORECASE,
+)
+_COMPARE_CUE = re.compile(r"\b(?:compare|comparison|versus|vs\.?|difference(?:s)?\s+between)\b", re.I)
+_VERIFY_CUE = re.compile(r"\b(?:fact[ -]?check|verify|is\s+(?:this|that|it)\s+true|check\s+if\s+(?:this|that|it)(?:'s| is)\s+true|true\s+or\s+false)\b", re.I)
+_RESEARCH_CUE = re.compile(r"\b(?:research|deep\s+dive|investigate|sources?|citations?|comprehensive)\b", re.I)
+_SUMMARY_CUE = re.compile(r"\b(?:summari[sz]\w*|summary|recap|overview|tl;?dr|key\s+points?|main\s+points?|break\s+(?:this|it)\s+down)\b", re.I)
+_PROTECTED_URL_CHARS = ".,;:!?"
+
+
+@dataclass(frozen=True)
+class RequestPlan:
+    operation: str  # "conversation" | "read_urls" | "answer_document" | "compare_links" | "verify_claim" | "research" | "search"
+    question: str
+    urls: tuple[str, ...] = ()
+    skipped_urls: tuple[tuple[str, str], ...] = ()
+    subject: str = ""
+    time_range: str | None = None
+    offline: bool = False
+    is_reply_target: bool = False
+    has_media: bool = False
+    include_comments: bool = False
+    search_request: object = None
+
+
+def _trim_surrounding_url_punctuation(raw: str) -> str:
+    url = (raw or "").strip()
+    while url and url[0] in "<([{\"'":
+        url = url[1:]
+    while url:
+        ch = url[-1]
+        if ch in _PROTECTED_URL_CHARS + ">\"'":
+            url = url[:-1]
+            continue
+        if ch == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+            continue
+        if ch == "]" and url.count("]") > url.count("["):
+            url = url[:-1]
+            continue
+        if ch == "}" and url.count("}") > url.count("{"):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def _is_safe_http_url(url: str) -> tuple[bool, str]:
+    if not isinstance(url, str) or not url.strip():
+        return False, "invalid"
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False, "invalid"
+    if parsed.scheme not in {"http", "https"}:
+        return False, "unsupported_scheme"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or parsed.username is not None or parsed.password is not None:
+        return False, "unsafe"
+    if parsed.port == 0 or re.search(r"[\s\\]", url):
+        return False, "invalid"
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False, "private_host"
+    if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
+        return False, "unsupported_type"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            return False, "invalid_host"
+        return True, ""
+    if not ip.is_global:
+        return False, "private_ip"
+    return True, ""
+
+
+def _filtered_query_items(query: str) -> list[tuple[str, str]]:
+    if not query:
+        return []
+    kept = []
+    for key, val in parse_qsl(query, keep_blank_values=True):
+        low = key.lower()
+        if low in _TRACKING_PARAMS or any(low.startswith(p) for p in _TRACKING_PARAM_PREFIXES):
+            continue
+        kept.append((key, val))
+    return kept
+
+
+def normalize_navigation_url(url: str) -> str:
+    """Preserve balanced parentheses, encoded paths, significant query params, and anchors."""
+    cleaned = _trim_surrounding_url_punctuation(url)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return cleaned
+    kept = _filtered_query_items(parsed.query)
+    new_query = urlencode(kept, doseq=True) if kept else ""
+    return urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc,
+        parsed.path,
+        new_query,
+        parsed.fragment,
+    ))
+
+
+def canonicalize_url(url: str) -> str | None:
+    """Consistent canonical identity preserving significant query parameters (e.g. HN item IDs)."""
+    cleaned = _trim_surrounding_url_punctuation(url)
+    try:
+        parsed = urlsplit(cleaned)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or re.search(r"[\s\\]", cleaned) or parsed.port == 0):
+            return None
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = parsed.path.rstrip("/") or ""
+    kept = sorted(_filtered_query_items(parsed.query))
+    query = urlencode(kept, doseq=True) if kept else ""
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _utf16_slice(text: str, offset: int, length: int) -> str:
+    encoded = text.encode("utf-16-le")
+    start = max(0, int(offset) * 2)
+    end = max(start, start + int(length) * 2)
+    return encoded[start:end].decode("utf-16-le", errors="ignore")
+
+
+def _extract_entity_urls(message) -> list[str]:
+    if message is None:
+        return []
+    found: list[str] = []
+    for text_attr, entities_attr in (("text", "entities"), ("caption", "caption_entities")):
+        body = getattr(message, text_attr, None) or ""
+        entities = getattr(message, entities_attr, None) or ()
+        for entity in entities:
+            kind = entity.get("type") if isinstance(entity, dict) else getattr(entity, "type", None)
+            if kind == "text_link":
+                url = entity.get("url") if isinstance(entity, dict) else getattr(entity, "url", None)
+                if isinstance(url, str) and url.strip():
+                    found.append(url.strip())
+            elif kind == "url" and body:
+                offset = entity.get("offset") if isinstance(entity, dict) else getattr(entity, "offset", 0)
+                length = entity.get("length") if isinstance(entity, dict) else getattr(entity, "length", 0)
+                sliced = _utf16_slice(body, offset, length).strip()
+                if sliced:
+                    if not sliced.lower().startswith(("http://", "https://")):
+                        sliced = "https://" + sliced
+                    found.append(sliced)
+    return found
+
+
+def _filter_public_urls(candidates: list[str], *, max_urls: int) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    from services.youtube import parse_youtube_video_id
+
+    urls: list[str] = []
+    skipped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        nav = normalize_navigation_url(raw)
+        ok, reason = _is_safe_http_url(nav)
+        if not ok:
+            skipped.append((nav[:180], reason))
+            continue
+        host = (urlsplit(nav).hostname or "").lower()
+        if _YOUTUBE_HOST.search(host) and parse_youtube_video_id(nav):
+            continue
+        if _TELEGRAM_HOST.search(host):
+            continue
+        canon = canonicalize_url(nav)
+        if not canon or canon in seen:
+            continue
+        if len(urls) >= max_urls:
+            skipped.append((nav[:180], "over_limit"))
+            continue
+        seen.add(canon)
+        urls.append(nav)
+    return tuple(urls), tuple(skipped)
+
+
+def extract_public_urls(text: str, *, max_urls: int = SEARCH_MAX_DIRECT_URLS) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    raw = [match.group(0) for match in _URL_CANDIDATE.finditer(text or "")]
+    return _filter_public_urls(raw, max_urls=max_urls)
+
+
+def extract_message_links(message, text: str = "", *, max_urls: int = SEARCH_MAX_DIRECT_URLS) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    from services.youtube import _rich_links
+
+    candidates: list[str] = []
+    if message is not None:
+        candidates.extend(_extract_entity_urls(message))
+        candidates.extend(_rich_links(rich_message(message)))
+        api_kwargs = getattr(message, "api_kwargs", None) or {}
+        candidates.extend(_rich_links(getattr(message, "rich_texts", None) or api_kwargs.get("rich_texts")))
+        for attr in ("text", "caption"):
+            body = getattr(message, attr, None) or ""
+            candidates.extend(m.group(0) for m in _URL_CANDIDATE.finditer(body))
+    if text:
+        candidates.extend(m.group(0) for m in _URL_CANDIDATE.finditer(text))
+    return _filter_public_urls(candidates, max_urls=max_urls)
+
+
+def is_offline_request(text: str) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    body = request_body(text)
+    if lookup_declined(body):
+        return True
+    if _OFFLINE_DIRECT_REQUEST.search(body):
+        return True
+    return False
+
+
+def _wants_comments(text: str) -> bool:
+    return bool(re.search(
+        r"\b(?:comments?|discussion|replies|thread|what\s+(?:are|do)\s+people\s+(?:say|saying|think)|reactions?|community)\b",
+        text or "",
+        re.IGNORECASE,
+    ))
+
+
+def _url_operation(urls: tuple[str, ...], question: str) -> str:
+    stripped = _URL_CANDIDATE.sub("", question or "").strip(" \t\r\n.,!?;:")
+    if len(urls) >= 2 and (_COMPARE_CUE.search(stripped) or not stripped):
+        return "compare_links"
+    if _VERIFY_CUE.search(stripped):
+        return "verify_claim"
+    if _SUMMARY_CUE.search(stripped):
+        return "read_urls"
+    if not stripped:
+        return "read_urls"
+    return "answer_document"
+
+
+def plan_request(
+    message,
+    request_text: str,
+    *,
+    bot_username: str | None = None,
+    prior_messages=None,
+    allow_optional: bool = False,
+    has_media: bool = False,
+    max_urls: int = SEARCH_MAX_DIRECT_URLS,
+) -> RequestPlan:
+    """Single shared planner for chat and Guest Mode before any network activity."""
+    from services.search import SearchRequest, build_search_request
+
+    raw = request_text or ""
+    # Extract links from message entities/rich content BEFORE stripping mentions.
+    cleaned = latest_request_text(raw, bot_username)
+    question = "" if cleaned == "(The latest message only mentions the bot.)" else cleaned
+
+    # Check explicit offline / do-not-open / code-only BEFORE URL extraction or routing.
+    if is_offline_request(question):
+        return RequestPlan(
+            operation="conversation",
+            question=question,
+            offline=True,
+            has_media=has_media,
+        )
+
+    urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
+    is_reply_target = False
+
+    if not urls and message is not None:
+        parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+        if parent is not None and (
+            not question.strip()
+            or _LINK_REFERENCE_CUE.search(question)
+            or bool(getattr(message, "quote", None))
+        ):
+            # Extract links only from selected quote or reply parent when user references it.
+            quote_obj = getattr(message, "quote", None)
+            if quote_obj is not None:
+                q_urls, q_skipped = extract_message_links(quote_obj, getattr(quote_obj, "text", "") or "", max_urls=max_urls)
+                if q_urls:
+                    urls, skipped = q_urls, q_skipped
+                    is_reply_target = True
+            if not urls:
+                p_urls, p_skipped = extract_message_links(parent, "", max_urls=max_urls)
+                if p_urls:
+                    urls, skipped = p_urls, p_skipped
+                    is_reply_target = True
+
+    if urls:
+        op = _url_operation(urls, question)
+        query_text = question.strip() or f"Summarize {urls[0]}"
+        req = SearchRequest(
+            query=query_text[:500],
+            categories="general",
+            intent="url",
+            entity="",
+            optional=False,
+            urls=urls,
+            requires_multiple=len(urls) > 1 or op in {"compare_links", "verify_claim"},
+        )
+        return RequestPlan(
+            operation=op,
+            question=question,
+            urls=urls,
+            skipped_urls=skipped,
+            subject=urls[0],
+            is_reply_target=is_reply_target,
+            has_media=has_media,
+            include_comments=_wants_comments(question),
+            search_request=req,
+        )
+
+    # Suppress automatic web search on media-only turns unless user explicitly requests a lookup.
+    if has_media and not re.search(
+        r"\b(?:search|look\s+up|browse|google|check\s+online|find\s+sources?|research|fact[ -]?check)\b",
+        question,
+        re.I,
+    ):
+        return RequestPlan(
+            operation="conversation",
+            question=question,
+            skipped_urls=skipped,
+            has_media=True,
+        )
+
+    search_req = build_search_request(
+        question,
+        prior_messages,
+        allow_optional=allow_optional and not has_media,
+    )
+    if search_req is None:
+        return RequestPlan(
+            operation="conversation",
+            question=question,
+            skipped_urls=skipped,
+            has_media=has_media,
+        )
+
+    if _VERIFY_CUE.search(question):
+        op = "verify_claim"
+    elif _COMPARE_CUE.search(question):
+        op = "compare_links"
+    elif _RESEARCH_CUE.search(question) or getattr(search_req, "requires_multiple", False):
+        op = "research"
+    else:
+        op = "search"
+
+    return RequestPlan(
+        operation=op,
+        question=question,
+        skipped_urls=skipped,
+        subject=search_req.entity or search_req.query,
+        time_range=search_req.time_range,
+        has_media=has_media,
+        search_request=search_req,
+    )

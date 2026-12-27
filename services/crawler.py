@@ -11,6 +11,7 @@ import re
 import socket
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -56,6 +57,7 @@ _ALLOWED_CONTENT_TYPES = (
     "text/xml",
     "application/rss+xml",
     "application/atom+xml",
+    "application/pdf",
 )
 _SKIP_LINK_PATH = re.compile(
     r"/(?:login|signin|sign-in|log-in|logout|signout|signup|sign-up|register|"
@@ -604,6 +606,34 @@ class CrawledPage:
 
 
 @dataclass(frozen=True)
+class DocumentResult:
+    """Unified typed retrieval result across local crawler, Reddit, PDF, and Rasp readers."""
+
+    requested_url: str
+    final_url: str = ""
+    canonical_url: str = ""
+    reader: str = ""
+    status: str = "inaccessible"  # full|partial|metadata_only|inaccessible|transient_error|not_found|removed|deleted|restricted|rate_limited|auth_error|timeout|unsupported|encrypted|scanned|unconfigured
+    title: str = ""
+    author: str = ""
+    published_at: datetime | None = None
+    modified_at: datetime | None = None
+    sections: tuple[PageSection, ...] = ()
+    body: str = ""
+    coverage: str = "none"  # full|partial|metadata_only|none
+    truncated: bool = False
+    failure_reason: str = ""
+    content_type: str = ""
+    page_count: int = 0
+    comments: tuple[str, ...] = ()
+    tables: tuple[str, ...] = ()
+    faqs: tuple[tuple[str, str], ...] = ()
+    facts: tuple[str, ...] = ()
+    site_name: str = ""
+    links: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
 class FallbackHit:
     title: str
     url: str
@@ -705,7 +735,7 @@ def _parse_date(value) -> datetime | None:
     return None
 
 
-def is_safe_public_url(url: str) -> bool:
+def is_safe_public_url(url: str, *, allow_pdf: bool = False) -> bool:
     """Syntax and literal-IP guard against non-public targets."""
     if not isinstance(url, str) or not url.strip():
         return False
@@ -723,7 +753,8 @@ def is_safe_public_url(url: str) -> bool:
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return False
     path = parsed.path.lower()
-    if path.endswith(_SKIP_EXTENSIONS):
+    skip = _SKIP_EXTENSIONS[1:] if allow_pdf else _SKIP_EXTENSIONS
+    if path.endswith(skip):
         return False
     try:
         ip = ipaddress.ip_address(host)
@@ -1777,6 +1808,181 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
     return page
 
 
+_PDF_MAX_DECOMPRESSED_BYTES = 2_000_000
+_PDF_MAX_TEXT_CHARS = 30_000
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_PDF_TEXT_OP_RE = re.compile(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|\[(.*?)\]\s*TJ", re.DOTALL)
+_PDF_PAREN_STR_RE = re.compile(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)")
+
+
+def _unescape_pdf_literal(raw: bytes) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+    while i < n:
+        b = raw[i]
+        if b == 92 and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+            if 48 <= nxt <= 55:
+                oct_digits = raw[i + 1:i + 4]
+                m = re.match(rb"[0-7]{1,3}", oct_digits)
+                if m:
+                    out.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                    continue
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(b)
+        i += 1
+    return out.decode("latin-1", errors="replace")
+
+
+def extract_pdf_document(raw_bytes: bytes, url: str, *, max_chars: int = _PDF_MAX_TEXT_CHARS) -> DocumentResult:
+    """Bounded text-PDF extractor keeping binary data outside the HTML decoder."""
+    if not raw_bytes or not raw_bytes.lstrip().startswith(b"%PDF-"):
+        return DocumentResult(
+            requested_url=url,
+            final_url=url,
+            reader="pdf",
+            status="unsupported",
+            failure_reason="invalid_pdf_header",
+            content_type="application/pdf",
+        )
+    if re.search(rb"/Encrypt\b", raw_bytes[:200_000]):
+        return DocumentResult(
+            requested_url=url,
+            final_url=url,
+            reader="pdf",
+            status="encrypted",
+            failure_reason="pdf_encrypted",
+            content_type="application/pdf",
+        )
+
+    # Optional pypdf support when installed in the environment (never a hard dependency).
+    try:
+        import io as _io
+        import pypdf  # type: ignore
+        reader = pypdf.PdfReader(_io.BytesIO(raw_bytes))
+        if reader.is_encrypted:
+            return DocumentResult(
+                requested_url=url, final_url=url, reader="pdf",
+                status="encrypted", failure_reason="pdf_encrypted", content_type="application/pdf",
+            )
+        pages_out: list[str] = []
+        sections: list[PageSection] = []
+        total = 0
+        truncated = False
+        for idx, page in enumerate(reader.pages[:80], 1):
+            txt = " ".join((page.extract_text() or "").split()).strip()
+            if not txt:
+                continue
+            chunk = f"[Page {idx}]\n{txt}"
+            if total + len(chunk) > max_chars:
+                rem = max_chars - total
+                if rem > 40:
+                    pages_out.append(chunk[:rem].rstrip())
+                    sections.append(PageSection(f"Page {idx}", txt[:max(0, rem - 12)]))
+                truncated = True
+                break
+            pages_out.append(chunk)
+            sections.append(PageSection(f"Page {idx}", txt[:2400]))
+            total += len(chunk) + 2
+        if pages_out:
+            return DocumentResult(
+                requested_url=url,
+                final_url=url,
+                reader="pdf",
+                status="partial" if truncated else "full",
+                coverage="partial" if truncated else "full",
+                truncated=truncated,
+                body="\n\n".join(pages_out),
+                sections=tuple(sections),
+                page_count=len(reader.pages),
+                content_type="application/pdf",
+            )
+        return DocumentResult(
+            requested_url=url, final_url=url, reader="pdf",
+            status="scanned", failure_reason="no_text_layer",
+            page_count=len(reader.pages), content_type="application/pdf",
+        )
+    except ImportError:
+        pass
+    except Exception:
+        # Fall back to bounded stdlib text-stream parser for minimal or partial PDFs.
+        pass
+
+    # Stdlib bounded fallback for uncompressed and FlateDecode text streams.
+    decompressed_total = 0
+    page_texts: list[str] = []
+    sections: list[PageSection] = []
+    truncated = False
+    page_num = 0
+    for match in _PDF_STREAM_RE.finditer(raw_bytes):
+        stream_data = match.group(1)
+        header_window = raw_bytes[max(0, match.start() - 256):match.start()]
+        if b"/FlateDecode" in header_window:
+            try:
+                decomp = zlib.decompressobj()
+                stream_data = decomp.decompress(stream_data, max_length=max(1, _PDF_MAX_DECOMPRESSED_BYTES - decompressed_total))
+                decompressed_total += len(stream_data)
+                if decompressed_total >= _PDF_MAX_DECOMPRESSED_BYTES:
+                    truncated = True
+            except zlib.error:
+                continue
+        if b"BT" not in stream_data or b"ET" not in stream_data:
+            continue
+        frags: list[str] = []
+        for op in _PDF_TEXT_OP_RE.finditer(stream_data):
+            if op.group(1) is not None:
+                frags.append(_unescape_pdf_literal(op.group(1)))
+            elif op.group(2) is not None:
+                for p in _PDF_PAREN_STR_RE.finditer(op.group(2)):
+                    frags.append(_unescape_pdf_literal(p.group(1)))
+        text = " ".join(" ".join(frags).split()).strip()
+        if not text:
+            continue
+        page_num += 1
+        chunk = f"[Page {page_num}]\n{text}"
+        current_len = sum(len(x) + 2 for x in page_texts)
+        if current_len + len(chunk) > max_chars:
+            rem = max_chars - current_len
+            if rem > 40:
+                page_texts.append(chunk[:rem].rstrip())
+                sections.append(PageSection(f"Page {page_num}", text[:max(0, rem - 12)]))
+            truncated = True
+            break
+        page_texts.append(chunk)
+        sections.append(PageSection(f"Page {page_num}", text[:2400]))
+
+    if not page_texts:
+        return DocumentResult(
+            requested_url=url,
+            final_url=url,
+            reader="pdf",
+            status="scanned",
+            failure_reason="no_text_layer",
+            content_type="application/pdf",
+        )
+    return DocumentResult(
+        requested_url=url,
+        final_url=url,
+        reader="pdf",
+        status="partial" if truncated else "full",
+        coverage="partial" if truncated else "full",
+        truncated=truncated,
+        body="\n\n".join(page_texts),
+        sections=tuple(sections),
+        page_count=page_num,
+        content_type="application/pdf",
+    )
+
+
 def _tokenize(text: str) -> list[str]:
     return [
         t for t in _WORD_RE.findall((text or "").lower())
@@ -2054,13 +2260,16 @@ class WebCrawler:
         max_bytes: int = _MAX_PAGE_BYTES,
         max_concurrent: int = _MAX_CONCURRENT_CRAWLS,
         verify_dns: bool = True,
+        js_renderer=None,
     ):
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
         self.verify_dns = verify_dns
+        self.js_renderer = js_renderer
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
         self._cache = _TTLCache()
+        self._last_document_status: dict[str, DocumentResult] = {}
         self._owns_client = http_client is None
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
@@ -2416,8 +2625,8 @@ class WebCrawler:
 
         return None
 
-    async def fetch_page(self, url: str, deadline: float | None = None) -> CrawledPage | None:
-        if not is_safe_public_url(url):
+    async def fetch_page(self, url: str, deadline: float | None = None, *, allow_pdf: bool = False) -> CrawledPage | None:
+        if not is_safe_public_url(url, allow_pdf=allow_pdf):
             return None
         cached = self._cache.get(url)
         if cached is not None:
@@ -2472,6 +2681,22 @@ class WebCrawler:
                                 raw_bytes = await self._read_bounded_bytes(response)
                                 if not raw_bytes:
                                     break
+                                if "application/pdf" in ctype or raw_bytes.lstrip().startswith(b"%PDF-"):
+                                    pdf_doc = extract_pdf_document(raw_bytes, current_url)
+                                    self._last_document_status[url] = pdf_doc
+                                    if pdf_doc.body:
+                                        pdf_page = CrawledPage(
+                                            url=current_url,
+                                            title=pdf_doc.title or urlsplit(current_url).path.rsplit("/", 1)[-1],
+                                            text=pdf_doc.body,
+                                            sections=pdf_doc.sections,
+                                            word_count=len(pdf_doc.body.split()),
+                                            quality_score=min(3.0, len(pdf_doc.body.split()) / 150.0),
+                                            source_adapter="pdf",
+                                        )
+                                        self._cache.set(url, pdf_page)
+                                        return pdf_page
+                                    return None
                                 allowed_ctype = (not ctype) or any(a in ctype for a in _ALLOWED_CONTENT_TYPES)
                                 if not allowed_ctype:
                                     if "octet-stream" in ctype and _looks_like_text(raw_bytes):
@@ -2518,6 +2743,22 @@ class WebCrawler:
             if api_page is not None:
                 self._cache.set(url, api_page)
                 return api_page
+            # Optional isolated JS renderer hook for empty JS shells when explicitly enabled.
+            if (
+                self.js_renderer is not None
+                and best_thin is not None
+                and not best_thin.blocked
+                and (deadline is None or deadline - asyncio.get_running_loop().time() > 1.0)
+            ):
+                try:
+                    rendered_html = await self.js_renderer(current_url, deadline)
+                    if isinstance(rendered_html, str) and rendered_html.strip():
+                        js_page = extract_page_content(rendered_html, current_url, "text/html")
+                        if not js_page.blocked and (js_page.word_count >= 40 or js_page.tables or js_page.faqs):
+                            self._cache.set(url, js_page)
+                            return js_page
+                except Exception as error:
+                    logger.debug("Optional JS renderer skipped (%s).", type(error).__name__)
             if best_thin is not None and best_thin.word_count >= 15:
                 self._cache.set(url, best_thin)
                 return best_thin
@@ -4503,6 +4744,69 @@ async def fetch_tech_rss_fallback(
                 reverse=True,
             )
     return combined[:limit]
+
+
+async def fetch_searxng_fallback(
+    client: httpx.AsyncClient,
+    base_url: str,
+    query: str,
+    deadline: float,
+    *,
+    time_range: str | None = None,
+    categories: str = "general",
+    limit: int = 8,
+) -> tuple[list[FallbackHit], dict]:
+    """Query a configured SearXNG/TardXNG JSON endpoint with health & coverage metadata."""
+    meta = {"configured": False, "ok": False, "unresponsive_engines": ()}
+    root = (base_url or "").strip().rstrip("/")
+    if not root or not is_safe_public_url(root) or not (query or "").strip():
+        return [], meta
+    meta["configured"] = True
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5:
+        return [], meta
+    params = {
+        "q": query.strip()[:300],
+        "format": "json",
+        "categories": categories if categories in {"general", "news", "science", "it"} else "general",
+    }
+    if time_range in {"day", "week", "month", "year"}:
+        params["time_range"] = time_range
+    data = await _safe_get_json(client, f"{root}/search", params, timeout=min(5.0, remaining))
+    if not isinstance(data, dict):
+        return [], meta
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list):
+        return [], meta
+    unresponsive = data.get("unresponsive_engines") or []
+    if isinstance(unresponsive, list):
+        meta["unresponsive_engines"] = tuple(
+            str(item[0] if isinstance(item, list) and item else item)[:40]
+            for item in unresponsive[:10]
+        )
+    hits: list[FallbackHit] = []
+    for item in raw_results[: max(1, limit * 2)]:
+        if not isinstance(item, dict):
+            continue
+        title = _clean_ws(str(item.get("title") or ""))
+        url = str(item.get("url") or "").strip()
+        content = _clean_ws(str(item.get("content") or item.get("snippet") or ""))
+        if not title or not url or not is_safe_public_url(url):
+            continue
+        pub = _parse_date(item.get("publishedDate") or item.get("pubdate"))
+        engine = _clean_ws(str(item.get("engine") or ""))[:40]
+        hits.append(FallbackHit(
+            title=title[:240],
+            url=url,
+            content=(content or title)[:1400],
+            source="searxng",
+            published_at=pub,
+            author=engine,
+        ))
+        if len(hits) >= limit:
+            break
+    meta["ok"] = bool(hits)
+    return hits, meta
 
 
 async def run_fallback_providers(
