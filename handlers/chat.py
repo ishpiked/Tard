@@ -298,6 +298,16 @@ async def chat(
                         allow_optional=search_client is not None and not media,
                     )
                 lookup = video or WebLookup(search_client, search_request, on_search_event)
+                if search_request is not None:
+                    messages[0]["content"] = (
+                        SYSTEM_PROMPT
+                        + "\n\n"
+                        + presentation_guidance(
+                            current_text,
+                            update.effective_chat.type,
+                            search_intent=getattr(search_request, "intent", None),
+                        )
+                    )
 
                 async def on_text_delta(text):
                     if text.strip():

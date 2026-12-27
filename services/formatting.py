@@ -52,7 +52,7 @@ _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^(\s*)([-+*•▪◦]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
-_TABLE_RULE_CELL = re.compile(r"^:?-{3,}:?$")
+_TABLE_RULE_CELL = re.compile(r"^:?-{2,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
 _PROTECTED_PLACEHOLDER = "\ue000"
 
@@ -120,6 +120,35 @@ def clean_user_text(text):
     text = re.sub(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)", ",", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return restore(text)
+
+
+_NOT_MATH_PROSE = re.compile(
+    r"^\d[\d,.]*\s*(?:to|and|or|vs\.?|per|in|is|at|for|with|from|plus|minus|up|down|"
+    r"each|more|less|billion|million|trillion|thousand|bn|mn|usd|eur|inr|gbp|jpy)\b"
+    r"|^\d[\d,.]*\s*[\(\[]",
+    re.IGNORECASE,
+)
+
+
+def _is_likely_math(expr):
+    cleaned = (expr or "").strip()
+    if not cleaned:
+        return False
+    # Currency amounts or price prose like "$5.12 (+2%) and market cap is $12.8B".
+    if re.fullmatch(r"\d[\d,.]*\s+[A-Za-z].*", cleaned) or re.fullmatch(r"\d[\d,.]*", cleaned):
+        return False
+    if _NOT_MATH_PROSE.match(cleaned):
+        return False
+    if re.fullmatch(r"\d[\d,.]*\s*/\s*[A-Za-z]{2,}\b.*", cleaned):
+        return False
+    # Strong math signals always pass.
+    if re.search(r"\\[A-Za-z]+|[_^{}]", cleaned):
+        return True
+    # Reject prose spans with 3+ alphabetic words and no LaTeX commands.
+    alpha_words = re.findall(r"[A-Za-z]{2,}", cleaned)
+    if len(alpha_words) >= 3:
+        return False
+    return True
 
 
 def _inline(text):
@@ -202,8 +231,8 @@ def _inline(text):
             output.append(f"<tg-math>{escape(groups['paren_math_text'])}</tg-math>")
         elif groups["math"] is not None:
             expr = groups["math_text"]
-            # Avoid converting currency ranges like "$10 to $20" into math tags.
-            if re.fullmatch(r"\d[\d,.]*\s+[A-Za-z].*", expr) or re.fullmatch(r"\d[\d,.]*", expr):
+            # Avoid converting currency ranges or price prose into math tags.
+            if not _is_likely_math(expr):
                 output.append(escape(clean_user_text(match.group(0))))
             else:
                 output.append(f"<tg-math>{escape(expr)}</tg-math>")
@@ -218,8 +247,12 @@ def _inline(text):
 
 
 def _table_cells(line):
-    cells = line.strip().strip("|").split("|")
-    return [cell.strip() for cell in cells]
+    escaped = line.strip().replace(r"\|", _PROTECTED_PLACEHOLDER)
+    if escaped.startswith("|"):
+        escaped = escaped[1:]
+    if escaped.endswith("|"):
+        escaped = escaped[:-1]
+    return [cell.replace(_PROTECTED_PLACEHOLDER, "|").strip() for cell in escaped.split("|")]
 
 
 def _is_table(lines, index):
@@ -236,7 +269,8 @@ def _is_table(lines, index):
 
 _TABLE_CAPTION_PATTERN = re.compile(r"^Table:\s+(.+?)\s*$", re.IGNORECASE)
 _CONTAINER_PATTERN = re.compile(
-    r"^:::(?P<kind>details|expandable|quote|pullquote|aside|note|tip|warning|footer|table)(?:\s+(?P<arg>.*))?$",
+    r"^:::\s*(?P<kind>details|expandable|quote|pullquote|aside|note|tip|warning|info|caution|important|footer|table)"
+    r"(?:\s*\[(?P<bracket>[^\]]+)\]|(?:\s*:\s*|\s+)(?P<arg>.*))?\s*$",
     re.IGNORECASE,
 )
 
@@ -285,6 +319,9 @@ def _render_table(lines, index, streaming=False, *, caption=None, flags=()):
         cells = _table_cells(lines[index])
         if len(cells) == len(headers):
             rows.append(cells)
+        elif 0 < len(cells) < len(headers) and not streaming:
+            # Safely pad rows that omit trailing empty cells.
+            rows.append(cells + [""] * (len(headers) - len(cells)))
         elif streaming and index == len(lines) - 1:
             index += 1
             break
@@ -526,93 +563,123 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
         container = _CONTAINER_PATTERN.match(line.strip())
         if container:
             kind = container.group("kind").lower()
-            arg = (container.group("arg") or "").strip()
+            kind = {
+                "info": "note",
+                "caution": "warning",
+                "important": "note",
+            }.get(kind, kind)
+            arg = (container.group("arg") or container.group("bracket") or "").strip()
+            depth = 1
             end = index + 1
-            while end < len(lines) and lines[end].strip() != ":::":
+            while end < len(lines):
+                stripped_end = lines[end].strip()
+                if _CONTAINER_PATTERN.match(stripped_end):
+                    depth += 1
+                elif stripped_end == ":::":
+                    depth -= 1
+                    if depth == 0:
+                        break
                 end += 1
-            if end < len(lines) or streaming:
-                inner_lines = lines[index + 1:end]
-                inner_text = "\n".join(inner_lines)
-                if kind == "details" and allow_details:
-                    is_open = False
-                    title = arg
-                    if arg.lower().startswith("open "):
-                        is_open = True
-                        title = arg[5:].strip()
-                    body = _render_markdown(inner_text, streaming, allow_details=False)
-                    if title and body:
-                        open_attr = " open" if is_open else ""
-                        blocks.append(
-                            f"<details{open_attr}><summary>{_inline(title)}</summary>{body}</details>"
-                        )
-                        index = end + 1
-                        continue
-                elif kind == "expandable":
-                    body_lines = [item for item in inner_lines if item.strip()]
-                    if body_lines:
-                        rendered = "<br/>".join(_inline(item.strip()) for item in body_lines)
-                        blocks.append(f"<blockquote expandable>{rendered}</blockquote>")
-                        index = end + 1
-                        continue
-                elif kind == "quote":
-                    body_lines = [item for item in inner_lines if item.strip()]
-                    if body_lines:
-                        rendered = "<br/>".join(_inline(item.strip()) for item in body_lines)
-                        cite_html = f"<br/><cite>{_inline(arg)}</cite>" if arg else ""
-                        blocks.append(f"<blockquote>{rendered}{cite_html}</blockquote>")
-                        index = end + 1
-                        continue
-                elif kind in {"aside", "pullquote"}:
-                    # Telegram renders <aside> as a centered pull quote (RichBlockPullQuotation).
-                    body_lines = [item.strip() for item in inner_lines if item.strip()]
-                    if body_lines:
-                        rendered = "<br/>".join(_inline(item) for item in body_lines)
-                        cite_html = f"<cite>{_inline(arg)}</cite>" if arg else ""
-                        blocks.append(f"<aside>{rendered}{cite_html}</aside>")
-                        index = end + 1
-                        continue
-                elif kind in {"note", "tip", "warning"}:
-                    # Use blockquote for callouts rather than <aside>, which centers text on Telegram.
-                    default_label = {
-                        "note": "Note",
-                        "tip": "Tip",
-                        "warning": "Warning",
-                    }[kind]
-                    label = arg or default_label
-                    body_lines = [item.strip() for item in inner_lines if item.strip()]
-                    if body_lines:
-                        rendered = "<br/>".join(_inline(item) for item in body_lines)
-                        blocks.append(f"<blockquote><b>{_inline(label)}</b><br/>{rendered}</blockquote>")
-                        index = end + 1
-                        continue
-                elif kind == "footer":
-                    body_lines = [item.strip() for item in inner_lines if item.strip()]
-                    if body_lines:
-                        blocks.append(
-                            f"<footer>{'<br/>'.join(_inline(item) for item in body_lines)}</footer>"
-                        )
-                        index = end + 1
-                        continue
-                elif kind == "table":
-                    tokens = arg.split()
-                    flags = []
-                    caption_parts = []
-                    for token in tokens:
-                        lower_tok = token.lower()
-                        if lower_tok in {"bordered", "striped", "compact"} and not caption_parts:
-                            flags.append(lower_tok)
+            # Render even if the model omitted the closing ":::" at the end of a reply.
+            inner_lines = lines[index + 1:end]
+            inner_text = "\n".join(inner_lines)
+            next_index = end + 1 if end < len(lines) else len(lines)
+            if kind == "details" and allow_details:
+                is_open = False
+                title = arg
+                if arg.lower().startswith("open "):
+                    is_open = True
+                    title = arg[5:].strip()
+                elif arg.lower() == "open":
+                    is_open = True
+                    title = ""
+                title = title or "Details"
+                body = _render_markdown(inner_text, streaming, allow_details=False)
+                if body:
+                    open_attr = " open" if is_open else ""
+                    blocks.append(
+                        f"<details{open_attr}><summary>{_inline(title)}</summary>{body}</details>"
+                    )
+                    index = next_index
+                    continue
+            elif kind == "expandable":
+                body_lines = [item for item in inner_lines if item.strip()]
+                if body_lines:
+                    rendered = "<br/>".join(_inline(item.strip()) for item in body_lines)
+                    blocks.append(f"<blockquote expandable>{rendered}</blockquote>")
+                    index = next_index
+                    continue
+            elif kind == "quote":
+                body_lines = [item for item in inner_lines if item.strip()]
+                if body_lines:
+                    rendered = "<br/>".join(_inline(item.strip()) for item in body_lines)
+                    cite_html = f"<br/><cite>{_inline(arg)}</cite>" if arg else ""
+                    blocks.append(f"<blockquote>{rendered}{cite_html}</blockquote>")
+                    index = next_index
+                    continue
+            elif kind in {"aside", "pullquote"}:
+                # Telegram renders <aside> as a centered pull quote (RichBlockPullQuotation).
+                body_lines = [item.strip() for item in inner_lines if item.strip()]
+                if body_lines:
+                    rendered = "<br/>".join(_inline(item) for item in body_lines)
+                    cite_html = f"<cite>{_inline(arg)}</cite>" if arg else ""
+                    blocks.append(f"<aside>{rendered}{cite_html}</aside>")
+                    index = next_index
+                    continue
+            elif kind in {"note", "tip", "warning"}:
+                # Use blockquote for callouts rather than <aside>, which centers text on Telegram.
+                default_label = {
+                    "note": "Note",
+                    "tip": "Tip",
+                    "warning": "Warning",
+                }[kind]
+                label = arg or default_label
+                body_lines = [item.strip() for item in inner_lines if item.strip()]
+                if body_lines:
+                    formatted_lines = []
+                    for item in body_lines:
+                        list_match = _LIST_PATTERN.match(item)
+                        if list_match:
+                            marker = list_match.group(2)
+                            prefix = f"{marker} " if marker[0].isdigit() else "• "
+                            formatted_lines.append(f"{prefix}{_inline(list_match.group(3))}")
                         else:
-                            caption_parts.append(token)
-                    caption = " ".join(caption_parts).strip() or None
-                    non_empty = [l for l in inner_lines if l.strip()]
-                    if non_empty and _is_table(non_empty, 0):
-                        table, _ = _render_table(
-                            non_empty, 0, streaming, caption=caption, flags=flags,
-                        )
-                        if table:
-                            blocks.append(table)
-                            index = end + 1
-                            continue
+                            formatted_lines.append(_inline(item))
+                    rendered = "<br/>".join(formatted_lines)
+                    blocks.append(f"<blockquote><b>{_inline(label)}</b><br/>{rendered}</blockquote>")
+                    index = next_index
+                    continue
+            elif kind == "footer":
+                body_lines = [item.strip() for item in inner_lines if item.strip()]
+                if body_lines:
+                    blocks.append(
+                        f"<footer>{'<br/>'.join(_inline(item) for item in body_lines)}</footer>"
+                    )
+                    index = next_index
+                    continue
+            elif kind == "table":
+                tokens = arg.split()
+                flags = []
+                caption_parts = []
+                for token in tokens:
+                    lower_tok = token.lower()
+                    if lower_tok in {"bordered", "striped", "compact"} and not caption_parts:
+                        flags.append(lower_tok)
+                    else:
+                        caption_parts.append(token)
+                caption = " ".join(caption_parts).strip() or None
+                non_empty = [l for l in inner_lines if l.strip()]
+                if non_empty and _TABLE_CAPTION_PATTERN.match(non_empty[0]):
+                    caption = caption or _TABLE_CAPTION_PATTERN.match(non_empty[0]).group(1).strip()
+                    non_empty = non_empty[1:]
+                if non_empty and _is_table(non_empty, 0):
+                    table, _ = _render_table(
+                        non_empty, 0, streaming, caption=caption, flags=flags,
+                    )
+                    if table:
+                        blocks.append(table)
+                        index = next_index
+                        continue
 
         if _TABLE_CAPTION_PATTERN.match(line) and _is_table(lines, index + 1):
             caption = _TABLE_CAPTION_PATTERN.match(line).group(1).strip()

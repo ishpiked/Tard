@@ -34,7 +34,7 @@ _ACCEPT_HEADER = (
 )
 _MAX_PAGE_BYTES = 1_500_000
 _MAX_REDIRECTS = 7
-_MAX_CONCURRENT_CRAWLS = 6
+_MAX_CONCURRENT_CRAWLS = 8
 _MAX_PER_HOST_CONCURRENT = 2
 _DNS_TIMEOUT_SECONDS = 3.5
 _CACHE_MAX_ENTRIES = 192
@@ -124,7 +124,74 @@ _TECH_RSS_FEEDS = (
     ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index"),
     ("TechCrunch", "https://techcrunch.com/feed/"),
     ("The Verge", "https://www.theverge.com/rss/index.xml"),
+    ("The Register", "https://www.theregister.com/headlines.atom"),
+    ("Wired", "https://www.wired.com/feed/rss"),
 )
+_PUBLISHER_RSS_FEEDS = {
+    "world": (
+        ("The Guardian", "https://www.theguardian.com/world/rss"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+        ("NPR", "https://feeds.npr.org/1004/rss.xml"),
+        ("DW News", "https://rss.dw.com/rdf/rss-en-all"),
+    ),
+    "news": (
+        ("The Guardian", "https://www.theguardian.com/world/rss"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+        ("NPR", "https://feeds.npr.org/1001/rss.xml"),
+    ),
+    "technology": _TECH_RSS_FEEDS,
+    "business": (
+        ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+        ("The Guardian Business", "https://www.theguardian.com/uk/business/rss"),
+        ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
+        ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+        ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ),
+    "crypto": (
+        ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+        ("Cointelegraph", "https://cointelegraph.com/rss"),
+        ("Decrypt", "https://decrypt.co/feed"),
+    ),
+    "football": (
+        ("BBC Football", "https://feeds.bbci.co.uk/sport/football/rss.xml"),
+        ("The Guardian Football", "https://www.theguardian.com/football/rss"),
+        ("ESPN Soccer", "https://www.espn.com/espn/rss/soccer/news"),
+        ("Sky Sports Football", "https://www.skysports.com/rss/12040"),
+    ),
+    "sport": (
+        ("BBC Sport", "https://feeds.bbci.co.uk/sport/rss.xml"),
+        ("ESPN", "https://www.espn.com/espn/rss/news"),
+        ("The Guardian Sport", "https://www.theguardian.com/uk/sport/rss"),
+        ("Sky Sports", "https://www.skysports.com/rss/12040"),
+    ),
+    "cricket": (
+        ("BBC Cricket", "https://feeds.bbci.co.uk/sport/cricket/rss.xml"),
+        ("ESPNcricinfo", "https://www.espncricinfo.com/rss/content/story/feeds/0.xml"),
+    ),
+    "science": (
+        ("BBC Science", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
+        ("ScienceDaily", "https://www.sciencedaily.com/rss/all.xml"),
+        ("Ars Technica Science", "https://feeds.arstechnica.com/arstechnica/science"),
+    ),
+    "india": (
+        ("BBC India", "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"),
+        ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+        ("NDTV", "https://feeds.feedburner.com/ndtvnews-top-stories"),
+    ),
+    "asia": (
+        ("BBC Asia", "https://feeds.bbci.co.uk/news/world/asia/rss.xml"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+    ),
+    "uk": (
+        ("BBC UK", "https://feeds.bbci.co.uk/news/uk/rss.xml"),
+        ("The Guardian UK", "https://www.theguardian.com/uk-news/rss"),
+    ),
+    "us": (
+        ("BBC US", "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml"),
+        ("NPR US", "https://feeds.npr.org/1003/rss.xml"),
+        ("The Guardian US", "https://www.theguardian.com/us-news/rss"),
+    ),
+}
 _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
 _BLOCK_BREAK_TAGS = frozenset({
     "p", "div", "section", "article", "main", "blockquote", "pre",
@@ -186,6 +253,7 @@ _BBC_FEEDS = {
     "news": "https://feeds.bbci.co.uk/news/rss.xml",
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "crypto": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
     "india": "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
     "asia": "https://feeds.bbci.co.uk/news/world/asia/rss.xml",
@@ -200,6 +268,7 @@ _GNEWS_TOPICS = {
     "news": ("WORLD", "en-US", "US", "US:en"),
     "technology": ("TECHNOLOGY", "en-US", "US", "US:en"),
     "business": ("BUSINESS", "en-US", "US", "US:en"),
+    "crypto": ("BUSINESS", "en-US", "US", "US:en"),
     "science": ("SCIENCE", "en-US", "US", "US:en"),
     "sport": ("SPORTS", "en-US", "US", "US:en"),
     "football": ("SPORTS", "en-US", "US", "US:en"),
@@ -234,9 +303,241 @@ _SPORTS_LEAGUES = (
 )
 
 
-def detect_news_section(query: str) -> str:
-    """Map a news query to its most relevant BBC/Google News section."""
+_CRYPTO_TOKENS = {
+    "ton": ("the-open-network", "TON", "Toncoin"),
+    "toncoin": ("the-open-network", "TON", "Toncoin"),
+    "the open network": ("the-open-network", "TON", "Toncoin"),
+    "btc": ("bitcoin", "BTC", "Bitcoin"),
+    "bitcoin": ("bitcoin", "BTC", "Bitcoin"),
+    "eth": ("ethereum", "ETH", "Ethereum"),
+    "ethereum": ("ethereum", "ETH", "Ethereum"),
+    "sol": ("solana", "SOL", "Solana"),
+    "solana": ("solana", "SOL", "Solana"),
+    "xrp": ("ripple", "XRP", "XRP"),
+    "ripple": ("ripple", "XRP", "XRP"),
+    "doge": ("dogecoin", "DOGE", "Dogecoin"),
+    "dogecoin": ("dogecoin", "DOGE", "Dogecoin"),
+    "bnb": ("binancecoin", "BNB", "BNB"),
+    "ada": ("cardano", "ADA", "Cardano"),
+    "cardano": ("cardano", "ADA", "Cardano"),
+    "avax": ("avalanche-2", "AVAX", "Avalanche"),
+    "avalanche": ("avalanche-2", "AVAX", "Avalanche"),
+    "dot": ("polkadot", "DOT", "Polkadot"),
+    "polkadot": ("polkadot", "DOT", "Polkadot"),
+    "link": ("chainlink", "LINK", "Chainlink"),
+    "chainlink": ("chainlink", "LINK", "Chainlink"),
+    "ltc": ("litecoin", "LTC", "Litecoin"),
+    "litecoin": ("litecoin", "LTC", "Litecoin"),
+    "sui": ("sui", "SUI", "Sui"),
+    "apt": ("aptos", "APT", "Aptos"),
+    "aptos": ("aptos", "APT", "Aptos"),
+    "arb": ("arbitrum", "ARB", "Arbitrum"),
+    "arbitrum": ("arbitrum", "ARB", "Arbitrum"),
+    "op": ("optimism", "OP", "Optimism"),
+    "shib": ("shiba-inu", "SHIB", "Shiba Inu"),
+    "pepe": ("pepe", "PEPE", "Pepe"),
+    "uni": ("uniswap", "UNI", "Uniswap"),
+    "uniswap": ("uniswap", "UNI", "Uniswap"),
+    "near": ("near", "NEAR", "NEAR Protocol"),
+    "atom": ("cosmos", "ATOM", "Cosmos"),
+    "trx": ("tron", "TRX", "TRON"),
+    "tron": ("tron", "TRX", "TRON"),
+    "not": ("notcoin", "NOT", "Notcoin"),
+    "notcoin": ("notcoin", "NOT", "Notcoin"),
+    "matic": ("polygon-ecosystem-token", "POL", "Polygon"),
+    "pol": ("polygon-ecosystem-token", "POL", "Polygon"),
+    "polygon": ("polygon-ecosystem-token", "POL", "Polygon"),
+    "usdt": ("tether", "USDT", "Tether"),
+    "usdc": ("usd-coin", "USDC", "USD Coin"),
+    "bch": ("bitcoin-cash", "BCH", "Bitcoin Cash"),
+    "xlm": ("stellar", "XLM", "Stellar"),
+    "hbar": ("hedera-hashgraph", "HBAR", "Hedera"),
+    "icp": ("internet-computer", "ICP", "Internet Computer"),
+    "aave": ("aave", "AAVE", "Aave"),
+    "xmr": ("monero", "XMR", "Monero"),
+    "monero": ("monero", "XMR", "Monero"),
+    "algo": ("algorand", "ALGO", "Algorand"),
+    "fil": ("filecoin", "FIL", "Filecoin"),
+    "ondo": ("ondo-finance", "ONDO", "Ondo"),
+    "sei": ("sei-network", "SEI", "Sei"),
+    "kas": ("kaspa", "KAS", "Kaspa"),
+    "render": ("render-token", "RENDER", "Render"),
+    "wif": ("dogwifcoin", "WIF", "dogwifhat"),
+    "bonk": ("bonk", "BONK", "Bonk"),
+    "floki": ("floki", "FLOKI", "Floki"),
+    "etc": ("ethereum-classic", "ETC", "Ethereum Classic"),
+}
+_STOCK_ALIASES = {
+    "apple": ("AAPL", "Apple"),
+    "aapl": ("AAPL", "Apple"),
+    "nvidia": ("NVDA", "NVIDIA"),
+    "nvda": ("NVDA", "NVIDIA"),
+    "tesla": ("TSLA", "Tesla"),
+    "tsla": ("TSLA", "Tesla"),
+    "microsoft": ("MSFT", "Microsoft"),
+    "msft": ("MSFT", "Microsoft"),
+    "google": ("GOOGL", "Alphabet"),
+    "alphabet": ("GOOGL", "Alphabet"),
+    "googl": ("GOOGL", "Alphabet"),
+    "amazon": ("AMZN", "Amazon"),
+    "amzn": ("AMZN", "Amazon"),
+    "meta": ("META", "Meta"),
+    "amd": ("AMD", "AMD"),
+    "intel": ("INTC", "Intel"),
+    "intc": ("INTC", "Intel"),
+    "netflix": ("NFLX", "Netflix"),
+    "nflx": ("NFLX", "Netflix"),
+    "s&p 500": ("^GSPC", "S&P 500"),
+    "s&p500": ("^GSPC", "S&P 500"),
+    "sp500": ("^GSPC", "S&P 500"),
+    "nasdaq": ("^IXIC", "NASDAQ Composite"),
+    "dow jones": ("^DJI", "Dow Jones"),
+    "nifty": ("^NSEI", "NIFTY 50"),
+    "nifty 50": ("^NSEI", "NIFTY 50"),
+    "sensex": ("^BSESN", "BSE Sensex"),
+    "gold": ("GC=F", "Gold Futures"),
+    "silver": ("SI=F", "Silver Futures"),
+    "crude oil": ("CL=F", "WTI Crude Oil"),
+    "oil": ("CL=F", "WTI Crude Oil"),
+    "brent": ("BZ=F", "Brent Crude Oil"),
+}
+_FX_CODES = frozenset({
+    "usd", "eur", "inr", "gbp", "jpy", "cad", "aud", "chf", "cny", "sgd",
+    "hkd", "aed", "sar", "krw", "brl", "mxn", "zar", "rub", "try", "nzd",
+})
+_FX_NAME_MAP = {
+    "dollar": "USD", "dollars": "USD",
+    "euro": "EUR", "euros": "EUR",
+    "rupee": "INR", "rupees": "INR",
+    "pound": "GBP", "pounds": "GBP",
+    "yen": "JPY",
+}
+_FOOTBALL_CLUBS = (
+    (re.compile(r"\b(?:fc\s+)?(?:barcelona|bar[cç]a)\b", re.I), "Barcelona", "soccer", "esp.1"),
+    (re.compile(r"\breal\s+madrid\b", re.I), "Real Madrid", "soccer", "esp.1"),
+    (re.compile(r"\batl[eé]tico\s+madrid\b", re.I), "Atletico Madrid", "soccer", "esp.1"),
+    (re.compile(r"\bsevilla\b", re.I), "Sevilla", "soccer", "esp.1"),
+    (re.compile(r"\breal\s+sociedad\b", re.I), "Real Sociedad", "soccer", "esp.1"),
+    (re.compile(r"\bvillarreal\b", re.I), "Villarreal", "soccer", "esp.1"),
+    (re.compile(r"\barsenal\b", re.I), "Arsenal", "soccer", "eng.1"),
+    (re.compile(r"\bliverpool\b", re.I), "Liverpool", "soccer", "eng.1"),
+    (re.compile(r"\b(?:man(?:chester)?\s+city|mcfc)\b", re.I), "Manchester City", "soccer", "eng.1"),
+    (re.compile(r"\b(?:man(?:chester)?\s+(?:united|utd)|mufc)\b", re.I), "Manchester United", "soccer", "eng.1"),
+    (re.compile(r"\bchelsea\b", re.I), "Chelsea", "soccer", "eng.1"),
+    (re.compile(r"\btottenham(?:\s+hotspur)?|spurs\b", re.I), "Tottenham Hotspur", "soccer", "eng.1"),
+    (re.compile(r"\bnewcastle(?:\s+united)?\b", re.I), "Newcastle United", "soccer", "eng.1"),
+    (re.compile(r"\baston\s+villa\b", re.I), "Aston Villa", "soccer", "eng.1"),
+    (re.compile(r"\bbayern(?:\s+munich)?\b", re.I), "Bayern Munich", "soccer", "ger.1"),
+    (re.compile(r"\b(?:borussia\s+)?dortmund|bvb\b", re.I), "Borussia Dortmund", "soccer", "ger.1"),
+    (re.compile(r"\bbayer\s+leverkusen\b", re.I), "Bayer Leverkusen", "soccer", "ger.1"),
+    (re.compile(r"\b(?:psg|paris\s+saint[- ]germain)\b", re.I), "Paris Saint-Germain", "soccer", "fra.1"),
+    (re.compile(r"\bjuventus|juve\b", re.I), "Juventus", "soccer", "ita.1"),
+    (re.compile(r"\binter\s+milan|internazionale\b", re.I), "Internazionale", "soccer", "ita.1"),
+    (re.compile(r"\bac\s+milan\b", re.I), "AC Milan", "soccer", "ita.1"),
+    (re.compile(r"\bnapoli\b", re.I), "Napoli", "soccer", "ita.1"),
+    (re.compile(r"\binter\s+miami\b", re.I), "Inter Miami", "soccer", "usa.1"),
+)
+_MARKET_PRICE_HINT = re.compile(
+    r"\b(?:price|prices|pricing|worth|cost|costs|market\s*cap|mcap|spot|ticker|"
+    r"exchange\s+rate|trading\s+at|trade\s+at|value\s+of|how\s+much\s+is|"
+    r"stock\s+price|share\s+price|crypto|coin|token)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_sports_team(query: str) -> tuple[str, str, str] | None:
+    """Return (team_name, sport, league_code) for known clubs."""
     q = query or ""
+    for pattern, name, sport, code in _FOOTBALL_CLUBS:
+        if pattern.search(q):
+            return name, sport, code
+    return None
+
+
+def detect_market_query(query: str) -> dict | None:
+    """Identify crypto, stock, index, commodity, or FX live-price queries."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    low = q.lower()
+
+    # 1. FX currency pair ("USD to INR", "EUR/USD", "dollars in rupees")
+    fx_match = re.search(
+        r"\b(usd|eur|inr|gbp|jpy|cad|aud|chf|cny|sgd|hkd|aed|sar|krw|brl|mxn|zar|rub|try|nzd|"
+        r"dollars?|euros?|rupees?|pounds?|yen)\s*(?:to|in|/|-)\s*"
+        r"(usd|eur|inr|gbp|jpy|cad|aud|chf|cny|sgd|hkd|aed|sar|krw|brl|mxn|zar|rub|try|nzd|"
+        r"dollars?|euros?|rupees?|pounds?|yen)\b",
+        low,
+    )
+    if fx_match:
+        base = _FX_NAME_MAP.get(fx_match.group(1), fx_match.group(1).upper())
+        quote_ccy = _FX_NAME_MAP.get(fx_match.group(2), fx_match.group(2).upper())
+        if base in {c.upper() for c in _FX_CODES} and quote_ccy in {c.upper() for c in _FX_CODES} and base != quote_ccy:
+            return {"kind": "fx", "base": base, "quote": quote_ccy, "label": f"{base} {quote_ccy}"}
+
+    has_market_cue = bool(_MARKET_PRICE_HINT.search(q))
+    if not has_market_cue:
+        return None
+
+    # Exclude generic product/service pricing ("iPhone price", "FastAPI pricing") unless a known ticker/asset appears.
+    # 2. Known crypto name/ticker (check multi-word first).
+    for alias, (cg_id, sym, label) in sorted(_CRYPTO_TOKENS.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", low):
+            # Guard ambiguous short words like "not" / "op" / "link" / "ton" / "dot" unless uppercase or market-qualified.
+            if alias in {"not", "op", "link", "dot", "near", "atom", "uni", "fil", "pol", "sei"}:
+                is_upper = bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(alias.upper())}(?![A-Za-z0-9])", q))
+                explicit_crypto = bool(re.search(r"\b(?:crypto|coin|token|market\s*cap|spot|market|trading|usd|usdt)\b", low))
+                if not (is_upper or explicit_crypto):
+                    continue
+            if alias == "ton":
+                # Disambiguate Toncoin (TON) vs metric ton commodity.
+                is_commodity = bool(re.search(r"\b(?:metric\s+ton|per\s+ton|a\s+ton\s+of|coal|steel|wheat|zinc|copper|iron|freight|cargo|shipping)\b", low))
+                if is_commodity:
+                    continue
+            return {"kind": "crypto", "coingecko_id": cg_id, "symbol": sym, "label": f"{label} ({sym})"}
+
+    # 3. Known stock / index / commodity aliases.
+    for alias, (ticker, label) in sorted(_STOCK_ALIASES.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", low):
+            if alias in {"gold", "silver", "oil"} and re.search(r"\b(?:iphone|paint|watch|jewelry|edition|color|colour)\b", low):
+                continue
+            return {"kind": "stock", "symbol": ticker, "label": f"{label} ({ticker})"}
+
+    # 4. Unknown uppercase ticker in explicit price/market query ("price of PEPE", "HYPE coin price", "$AAPL").
+    dollar_ticker = re.search(r"\$([A-Z]{2,6})\b", q)
+    if dollar_ticker:
+        sym = dollar_ticker.group(1)
+        return {"kind": "crypto_or_stock", "symbol": sym, "label": sym}
+    upper_candidates = [
+        tok for tok in re.findall(r"\b([A-Z]{2,6})\b", q)
+        if tok not in {"USD", "EUR", "INR", "GBP", "JPY", "THE", "FOR", "AND", "ARE", "NOT", "NOW", "NEW", "TOP", "ALL", "HOW", "WHAT", "PRICE", "COST", "TODAY", "MARKET", "STOCK", "CRYPTO", "COIN", "TOKEN", "ETF", "API", "AI"}
+    ]
+    if upper_candidates:
+        sym = upper_candidates[0]
+        return {"kind": "crypto_or_stock", "symbol": sym, "label": sym}
+
+    return None
+
+
+def detect_news_section(query: str) -> str:
+    """Map a news query to its most relevant BBC/Google News/Publisher section."""
+    q = query or ""
+    if detect_sports_team(q) is not None or re.search(
+        r"\b(?:football|soccer|la\s*liga|laliga|premier\s+league|epl|serie\s+a|bundesliga|"
+        r"ligue\s+1|champions\s+league|ucl|europa\s+league|copa\s+del\s+rey|fa\s+cup|"
+        r"fixture|fixtures|kick\s*off|transfer|transfers|striker|lineup|lineups)\b",
+        q, re.I,
+    ):
+        return "football"
+    market = detect_market_query(q)
+    if market is not None and market["kind"] in {"crypto", "crypto_or_stock"}:
+        return "crypto"
+    if market is not None or re.search(
+        r"\b(?:business|finance|markets?|stocks?|shares?|economy|economic|crypto|bitcoin|"
+        r"toncoin|ethereum|solana|nasdaq|s&p|nifty|sensex|forex|exchange\s+rate)\b",
+        q, re.I,
+    ):
+        return "business"
     if re.search(r"\b(?:tech|technology|software|ai|chips?|semiconductors?|cybersecurity|startups?|gadgets?)\b", q, re.I):
         return "technology"
     if re.search(r"\bindia\b|\bdelhi\b|\bmumbai\b|\bbengaluru\b|\bbangalore\b|\bchennai\b|\bkolkata\b", q, re.I):
@@ -249,12 +550,8 @@ def detect_news_section(query: str) -> str:
         return "us"
     if re.search(r"\b(?:cricket|ipl|test\s+match|odi|t20)\b", q, re.I):
         return "cricket"
-    if re.search(r"\b(?:football|soccer|la\s*liga|laliga|premier\s+league|epl|serie\s+a|bundesliga|champions\s+league|ucl)\b", q, re.I):
-        return "football"
     if re.search(r"\b(?:sport|sports|nba|nfl|nhl|mlb|f1|formula\s*1|tennis|golf)\b", q, re.I):
         return "sport"
-    if re.search(r"\b(?:business|finance|markets?|stocks?|economy|economic|crypto|bitcoin)\b", q, re.I):
-        return "business"
     if re.search(r"\b(?:science|space|nasa|climate|physics|medicine|health)\b", q, re.I):
         return "science"
     return "world"
@@ -1132,7 +1429,7 @@ def _normalize_extracted_links(
     raw_links: list[tuple[bool, str, str]],
     base_url: str,
     *,
-    limit: int = 40,
+    limit: int = 60,
 ) -> tuple[tuple[str, str], ...]:
     """Filter, resolve, and deduplicate discovered outbound/internal links."""
     base_norm = base_url.split("#", 1)[0].rstrip("/")
@@ -1585,6 +1882,7 @@ _QUERY_QUESTION_PREFIX = re.compile(
     r"what\s+people\s+are\s+saying\s+about\s+|"
     r"summarize\s+(?:me\s+)?(?:the\s+|a\s+)?|"
     r"do\s+(?:a\s+|some\s+)?(?:deep\s+)?research\s+(?:on|into|about)\s+|"
+    r"any\s+(?:big|major|good|new|recent|latest)?\s*(?:news|updates?)\s+(?:related\s+to|about|on|regarding|for)\s+|"
     r"any\s+(?:big|major|good|new)\s+)",
     re.IGNORECASE,
 )
@@ -1611,6 +1909,7 @@ _QUERY_FILLER_WORDS = frozenset({
     "just", "gimme", "gonna", "wanna", "roundup", "recap", "overview",
     "summary", "summarize", "tldr", "rn", "reddit", "people", "saying",
     "anything", "something", "stuff", "things", "good", "kindly", "btw",
+    "related", "regarding", "concerning",
 })
 _NEWS_SECTION_QUERY = {
     "world": "top world news today",
@@ -2715,24 +3014,889 @@ def _parse_espn_standings_html(html: str, label: str, url: str) -> FallbackHit |
     )
 
 
+def _parse_espn_standings_json(data: dict, label: str, url: str) -> FallbackHit | None:
+    """Parse ESPN's official public JSON standings API into a clean Markdown table."""
+    if not isinstance(data, dict):
+        return None
+    children = data.get("children") or []
+    groups = children if isinstance(children, list) and children else [data]
+    entries = []
+    season_label = ""
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        standings = group.get("standings") or {}
+        if not season_label:
+            season_label = _clean_ws(str(standings.get("seasonDisplayName") or group.get("name") or ""))
+        group_entries = standings.get("entries") or []
+        if isinstance(group_entries, list):
+            for entry in group_entries:
+                if isinstance(entry, dict) and isinstance(entry.get("team"), dict):
+                    entries.append(entry)
+    if len(entries) < 2:
+        return None
+
+    def stat_map(entry: dict) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for st in entry.get("stats") or []:
+            if not isinstance(st, dict):
+                continue
+            key = str(st.get("name") or st.get("abbreviation") or "").lower()
+            val = st.get("displayValue")
+            if val is None and st.get("value") is not None:
+                val = str(st["value"])
+            if key and val is not None:
+                out[key] = str(val)
+        return out
+
+    def sort_key(entry: dict):
+        sm = stat_map(entry)
+        rank = sm.get("rank")
+        if rank and re.fullmatch(r"\d+", rank):
+            return (0, int(rank), 0)
+        pts = sm.get("points")
+        try:
+            return (1, -float(pts or 0), -float(sm.get("pointdifferential") or 0))
+        except ValueError:
+            return (2, 0, 0)
+
+    entries.sort(key=sort_key)
+    sample_stats = stat_map(entries[0])
+    is_soccer = "draws" in sample_stats or "ties" in sample_stats or "points" in sample_stats
+    if is_soccer:
+        cols = [("GP", ("gamesplayed", "gp")), ("W", ("wins", "w")), ("D", ("ties", "draws", "d")),
+                ("L", ("losses", "l")), ("GD", ("pointdifferential", "gd")), ("Pts", ("points", "p", "pts"))]
+    else:
+        cols = [("GP", ("gamesplayed", "gp")), ("W", ("wins", "w")), ("L", ("losses", "l")),
+                ("PCT", ("winpercent", "pct")), ("GB", ("gamesbehind", "gb"))]
+
+    md_lines = [
+        "| Pos | Team | " + " | ".join(h for h, _ in cols) + " |",
+        "| --- | --- | " + " | ".join("---" for _ in cols) + " |",
+    ]
+    summary_lines = []
+    for idx, entry in enumerate(entries[:20], 1):
+        team_obj = entry.get("team") or {}
+        team_name = _clean_ws(str(team_obj.get("displayName") or team_obj.get("shortDisplayName") or team_obj.get("name") or ""))
+        if not team_name:
+            continue
+        sm = stat_map(entry)
+        pos = sm.get("rank") if sm.get("rank") and re.fullmatch(r"\d+", sm.get("rank", "")) else str(idx)
+        vals = []
+        for _, keys in cols:
+            v = next((sm[k] for k in keys if k in sm), "-")
+            vals.append(v)
+        md_lines.append(f"| {pos} | {team_name} | " + " | ".join(vals) + " |")
+        if idx <= 8:
+            summary_lines.append(f"{pos}. {team_name} (" + ", ".join(f"{h} {v}" for (h, _), v in zip(cols, vals)) + ")")
+
+    if len(md_lines) < 4:
+        return None
+    title = f"{season_label} {label} Standings".strip()
+    table_md = "\n".join(md_lines)
+    content = (
+        f"{title} (live standings table, {len(md_lines) - 2} teams).\nTop teams: "
+        + "; ".join(summary_lines[:8])
+        + "\n"
+        + table_md
+    )
+    return FallbackHit(
+        title=title[:240],
+        url=url,
+        content=content[:3200],
+        source="espn_standings",
+        published_at=datetime.now(timezone.utc),
+        extra_tables=(table_md[:2800],),
+    )
+
+
 async def fetch_sports_standings_fallback(
     client: httpx.AsyncClient,
     query: str,
     deadline: float,
 ) -> list[FallbackHit]:
-    """Fetch live league standings from ESPN's public HTML table pages."""
+    """Fetch live league standings from ESPN's public JSON API (HTML fallback backup)."""
     league = detect_sports_league(query)
     if league is None:
         return []
-    label, _sport, _code, url = league
+    label, sport, code, url = league
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0.4:
         return []
-    html = await _safe_get_text(client, url, None, timeout=min(5.0, remaining))
+
+    api_url = f"https://site.api.espn.com/apis/v2/sports/{sport}/{code}/standings"
+    data = await _safe_get_json(client, api_url, None, timeout=min(4.5, remaining))
+    if isinstance(data, dict):
+        hit = _parse_espn_standings_json(data, label, url)
+        if hit is not None:
+            return [hit]
+
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5:
+        return []
+    html = await _safe_get_text(client, url, None, timeout=min(4.5, remaining))
     if not html:
         return []
     hit = _parse_espn_standings_html(html, label, url)
     return [hit] if hit else []
+
+
+_ESPN_TEAMS_CACHE = _TTLCache(max_entries=32, ttl_seconds=3600.0)
+
+
+async def _resolve_espn_team(
+    client: httpx.AsyncClient,
+    team_name: str,
+    sport: str,
+    code: str,
+    deadline: float,
+) -> tuple[str, str] | None:
+    cache_key = f"{sport}/{code}"
+    teams = _ESPN_TEAMS_CACHE.get(cache_key)
+    if teams is None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.5:
+            return None
+        data = await _safe_get_json(
+            client,
+            f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{code}/teams",
+            {"limit": 100},
+            timeout=min(4.0, remaining),
+        )
+        extracted = []
+        for sp in (data or {}).get("sports") or [] if isinstance(data, dict) else []:
+            for lg in sp.get("leagues") or []:
+                for item in lg.get("teams") or []:
+                    t = item.get("team") if isinstance(item, dict) else None
+                    if isinstance(t, dict) and t.get("id"):
+                        extracted.append((
+                            str(t["id"]),
+                            str(t.get("displayName") or t.get("name") or ""),
+                            str(t.get("shortDisplayName") or ""),
+                            str(t.get("location") or ""),
+                        ))
+        if extracted:
+            teams = extracted
+            _ESPN_TEAMS_CACHE.set(cache_key, teams)
+    if not teams:
+        return None
+    target = team_name.lower()
+    for tid, display, short, loc in teams:
+        hay = f"{display} {short} {loc}".lower()
+        if target in hay or (short and short.lower() in target):
+            return tid, display
+    return None
+
+
+async def fetch_sports_team_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch upcoming fixtures, recent results, and official team news from ESPN JSON API."""
+    info = detect_sports_team(query)
+    if info is None:
+        return []
+    team_name, sport, code = info
+    resolved = await _resolve_espn_team(client, team_name, sport, code, deadline)
+    if resolved is None:
+        return []
+    team_id, display_name = resolved
+    now = datetime.now(timezone.utc)
+
+    async def load_schedule():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.5:
+            return []
+        data = await _safe_get_json(
+            client,
+            f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{code}/teams/{team_id}/schedule",
+            {"fixture": "true"},
+            timeout=min(4.5, rem),
+        )
+        events = (data or {}).get("events") if isinstance(data, dict) else None
+        if not isinstance(events, list):
+            return []
+        upcoming = []
+        recent = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_date = _parse_date(ev.get("date"))
+            name = _clean_ws(str(ev.get("name") or ev.get("shortName") or ""))
+            comps = ev.get("competitions") or []
+            comp = comps[0] if comps and isinstance(comps[0], dict) else {}
+            status_obj = ((comp.get("status") or {}).get("type") or {})
+            completed = bool(status_obj.get("completed"))
+            league_name = _clean_ws(str((ev.get("league") or {}).get("name") or (ev.get("season") or {}).get("displayName") or ""))
+            venue = _clean_ws(str((comp.get("venue") or {}).get("fullName") or ""))
+            score_note = ""
+            competitors = comp.get("competitors") or []
+            if completed and len(competitors) == 2:
+                parts = []
+                for c in competitors:
+                    if isinstance(c, dict):
+                        cname = _clean_ws(str((c.get("team") or {}).get("shortDisplayName") or (c.get("team") or {}).get("displayName") or ""))
+                        sc = (c.get("score") or {})
+                        sc_val = sc.get("displayValue") if isinstance(sc, dict) else sc
+                        if cname and sc_val is not None:
+                            parts.append(f"{cname} {sc_val}")
+                if parts:
+                    score_note = " | ".join(parts)
+            row = (ev_date, name, league_name, venue, score_note)
+            if completed:
+                recent.append(row)
+            elif ev_date is None or ev_date >= now - timedelta(hours=4):
+                upcoming.append(row)
+
+        upcoming.sort(key=lambda r: r[0] or datetime.max.replace(tzinfo=timezone.utc))
+        recent.sort(key=lambda r: r[0] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        out = []
+        lines = []
+        tables = []
+        if upcoming:
+            tbl = ["| Date (UTC) | Fixture | Competition |", "| --- | --- | --- |"]
+            lines.append(f"Upcoming {display_name} fixtures:")
+            for ev_date, name, league_name, venue, _ in upcoming[:6]:
+                ds = ev_date.strftime("%Y-%m-%d %H:%M UTC") if ev_date else "TBD"
+                comp_label = league_name or code.upper()
+                loc_str = f" ({venue})" if venue else ""
+                lines.append(f"- {ds}: {name} [{comp_label}]{loc_str}")
+                tbl.append(f"| {ds} | {name} | {comp_label} |")
+            tables.append("\n".join(tbl))
+        if recent:
+            lines.append(f"Recent {display_name} results:")
+            for ev_date, name, league_name, _, score_note in recent[:4]:
+                ds = ev_date.strftime("%Y-%m-%d") if ev_date else ""
+                label_txt = score_note or name
+                lines.append(f"- {ds}: {label_txt}" + (f" [{league_name}]" if league_name else ""))
+        if lines:
+            out.append(FallbackHit(
+                title=f"{display_name} Fixtures & Schedule (Football)"[:240],
+                url=f"https://www.espn.com/{sport}/team/fixtures/_/id/{team_id}",
+                content="\n".join(lines)[:2800],
+                source="espn_schedule",
+                published_at=now,
+                extra_tables=tuple(tables),
+            ))
+        return out
+
+    async def load_news():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.5:
+            return []
+        data = await _safe_get_json(
+            client,
+            f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{code}/news",
+            {"team": team_id, "limit": 6},
+            timeout=min(4.0, rem),
+        )
+        articles = (data or {}).get("articles") if isinstance(data, dict) else None
+        if not isinstance(articles, list):
+            return []
+        out = []
+        for art in articles[:6]:
+            if not isinstance(art, dict):
+                continue
+            headline = _clean_ws(str(art.get("headline") or ""))
+            desc = _clean_ws(str(art.get("description") or ""))
+            pub = _parse_date(art.get("published"))
+            link = ""
+            links = art.get("links") or {}
+            if isinstance(links, dict):
+                web = links.get("web") or {}
+                if isinstance(web, dict):
+                    link = str(web.get("href") or "")
+            if headline and link and is_safe_public_url(link):
+                out.append(FallbackHit(
+                    title=headline[:240],
+                    url=link,
+                    content=f"{headline}. {desc[:600]}" if desc else headline,
+                    source="espn_news",
+                    published_at=pub,
+                    author="ESPN",
+                ))
+        return out
+
+    batches = await asyncio.gather(load_schedule(), load_news(), return_exceptions=True)
+    return [h for b in batches if isinstance(b, list) for h in b]
+
+
+async def _fetch_coingecko_price(
+    client: httpx.AsyncClient,
+    cg_id: str | None,
+    symbol: str,
+    deadline: float,
+) -> FallbackHit | None:
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.5:
+        return None
+    if not cg_id:
+        search = await _safe_get_json(
+            client,
+            "https://api.coingecko.com/api/v3/search",
+            {"query": symbol},
+            timeout=min(3.5, remaining),
+        )
+        coins = (search or {}).get("coins") if isinstance(search, dict) else None
+        if isinstance(coins, list) and coins:
+            exact = [c for c in coins if isinstance(c, dict) and str(c.get("symbol") or "").upper() == symbol.upper()]
+            chosen = exact[0] if exact else coins[0]
+            cg_id = str(chosen.get("id") or "")
+    if not cg_id:
+        return None
+
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.4:
+        return None
+    markets = await _safe_get_json(
+        client,
+        "https://api.coingecko.com/api/v3/coins/markets",
+        {
+            "vs_currency": "usd",
+            "ids": cg_id,
+            "price_change_percentage": "24h,7d",
+        },
+        timeout=min(4.0, remaining),
+    )
+    if isinstance(markets, list) and markets and isinstance(markets[0], dict):
+        m = markets[0]
+        name = _clean_ws(str(m.get("name") or symbol))
+        sym = str(m.get("symbol") or symbol).upper()
+        price = m.get("current_price")
+        if price is None:
+            return None
+        chg24 = m.get("price_change_percentage_24h")
+        chg7d = m.get("price_change_percentage_7d_in_currency")
+        mcap = m.get("market_cap")
+        vol = m.get("total_volume")
+        hi24 = m.get("high_24h")
+        lo24 = m.get("low_24h")
+        rank = m.get("market_cap_rank")
+        updated = _parse_date(m.get("last_updated")) or datetime.now(timezone.utc)
+        fmt_price = f"${price:,.4f}" if isinstance(price, (int, float)) and price < 10 else f"${price:,.2f}"
+        chg24_s = f"{chg24:+.2f}%" if isinstance(chg24, (int, float)) else "n/a"
+        chg7d_s = f"{chg7d:+.2f}%" if isinstance(chg7d, (int, float)) else "n/a"
+        mcap_s = f"${mcap:,.0f}" if isinstance(mcap, (int, float)) else "n/a"
+        vol_s = f"${vol:,.0f}" if isinstance(vol, (int, float)) else "n/a"
+        range_s = f"${lo24:,.4f} to ${hi24:,.4f}" if isinstance(lo24, (int, float)) and isinstance(hi24, (int, float)) and hi24 < 10 else (
+            f"${lo24:,.2f} to ${hi24:,.2f}" if isinstance(lo24, (int, float)) and isinstance(hi24, (int, float)) else "n/a"
+        )
+        table = "\n".join([
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Price (USD) | {fmt_price} |",
+            f"| 24h Change | {chg24_s} |",
+            f"| 7d Change | {chg7d_s} |",
+            f"| Market Cap | {mcap_s} |",
+            f"| 24h Volume | {vol_s} |",
+            f"| 24h Range | {range_s} |",
+        ])
+        rank_note = f" (Rank #{rank})" if rank else ""
+        content = (
+            f"Live market data for {name} ({sym}){rank_note}: {fmt_price} USD, "
+            f"24h change {chg24_s}, 7d change {chg7d_s}, market cap {mcap_s}, "
+            f"24h volume {vol_s}, 24h range {range_s}.\n{table}"
+        )
+        return FallbackHit(
+            title=f"{name} ({sym}) Live Price: {fmt_price}"[:240],
+            url=f"https://www.coingecko.com/en/coins/{quote(cg_id, safe='-')}",
+            content=content[:2000],
+            source="coingecko_api",
+            published_at=updated,
+            extra_tables=(table,),
+        )
+    return None
+
+
+async def _fetch_exchange_spot_price(
+    client: httpx.AsyncClient,
+    symbol: str,
+    label: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    sym = symbol.upper()
+    hits = []
+
+    async def coinbase():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client,
+            f"https://api.coinbase.com/v2/prices/{quote(sym, safe='')}-USD/spot",
+            None,
+            timeout=min(3.5, rem),
+        )
+        amt = ((data or {}).get("data") or {}).get("amount") if isinstance(data, dict) else None
+        if amt is None:
+            return None
+        try:
+            price = float(amt)
+        except ValueError:
+            return None
+        fmt = f"${price:,.4f}" if price < 10 else f"${price:,.2f}"
+        return FallbackHit(
+            title=f"{label} Spot Price (Coinbase): {fmt}"[:240],
+            url=f"https://www.coinbase.com/price/{quote(sym.lower(), safe='-')}",
+            content=f"Live spot price for {label} on Coinbase: {fmt} USD.",
+            source="coinbase_api",
+            published_at=datetime.now(timezone.utc),
+        )
+
+    async def binance():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client,
+            "https://api.binance.com/api/v3/ticker/24hr",
+            {"symbol": f"{sym}USDT"},
+            timeout=min(3.5, rem),
+        )
+        if not isinstance(data, dict) or data.get("lastPrice") is None:
+            return None
+        try:
+            price = float(data["lastPrice"])
+            chg = float(data.get("priceChangePercent") or 0)
+            hi = float(data.get("highPrice") or 0)
+            lo = float(data.get("lowPrice") or 0)
+            vol = float(data.get("quoteVolume") or 0)
+        except ValueError:
+            return None
+        fmt = f"${price:,.4f}" if price < 10 else f"${price:,.2f}"
+        table = "\n".join([
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Price (USDT) | {fmt} |",
+            f"| 24h Change | {chg:+.2f}% |",
+            f"| 24h Range | ${lo:,.4f} to ${hi:,.4f} |" if hi < 10 else f"| 24h Range | ${lo:,.2f} to ${hi:,.2f} |",
+            f"| 24h Quote Volume | ${vol:,.0f} |",
+        ])
+        return FallbackHit(
+            title=f"{label} Price (Binance): {fmt} ({chg:+.2f}%)"[:240],
+            url=f"https://www.binance.com/en/trade/{quote(sym, safe='')}_USDT",
+            content=f"Live {label} market data on Binance: {fmt} USDT, 24h change {chg:+.2f}%, 24h quote volume ${vol:,.0f}.\n{table}",
+            source="binance_api",
+            published_at=datetime.now(timezone.utc),
+            extra_tables=(table,),
+        )
+
+    async def kraken():
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return None
+        data = await _safe_get_json(
+            client,
+            "https://api.kraken.com/0/public/Ticker",
+            {"pair": f"{sym}USD"},
+            timeout=min(3.5, rem),
+        )
+        result = (data or {}).get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict) or not result:
+            return None
+        pair_obj = next(iter(result.values()), None)
+        if not isinstance(pair_obj, dict) or not pair_obj.get("c"):
+            return None
+        try:
+            price = float(pair_obj["c"][0])
+            hi = float(pair_obj["h"][1]) if pair_obj.get("h") else None
+            lo = float(pair_obj["l"][1]) if pair_obj.get("l") else None
+        except (ValueError, IndexError, TypeError):
+            return None
+        fmt = f"${price:,.4f}" if price < 10 else f"${price:,.2f}"
+        extra = f" 24h range ${lo:,.4f} to ${hi:,.4f}." if lo is not None and hi is not None else ""
+        return FallbackHit(
+            title=f"{label} Price (Kraken): {fmt}"[:240],
+            url=f"https://www.kraken.com/prices/{quote(sym.lower(), safe='-')}",
+            content=f"Live {label} price on Kraken: {fmt} USD.{extra}",
+            source="kraken_api",
+            published_at=datetime.now(timezone.utc),
+        )
+
+    results = await asyncio.gather(coinbase(), binance(), kraken(), return_exceptions=True)
+    for res in results:
+        if isinstance(res, FallbackHit):
+            hits.append(res)
+    return hits
+
+
+async def _fetch_yahoo_finance_price(
+    client: httpx.AsyncClient,
+    symbol: str,
+    label: str,
+    deadline: float,
+) -> FallbackHit | None:
+    rem = deadline - asyncio.get_running_loop().time()
+    if rem <= 0.4:
+        return None
+    data = await _safe_get_json(
+        client,
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='^=.')}",
+        {"range": "5d", "interval": "1d"},
+        timeout=min(4.0, rem),
+    )
+    chart = ((data or {}).get("chart") or {}).get("result") if isinstance(data, dict) else None
+    if not isinstance(chart, list) or not chart or not isinstance(chart[0], dict):
+        return None
+    meta = chart[0].get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    if price is None:
+        return None
+    prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+    ccy = str(meta.get("currency") or "USD")
+    exch = str(meta.get("exchangeName") or "")
+    mkt_time = _parse_date(meta.get("regularMarketTime")) or datetime.now(timezone.utc)
+    hi = meta.get("regularMarketDayHigh")
+    lo = meta.get("regularMarketDayLow")
+    chg_s = "n/a"
+    if isinstance(prev, (int, float)) and prev:
+        pct = (price - prev) / prev * 100.0
+        chg_s = f"{pct:+.2f}%"
+    fmt = f"{price:,.4f} {ccy}" if isinstance(price, (int, float)) and price < 10 else f"{price:,.2f} {ccy}"
+    range_s = f"{lo:,.2f} to {hi:,.2f} {ccy}" if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) else "n/a"
+    table = "\n".join([
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Price | {fmt} |",
+        f"| Change vs Prev Close | {chg_s} |",
+        f"| Day Range | {range_s} |",
+    ])
+    exch_note = f" ({exch})" if exch else ""
+    return FallbackHit(
+        title=f"{label} Live Quote: {fmt}{exch_note}"[:240],
+        url=f"https://finance.yahoo.com/quote/{quote(symbol, safe='^=.')}",
+        content=f"Live market quote for {label}{exch_note}: {fmt}, change {chg_s}, day range {range_s}.\n{table}",
+        source="yahoo_finance",
+        published_at=mkt_time,
+        extra_tables=(table,),
+    )
+
+
+async def fetch_crypto_market_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+) -> list[FallbackHit]:
+    """Fetch live crypto, stock, index, commodity, or FX market data from keyless APIs."""
+    market = detect_market_query(query)
+    if market is None:
+        return []
+    kind = market["kind"]
+    if kind == "fx":
+        base, quote_ccy = market["base"], market["quote"]
+        rem = deadline - asyncio.get_running_loop().time()
+        hits: list[FallbackHit] = []
+        if rem > 0.4:
+            fx = await _safe_get_json(
+                client,
+                "https://api.frankfurter.app/latest",
+                {"from": base, "to": quote_ccy},
+                timeout=min(3.5, rem),
+            )
+            rate = ((fx or {}).get("rates") or {}).get(quote_ccy) if isinstance(fx, dict) else None
+            if isinstance(rate, (int, float)):
+                date_str = str(fx.get("date") or "")
+                hits.append(FallbackHit(
+                    title=f"{base} to {quote_ccy} Exchange Rate: {rate:,.4f}",
+                    url="https://www.frankfurter.app/",
+                    content=f"1 {base} = {rate:,.4f} {quote_ccy} (ECB reference rate, date {date_str}).",
+                    source="frankfurter_fx",
+                    published_at=_parse_date(date_str) or datetime.now(timezone.utc),
+                ))
+        if not hits:
+            yf = await _fetch_yahoo_finance_price(client, f"{base}{quote_ccy}=X", f"{base}/{quote_ccy}", deadline)
+            if yf is not None:
+                hits.append(yf)
+        return hits
+
+    if kind == "stock":
+        yf = await _fetch_yahoo_finance_price(client, market["symbol"], market["label"], deadline)
+        return [yf] if yf is not None else []
+
+    # crypto or crypto_or_stock: query CoinGecko + exchanges in parallel (plus Yahoo backup for ambiguous tickers).
+    sym = market["symbol"]
+    label = market["label"]
+    tasks = [
+        _fetch_coingecko_price(client, market.get("coingecko_id"), sym, deadline),
+        _fetch_exchange_spot_price(client, sym, label, deadline),
+    ]
+    if kind == "crypto_or_stock":
+        tasks.append(_fetch_yahoo_finance_price(client, sym, label, deadline))
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    hits: list[FallbackHit] = []
+    for res in results:
+        if isinstance(res, FallbackHit):
+            hits.append(res)
+        elif isinstance(res, list):
+            hits.extend(res)
+    return hits
+
+
+def _unwrap_redirect_url(url: str) -> str:
+    """Unwrap Bing/Yahoo RSS redirect wrappers to expose the direct publisher URL."""
+    if not url:
+        return url
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if host.endswith("bing.com") and "/apiclick" in parsed.path:
+            from urllib.parse import parse_qs
+            target = parse_qs(parsed.query).get("url", [""])[0]
+            if target and is_safe_public_url(target):
+                return target
+        if "search.yahoo.com" in host or host.endswith("r.search.yahoo.com"):
+            from urllib.parse import unquote
+            m = re.search(r"/RU=([^/]+)/RK=", parsed.path)
+            if m:
+                target = unquote(m.group(1))
+                if target and is_safe_public_url(target):
+                    return target
+    except ValueError:
+        pass
+    return url
+
+
+async def fetch_bing_news_rss_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 8,
+) -> list[FallbackHit]:
+    """Search Bing News RSS (keyless) and unwrap direct publisher URLs for crawling."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    q = (query or "").strip()
+    if remaining <= 0.5 or not q:
+        return []
+    xml_text = await _safe_get_text(
+        client,
+        "https://www.bing.com/news/search",
+        {"q": q, "format": "rss", "setlang": "en"},
+        timeout=min(4.5, remaining),
+    )
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    hits = []
+    for item in root.findall(".//item")[:limit]:
+        title = _clean_ws(item.findtext("title", ""))
+        raw_link = _clean_ws(item.findtext("link", ""))
+        link = _unwrap_redirect_url(raw_link)
+        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        pub = _parse_date(item.findtext("pubDate", ""))
+        source_el = item.find("{http://www.bing.com/news}Source")
+        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
+        if title and link and is_safe_public_url(link):
+            content = desc[:1000] if desc else title
+            if publisher and publisher.lower() not in content.lower():
+                content = f"{content} (via {publisher})"
+            hits.append(FallbackHit(
+                title=title[:240],
+                url=link,
+                content=content[:1200],
+                source="bing_news_rss",
+                published_at=pub,
+                author=publisher[:80],
+            ))
+    return hits
+
+
+async def fetch_yahoo_news_rss_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 8,
+) -> list[FallbackHit]:
+    """Search Yahoo News RSS (keyless) and unwrap direct publisher URLs for crawling."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    q = (query or "").strip()
+    if remaining <= 0.5 or not q:
+        return []
+    xml_text = await _safe_get_text(
+        client,
+        "https://news.search.yahoo.com/rss",
+        {"p": q},
+        timeout=min(4.5, remaining),
+    )
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    hits = []
+    for item in root.findall(".//item")[:limit]:
+        title = _clean_ws(item.findtext("title", ""))
+        raw_link = _clean_ws(item.findtext("link", ""))
+        link = _unwrap_redirect_url(raw_link)
+        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        pub = _parse_date(item.findtext("pubDate", ""))
+        source_el = item.find("source")
+        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
+        if title and link and is_safe_public_url(link):
+            content = desc[:1000] if desc else title
+            if publisher and publisher.lower() not in content.lower():
+                content = f"{content} (via {publisher})"
+            hits.append(FallbackHit(
+                title=title[:240],
+                url=link,
+                content=content[:1200],
+                source="yahoo_news_rss",
+                published_at=pub,
+                author=publisher[:80],
+            ))
+    return hits
+
+
+async def fetch_duckduckgo_instant_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    limit: int = 4,
+) -> list[FallbackHit]:
+    """Query DuckDuckGo's keyless Instant Answer JSON API (zero CAPTCHA)."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    q = (query or "").strip()
+    if remaining <= 0.4 or not q:
+        return []
+    data = await _safe_get_json(
+        client,
+        "https://api.duckduckgo.com/",
+        {"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+        timeout=min(3.5, remaining),
+    )
+    if not isinstance(data, dict):
+        return []
+    hits = []
+    abstract = _clean_ws(str(data.get("AbstractText") or ""))
+    abstract_url = str(data.get("AbstractURL") or "").strip()
+    heading = _clean_ws(str(data.get("Heading") or q))
+    if abstract and abstract_url and is_safe_public_url(abstract_url):
+        hits.append(FallbackHit(
+            title=heading[:240],
+            url=abstract_url,
+            content=abstract[:1400],
+            source="ddg_instant",
+        ))
+    answer = _clean_ws(str(data.get("Answer") or ""))
+    if answer and not abstract:
+        ans_url = abstract_url if (abstract_url and is_safe_public_url(abstract_url)) else "https://duckduckgo.com/"
+        hits.append(FallbackHit(
+            title=f"{heading}: {answer}"[:240],
+            url=ans_url,
+            content=answer[:1000],
+            source="ddg_instant",
+        ))
+    for topic in data.get("RelatedTopics") or []:
+        if len(hits) >= limit:
+            break
+        if isinstance(topic, dict) and topic.get("Text") and topic.get("FirstURL"):
+            url = str(topic["FirstURL"])
+            if is_safe_public_url(url) and "duckduckgo.com/" not in url:
+                txt = _clean_ws(str(topic["Text"]))
+                hits.append(FallbackHit(
+                    title=txt[:120],
+                    url=url,
+                    content=txt[:800],
+                    source="ddg_instant",
+                ))
+    return hits[:limit]
+
+
+async def fetch_publisher_rss_fallback(
+    client: httpx.AsyncClient,
+    query: str,
+    deadline: float,
+    *,
+    section: str = "world",
+    limit: int = 8,
+) -> list[FallbackHit]:
+    """Fetch recent articles concurrently from diverse open publisher RSS feeds for a section."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.6:
+        return []
+    feeds = _PUBLISHER_RSS_FEEDS.get(section, _PUBLISHER_RSS_FEEDS["world"])
+
+    async def load_feed(name: str, feed_url: str):
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.4:
+            return []
+        xml_text = await _safe_get_text(client, feed_url, None, timeout=min(3.8, rem))
+        if not xml_text:
+            return []
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
+        out = []
+        items = root.findall(".//item")
+        if not items:
+            # Handle RDF RSS 1.0 (e.g. DW News)
+            rdf_ns = {"rss": "http://purl.org/rss/1.0/", "dc": "http://purl.org/dc/elements/1.1/"}
+            for item in root.findall("rss:item", rdf_ns)[:10]:
+                t = _clean_ws(item.findtext("rss:title", "", rdf_ns))
+                link = _clean_ws(item.findtext("rss:link", "", rdf_ns))
+                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("rss:description", "", rdf_ns)))
+                pub = _parse_date(item.findtext("dc:date", "", rdf_ns))
+                if t and link and is_safe_public_url(link):
+                    out.append(FallbackHit(
+                        title=t[:240],
+                        url=link,
+                        content=f"{t}. {desc[:500]}" if desc else t,
+                        source="publisher_rss",
+                        published_at=pub,
+                        author=name,
+                    ))
+        if items:
+            for item in items[:10]:
+                t = _clean_ws(item.findtext("title", ""))
+                link = _clean_ws(item.findtext("link", ""))
+                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+                pub = _parse_date(item.findtext("pubDate", ""))
+                if t and link and is_safe_public_url(link):
+                    out.append(FallbackHit(
+                        title=t[:240],
+                        url=link,
+                        content=f"{t}. {desc[:500]}" if desc else t,
+                        source="publisher_rss",
+                        published_at=pub,
+                        author=name,
+                    ))
+        elif not out:
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            for entry in root.findall("atom:entry", ns)[:10]:
+                t = _clean_ws(entry.findtext("atom:title", "", ns))
+                link_el = entry.find("atom:link", ns)
+                link = _clean_ws(link_el.get("href", "")) if link_el is not None else ""
+                desc = _clean_ws(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns)))
+                pub = _parse_date(entry.findtext("atom:published", "", ns) or entry.findtext("atom:updated", "", ns))
+                if t and link and is_safe_public_url(link):
+                    out.append(FallbackHit(
+                        title=t[:240],
+                        url=link,
+                        content=f"{t}. {desc[:500]}" if desc else t,
+                        source="publisher_rss",
+                        published_at=pub,
+                        author=name,
+                    ))
+        return out
+
+    batches = await asyncio.gather(*(load_feed(n, u) for n, u in feeds), return_exceptions=True)
+    combined = [h for b in batches if isinstance(b, list) for h in b]
+    if query:
+        q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology", "sport", "sports", "football", "world", "business", "science", "related"}
+        if q_terms:
+            combined.sort(
+                key=lambda h: (
+                    len(q_terms & set(_tokenize(f"{h.title} {h.content}"))),
+                    h.published_at.timestamp() if h.published_at else 0.0,
+                ),
+                reverse=True,
+            )
+    return combined[:limit]
 
 
 async def fetch_hn_fallback(
@@ -3331,14 +4495,27 @@ async def run_fallback_providers(
     categories: str = "general",
     deadline: float,
 ) -> list[FallbackHit]:
-    """Run intent-appropriate keyless public sources concurrently."""
+    """Run intent-appropriate keyless public sources concurrently across diverse domains."""
     search_q = condense_search_query(query, entity)
     tasks = []
     if intent == "weather":
         tasks.append(fetch_weather_fallback(client, entity or search_q, deadline))
+    elif intent == "market" or detect_market_query(query) is not None:
+        tasks.append(fetch_crypto_market_fallback(client, query, deadline))
+        tasks.append(fetch_bing_news_rss_fallback(client, f"{entity or search_q} price", deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} price", deadline, section="business", limit=6))
+        tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=detect_news_section(query), limit=5))
     elif intent == "sports" and detect_sports_league(query):
         tasks.append(fetch_sports_standings_fallback(client, query, deadline))
-        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} standings", deadline, section="sport", limit=5))
+        tasks.append(fetch_bing_news_rss_fallback(client, f"{entity or search_q} standings", deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, f"{entity or search_q} standings", deadline, section="football" if detect_news_section(query) == "football" else "sport", limit=5))
+        tasks.append(fetch_publisher_rss_fallback(client, entity or search_q, deadline, section=detect_news_section(query), limit=5))
+    elif detect_sports_team(query) is not None:
+        team_name = detect_sports_team(query)[0]
+        tasks.append(fetch_sports_team_fallback(client, query, deadline))
+        tasks.append(fetch_bing_news_rss_fallback(client, f"{team_name} football fixture schedule", deadline, limit=6))
+        tasks.append(fetch_google_news_rss_fallback(client, f"{team_name} football fixture", deadline, section="football", limit=6))
+        tasks.append(fetch_publisher_rss_fallback(client, team_name, deadline, section="football", limit=6))
     elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
         tasks.append(fetch_arxiv_fallback(client, entity or search_q, deadline))
         tasks.append(fetch_openalex_fallback(client, entity or search_q, deadline, limit=4))
@@ -3347,6 +4524,8 @@ async def run_fallback_providers(
         section = detect_news_section(query)
         tasks.append(fetch_bbc_rss_fallback(client, entity or "", deadline, section=section, limit=7))
         tasks.append(fetch_google_news_rss_fallback(client, entity or "", deadline, section=section, limit=7))
+        tasks.append(fetch_bing_news_rss_fallback(client, entity or search_q, deadline, limit=7))
+        tasks.append(fetch_publisher_rss_fallback(client, entity or "", deadline, section=section, limit=7))
         if section == "technology":
             tasks.append(fetch_tech_rss_fallback(client, entity or "", deadline, limit=6))
             tasks.append(fetch_hn_fallback(client, entity or "tech", deadline, recent=True, limit=5))
@@ -3361,6 +4540,9 @@ async def run_fallback_providers(
         tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=2))
     else:
         tasks.append(fetch_wikipedia_fallback(client, entity or search_q, deadline, limit=3))
+        tasks.append(fetch_duckduckgo_instant_fallback(client, search_q, deadline, limit=4))
+        tasks.append(fetch_bing_news_rss_fallback(client, search_q, deadline, limit=6))
+        tasks.append(fetch_yahoo_news_rss_fallback(client, search_q, deadline, limit=5))
         tasks.append(fetch_hn_fallback(client, entity or search_q, deadline, limit=5))
         if intent == "comparison":
             tasks.append(fetch_wikipedia_fallback(client, search_q, deadline, limit=2))

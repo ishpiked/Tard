@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from telegram import MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
-from services.formatting import clean_user_text, format_answer
+from services.formatting import _balance_streaming_html, clean_user_text, format_answer
 from services.rich import (
     RICH_HTML_ATTRIBUTES,
     RICH_HTML_TAGS,
@@ -921,6 +921,14 @@ def recover_rich_blocks(text):
         if is_valid_rich_html(block):
             recovered.append(block)
             continue
+        repaired = _balance_streaming_html(block)
+        if (
+            repaired != block
+            and repaired.lstrip().startswith("<p>")
+            and is_valid_rich_html(repaired)
+        ):
+            recovered.append(repaired)
+            continue
         readable = plain_text(block)
         if readable:
             recovered.append(f"<p>{escape(readable)}</p>")
@@ -1242,9 +1250,11 @@ async def reply_answer(
 
     try:
         await bot.do_api_request("sendRichMessage", parameters)
-    except BadRequest:
+    except BadRequest as error:
+        reason = re.sub(r"[\r\n]+", " ", str(error))[:80]
         logger.warning(
-            "Rich fallback (reason=telegram_rejected); sending plain text."
+            "Rich fallback (reason=telegram_rejected, detail=%s); sending plain text.",
+            reason or "bad_request",
         )
         await reply_plain_answer(
             message,

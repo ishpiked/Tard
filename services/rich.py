@@ -210,8 +210,9 @@ _MATH_INTENT = re.compile(r"\b(?:equation|calculate|derivative|integral|formula|
 _DETAIL_INTENT = re.compile(r"\b(?:explain|steps|guide|troubleshoot|research|report|detailed|why)\b", re.I)
 _SEARCH_INTENT = re.compile(
     r"\b(?:latest|current(?:ly)?|recent(?:ly)?|today|news|headlines?|price|prices|cost|weather|"
-    r"forecast|score|scores|standings|release|update|updates|search|look up|find|verify|fact[ -]?check|"
-    r"who is|what happened|trending|breaking|arxiv|papers?)\b",
+    r"forecast|score|scores|standing|standings|fixture|fixtures|schedule|market(?:\s*cap)?|"
+    r"crypto|coin|token|stock|exchange\s+rate|release|update|updates|search|look up|find|verify|"
+    r"fact[ -]?check|who is|what happened|trending|breaking|arxiv|papers?)\b",
     re.I,
 )
 
@@ -242,6 +243,18 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
             "For a longer explanation, use semantic headings, ordered steps, :::note or :::tip "
             "callouts for key takeaways, and :::details blocks for secondary depth. Keep the direct "
             "answer visible first."
+        )
+    if search_intent == "market":
+        details.append(
+            "Market/price layout: lead with the live price wrapped in ==...==, show a compact table "
+            "of Price, 24h Change, Market Cap, and Volume/Range when supplied, and add a short "
+            ":::footer with the recency timestamp (no URLs)."
+        )
+    elif search_intent == "sports":
+        details.append(
+            "Sports layout: for standings use a clean native Markdown table (Pos, Team, GP/W/D/L/GD/Pts) "
+            "with all supplied teams; for fixtures use a compact table of Date (UTC), Fixture, and "
+            "Competition plus **bold** headline bullets for key team news."
         )
     if search_intent or _SEARCH_INTENT.search(body):
         details.append(

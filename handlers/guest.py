@@ -190,6 +190,7 @@ class GuestEditStream:
         self._next_edit = 0.0
         self._retry_at = 0.0
         self._plain_previews = False
+        self._rich_preview_errors = 0
         self._done = asyncio.Event()
 
     async def set_status(self, status):
@@ -333,9 +334,17 @@ class GuestEditStream:
                 if "message is not modified" not in str(error).lower():
                     if rich:
                         if not final:
-                            self._plain_previews = True
+                            self._rich_preview_errors += 1
+                            if self._rich_preview_errors >= 2:
+                                self._plain_previews = True
                             if self._finished:
                                 return
+                        else:
+                            reason = re.sub(r"[\r\n]+", " ", str(error))[:80]
+                            logger.warning(
+                                "Guest rich final rejected (detail=%s); falling back to plain.",
+                                reason or "bad_request",
+                            )
                         rich = None
                         continue
                     logger.warning("Guest plain edit rejected (final=%s).", final)
@@ -579,6 +588,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
                     request_text,
                     "private",
+                    search_intent=getattr(search_request, "intent", None) if search_request is not None else None,
                 ),
             },
             request,

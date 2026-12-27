@@ -19,22 +19,30 @@ from urllib.parse import urlsplit
 from services.crawler import (
     FallbackHit,
     condense_search_query,
+    detect_market_query,
     detect_news_section,
     detect_sports_league,
+    detect_sports_team,
     fetch_arxiv_fallback,
     fetch_bbc_rss_fallback,
+    fetch_bing_news_rss_fallback,
+    fetch_crypto_market_fallback,
     fetch_devto_fallback,
+    fetch_duckduckgo_instant_fallback,
     fetch_github_fallback,
     fetch_google_news_rss_fallback,
     fetch_hn_fallback,
     fetch_mdn_fallback,
     fetch_openalex_fallback,
     fetch_package_fallback,
+    fetch_publisher_rss_fallback,
     fetch_sports_standings_fallback,
+    fetch_sports_team_fallback,
     fetch_stackexchange_fallback,
     fetch_tech_rss_fallback,
     fetch_wikidata_fallback,
     fetch_wikipedia_fallback,
+    fetch_yahoo_news_rss_fallback,
     is_safe_public_url,
 )
 
@@ -268,7 +276,7 @@ def plan_research_angles(
 
     def add(name: str, q: str, kind: str, *, recent: bool = False, section: str = "world"):
         q = " ".join((q or "").split()).strip()
-        if (not q and kind not in {"bbc", "gnews", "tech_rss"}) or len(q) > 260:
+        if (not q and kind not in {"bbc", "gnews", "tech_rss", "publisher_rss"}) or len(q) > 260:
             return
         key = (kind, q.lower())
         if key in seen_keys:
@@ -276,8 +284,28 @@ def plan_research_angles(
         seen_keys.add(key)
         angles.append(ResearchAngle(name=name, query=q, kind=kind, recent=recent, section=section))
 
-    # Intent-specific specialist angles with multi-query expansion.
-    if intent == "comparison":
+    market = detect_market_query(query)
+    team = detect_sports_team(query)
+    section = detect_news_section(query)
+
+    # Intent-specific specialist angles with multi-query & multi-domain expansion.
+    if intent == "market" or market is not None:
+        market_label = (market or {}).get("label") or topic
+        market_sym = (market or {}).get("symbol") or ""
+        clean_label = re.sub(r"[()]", "", market_label).strip()
+        news_q = f"{clean_label} price" if clean_label else f"{topic} price"
+        if market and market["kind"] == "crypto" and market_sym and market_sym.lower() not in news_q.lower():
+            news_q = f"{clean_label} {market_sym} price"
+        mkt_section = "crypto" if (market and market["kind"] in {"crypto", "crypto_or_stock"}) else "business"
+        add("market_live", query, "market", recent=True)
+        add("bing_market", news_q, "bing_news", recent=True)
+        add("gnews_market", news_q, "gnews", recent=True, section=mkt_section)
+        add("publisher_market", market_sym or topic, "publisher_rss", recent=True, section=mkt_section)
+        if include_rasp:
+            add("web_core", f"{news_q} today", "rasp")
+        add("yahoo_market", news_q, "yahoo_news", recent=True)
+        add("ddg_market", clean_label, "ddg")
+    elif intent == "comparison":
         pair = _comparison_subjects(query)
         if pair:
             left, right = pair
@@ -290,12 +318,15 @@ def plan_research_angles(
                 add("reddit_compare", f"{left} vs {right}", "reddit")
             elif include_rasp and wants_community:
                 add("reddit_indexed", f"site:reddit.com {left} vs {right}", "rasp")
+            add("bing_compare", f"{left} vs {right}", "bing_news")
+            add("ddg_compare", f"{left} vs {right}", "ddg")
             if include_rasp and related_queries:
                 add("compare_depth", related_queries[0], "rasp")
         else:
             if include_rasp:
                 add("web_core", core, "rasp")
             add("background", topic, "wiki")
+            add("bing_compare", core, "bing_news")
             add("community_views", core, "hn", recent=wants_recent)
             if include_reddit:
                 add("reddit_views", core, "reddit")
@@ -310,27 +341,46 @@ def plan_research_angles(
         add("scholarly", core, "openalex")
         add("background", topic, "wiki")
         add("discussion", core, "hn")
+        add("bing_research", core, "bing_news")
         if include_reddit:
             add("reddit_discussion", core, "reddit")
     elif intent == "sports" and detect_sports_league(query):
-        add("standings_live", topic, "standings")
-        add("sports_news", f"{topic} standings", "gnews", recent=True, section="sport")
+        sports_sec = "football" if section == "football" else "sport"
+        add("standings_live", topic, "standings", recent=True)
+        add("bing_sports", f"{topic} standings table", "bing_news", recent=True)
+        add("sports_news", f"{topic} standings", "gnews", recent=True, section=sports_sec)
+        add("publisher_sports", topic, "publisher_rss", recent=True, section=sports_sec)
         if include_rasp:
             add("web_core", f"{topic} standings table", "rasp")
+        add("yahoo_sports", f"{topic} standings", "yahoo_news", recent=True)
+        add("background", topic, "wiki")
+    elif team is not None and (intent == "sports" or categories == "news" or re.search(r"\b(?:fixture|fixtures|match|matches|schedule|lineup|score|news|transfer)\b", query, re.I)):
+        team_name = team[0]
+        team_q = f"{team_name} football fixture schedule" if re.search(r"\b(?:fixture|fixtures|match|matches|schedule|next|kick\s*off)\b", query, re.I) else f"{team_name} football news"
+        add("team_live", query, "sports_team", recent=True)
+        add("bing_team", team_q, "bing_news", recent=True)
+        add("gnews_team", team_q, "gnews", recent=True, section="football")
+        add("publisher_team", team_name, "publisher_rss", recent=True, section="football")
+        if include_rasp:
+            add("web_core", team_q, "rasp")
+        add("yahoo_team", f"{team_name} football", "yahoo_news", recent=True)
+        add("background", team_name, "wiki")
     elif categories == "news" or intent == "news":
-        section = detect_news_section(query)
-        bbc_q = "" if not entity or section in {"india", "asia", "technology", "business", "science", "sport", "football", "cricket", "uk", "us"} else topic
+        # Always pass the real entity/topic query to news search feeds instead of blanking it!
+        feed_q = entity or ""
+        search_q = entity or core
         if include_rasp:
             add("web_core", core, "rasp")
             if requires_multiple and related_queries:
                 add("news_context", related_queries[0], "rasp")
-        add("news_feed", bbc_q, "bbc", recent=True, section=section)
-        add("gnews_feed", bbc_q, "gnews", recent=True, section=section)
+        add("news_feed", feed_q, "bbc", recent=True, section=section)
+        add("gnews_feed", feed_q, "gnews", recent=True, section=section)
+        add("bing_feed", search_q, "bing_news", recent=True)
+        add("publisher_feed", feed_q, "publisher_rss", recent=True, section=section)
+        add("yahoo_feed", search_q, "yahoo_news", recent=True)
         if section == "technology":
             add("tech_rss", entity or "", "tech_rss", recent=True, section=section)
             add("live_discussion", entity if entity else "technology", "hn", recent=False)
-        elif entity and section == "world":
-            add("context", entity, "wiki")
         elif entity:
             add("entity_context", entity, "wiki")
         if include_reddit and entity:
@@ -346,6 +396,7 @@ def plan_research_angles(
         add("pkg_meta", entity or tech_q, "package")
         add("dev_articles", tech_q, "devto")
         add("engineering_notes", tech_q, "hn", recent=wants_recent)
+        add("bing_tech", tech_q, "bing_news")
         add("reference", entity or tech_q, "wiki")
         if include_reddit:
             add("reddit_tech", tech_q, "reddit")
@@ -357,21 +408,24 @@ def plan_research_angles(
         if include_rasp:
             add("web_core", core, "rasp")
         add("background", topic, "wiki")
-        add("entity_facts", topic, "wikidata")
         add("community_discussion", core, "hn", recent=wants_recent)
-        if wants_recent or requires_multiple:
-            add("recent_coverage", topic, "gnews", recent=True)
         if include_reddit:
             add("reddit_discussion", topic, "reddit")
         elif include_rasp and wants_community:
             add("reddit_indexed", f"site:reddit.com {topic}", "rasp")
+        add("bing_web", core, "bing_news", recent=wants_recent)
+        add("ddg_instant", core, "ddg")
+        add("yahoo_web", core, "yahoo_news", recent=wants_recent)
+        add("entity_facts", topic, "wikidata")
+        if wants_recent or requires_multiple:
+            add("recent_coverage", topic, "gnews", recent=True, section=section)
         if wants_community and include_rasp:
             add("reviews_tradeoffs", f"{topic} reviews pros cons", "rasp")
         elif include_rasp and requires_multiple and related_queries:
             add("web_depth", related_queries[0], "rasp")
 
     # Keep total bounded while prioritizing Reddit when explicitly requested.
-    cap = max(2, min(8, int(max_angles)))
+    cap = max(2, min(10, int(max_angles)))
     if include_reddit and wants_community:
         reddit_angles = [a for a in angles if a.kind == "reddit"]
         other_angles = [a for a in angles if a.kind != "reddit"]
@@ -552,17 +606,17 @@ def plan_linked_angles(
     )
 
     if related and topic:
-        # 1. Linked query on Rasp (only when Rasp was healthy in Wave 1!).
+        # 1. Linked query on Rasp (only when Rasp was healthy in Wave 1!), or direct-URL Bing/Yahoo News.
         for idx, term in enumerate(related[:2], 1):
             linked_q = f"{topic} {term}"
             if include_rasp:
                 add(ResearchAngle(f"linked_web_{idx}", linked_q, "rasp"))
-            elif categories == "news" or intent == "news":
-                add(ResearchAngle(f"linked_news_{idx}", linked_q, "gnews", recent=True, section=detect_news_section(query)))
+            elif categories == "news" or intent in {"news", "sports", "market"}:
+                add(ResearchAngle(f"linked_news_{idx}", linked_q, "bing_news" if idx == 1 else "yahoo_news", recent=True, section=detect_news_section(query)))
             elif intent == "technical":
                 add(ResearchAngle(f"linked_qa_{idx}", linked_q, "stackexchange" if idx == 1 else "hn"))
             else:
-                add(ResearchAngle(f"linked_wiki_{idx}", term, "wiki" if idx == 1 else "hn"))
+                add(ResearchAngle(f"linked_bing_{idx}", linked_q, "bing_news" if idx == 1 else "wiki"))
         # 2. Cross-source linked verification on a complementary open API.
         if len(related) >= 1 and include_rasp:
             if intent == "technical":
@@ -645,7 +699,7 @@ def select_linked_pages(
                 score += 0.9
             if host.endswith(("docs.python.org", "developer.mozilla.org", "arxiv.org", "github.com", "en.wikipedia.org")):
                 score += 0.8
-            if score >= 2.2:
+            if score >= 1.8:
                 candidates.append((score, link_url, host))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -709,7 +763,7 @@ async def run_swarm_wave_detailed(
     rasp_runner,
     reddit_client,
     deadline: float,
-    max_concurrent: int = 6,
+    max_concurrent: int = 8,
 ) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
     """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
     if not angles:
@@ -749,6 +803,30 @@ async def run_swarm_wave_detailed(
                 elif angle.kind == "standings":
                     hits = await fetch_sports_standings_fallback(
                         http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "sports_team":
+                    hits = await fetch_sports_team_fallback(
+                        http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "market":
+                    hits = await fetch_crypto_market_fallback(
+                        http_client, angle.query, deadline,
+                    )
+                elif angle.kind == "bing_news":
+                    hits = await fetch_bing_news_rss_fallback(
+                        http_client, angle.query, deadline, limit=8,
+                    )
+                elif angle.kind == "yahoo_news":
+                    hits = await fetch_yahoo_news_rss_fallback(
+                        http_client, angle.query, deadline, limit=8,
+                    )
+                elif angle.kind == "publisher_rss":
+                    hits = await fetch_publisher_rss_fallback(
+                        http_client, angle.query, deadline, section=angle.section, limit=8,
+                    )
+                elif angle.kind == "ddg":
+                    hits = await fetch_duckduckgo_instant_fallback(
+                        http_client, angle.query, deadline, limit=4,
                     )
                 elif angle.kind == "github":
                     hits = await fetch_github_fallback(

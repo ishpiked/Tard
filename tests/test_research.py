@@ -493,5 +493,230 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
             await http.aclose()
 
 
+class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def test_sports_and_market_routing_and_mismatch_filters(self):
+        la_liga = build_search_request("what's the la liga standing")
+        self.assertEqual(la_liga.intent, "sports")
+        self.assertEqual(la_liga.entity, "La Liga")
+        la_angles = plan_research_angles(la_liga, max_angles=8, include_rasp=True)
+        self.assertIn("standings", {a.kind for a in la_angles})
+        self.assertIn("bing_news", {a.kind for a in la_angles})
+        self.assertIn("publisher_rss", {a.kind for a in la_angles})
+
+        barca = build_search_request("any news related to barcelona's fixture")
+        self.assertEqual(barca.intent, "sports")
+        self.assertEqual(barca.entity, "Barcelona")
+        barca_angles = plan_research_angles(barca, max_angles=8, include_rasp=True)
+        self.assertIn("sports_team", {a.kind for a in barca_angles})
+        self.assertIn("football", {a.section for a in barca_angles})
+        self.assertNotIn("related", barca.entity.lower())
+
+        ton = build_search_request("what's the price of TON in today's market")
+        self.assertEqual(ton.intent, "market")
+        self.assertEqual(ton.entity, "Toncoin (TON)")
+        ton_angles = plan_research_angles(ton, max_angles=8, include_rasp=True)
+        self.assertIn("market", {a.kind for a in ton_angles})
+        self.assertIn("crypto", {a.section for a in ton_angles})
+        self.assertTrue(all("(" not in a.query for a in ton_angles if a.kind in {"bing_news", "gnews", "yahoo_news"}))
+
+        from services.search import rank_search_results
+        # Handball match must be rejected for Barcelona football fixture query.
+        barca_ranked = rank_search_results({
+            "results": [
+                {
+                    "title": "Industria Kielce vs FC Barcelona",
+                    "url": "https://handball.example/kielce-barca",
+                    "content": "Handball Champions League preview for FC Barcelona on December 26.",
+                },
+                {
+                    "title": "FC Barcelona next La Liga fixture confirmed",
+                    "url": "https://football.example/barca-fixture",
+                    "content": "Barcelona face Real Sociedad in their next La Liga match on Sunday.",
+                },
+            ]
+        }, barca)
+        self.assertEqual([r.url for r in barca_ranked], ["https://football.example/barca-fixture"])
+
+        # Commodity boom must be rejected for TON crypto market query.
+        ton_ranked = rank_search_results({
+            "results": [
+                {
+                    "title": "2000s commodities boom",
+                    "url": "https://wiki.example/boom",
+                    "content": "Oil tankers and LME zinc surged per metric ton during the commodities boom.",
+                },
+                {
+                    "title": "Toncoin (TON) climbs 4% today",
+                    "url": "https://crypto.example/ton-price",
+                    "content": "TON is trading at $5.42 USD with strong 24h volume.",
+                },
+            ]
+        }, ton)
+        self.assertEqual([r.url for r in ton_ranked], ["https://crypto.example/ton-price"])
+
+    async def test_espn_json_standings_team_schedule_and_crypto_apis(self):
+        from services.crawler import (
+            fetch_bing_news_rss_fallback,
+            fetch_crypto_market_fallback,
+            fetch_sports_standings_fallback,
+            fetch_sports_team_fallback,
+        )
+
+        async def handler(request):
+            host = request.url.host
+            path = request.url.path
+            if host == "site.api.espn.com" and path.endswith("/esp.1/standings"):
+                return httpx.Response(200, json={"children": [{"standings": {
+                    "seasonDisplayName": "2026-27",
+                    "entries": [
+                        {"team": {"displayName": "Barcelona"}, "stats": [
+                            {"name": "rank", "displayValue": "1"},
+                            {"name": "gamesPlayed", "displayValue": "18"},
+                            {"name": "wins", "displayValue": "14"},
+                            {"name": "ties", "displayValue": "2"},
+                            {"name": "losses", "displayValue": "2"},
+                            {"name": "pointDifferential", "displayValue": "+31"},
+                            {"name": "points", "displayValue": "44"},
+                        ]},
+                        {"team": {"displayName": "Real Madrid"}, "stats": [
+                            {"name": "rank", "displayValue": "2"},
+                            {"name": "gamesPlayed", "displayValue": "18"},
+                            {"name": "wins", "displayValue": "13"},
+                            {"name": "ties", "displayValue": "2"},
+                            {"name": "losses", "displayValue": "3"},
+                            {"name": "pointDifferential", "displayValue": "+25"},
+                            {"name": "points", "displayValue": "41"},
+                        ]},
+                    ],
+                }}]})
+            if host == "site.api.espn.com" and path.endswith("/esp.1/teams"):
+                return httpx.Response(200, json={"sports": [{"leagues": [{"teams": [
+                    {"team": {"id": "83", "displayName": "Barcelona", "shortDisplayName": "Barcelona", "location": "Barcelona"}},
+                ]}]}]})
+            if host == "site.api.espn.com" and path.endswith("/teams/83/schedule"):
+                return httpx.Response(200, json={"events": [
+                    {
+                        "name": "Barcelona vs Atletico Madrid",
+                        "date": "2027-01-04T20:00Z",
+                        "league": {"name": "La Liga"},
+                        "competitions": [{"status": {"type": {"completed": False}}, "venue": {"fullName": "Camp Nou"}}],
+                    },
+                ]})
+            if host == "site.api.espn.com" and path.endswith("/esp.1/news"):
+                return httpx.Response(200, json={"articles": [{
+                    "headline": "Barcelona prepare squad for Atletico clash",
+                    "description": "Training update ahead of the weekend fixture.",
+                    "published": "2026-12-27T04:00:00Z",
+                    "links": {"web": {"href": "https://www.espn.com/soccer/story/_/id/999"}},
+                }]})
+            if host == "api.coingecko.com" and path == "/api/v3/coins/markets":
+                return httpx.Response(200, json=[{
+                    "id": "the-open-network",
+                    "symbol": "ton",
+                    "name": "Toncoin",
+                    "current_price": 5.42,
+                    "price_change_percentage_24h": 3.15,
+                    "price_change_percentage_7d_in_currency": 7.4,
+                    "market_cap": 13500000000,
+                    "total_volume": 420000000,
+                    "high_24h": 5.55,
+                    "low_24h": 5.18,
+                    "market_cap_rank": 10,
+                    "last_updated": "2026-12-27T05:00:00Z",
+                }])
+            if host == "www.bing.com" and path == "/news/search":
+                xml = (
+                    '<?xml version="1.0"?><rss version="2.0"><channel>'
+                    '<item><title>TON rallies on Telegram growth</title>'
+                    '<link>https://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fwww.coindesk.com%2Fton-rally</link>'
+                    '<description>Toncoin rose 3% today.</description>'
+                    '<pubDate>Sun, 27 Dec 2026 04:00:00 GMT</pubDate></item>'
+                    '</channel></rss>'
+                )
+                return httpx.Response(200, text=xml, headers={"content-type": "application/rss+xml"})
+            return httpx.Response(404)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            standings = await fetch_sports_standings_fallback(http, "La Liga standings", deadline)
+            self.assertEqual(len(standings), 1)
+            self.assertEqual(standings[0].source, "espn_standings")
+            self.assertIn("| 1 | Barcelona | 18 | 14 | 2 | 2 | +31 | 44 |", standings[0].extra_tables[0])
+            self.assertIn("| 2 | Real Madrid | 18 | 13 | 2 | 3 | +25 | 41 |", standings[0].extra_tables[0])
+
+            team_hits = await fetch_sports_team_fallback(http, "barcelona fixture news", deadline)
+            sources = {h.source for h in team_hits}
+            self.assertIn("espn_schedule", sources)
+            self.assertIn("espn_news", sources)
+            self.assertTrue(any("Atletico Madrid" in h.content for h in team_hits))
+
+            ton_hits = await fetch_crypto_market_fallback(http, "what's the price of TON in today's market", deadline)
+            self.assertTrue(any(h.source == "coingecko_api" for h in ton_hits))
+            cg = next(h for h in ton_hits if h.source == "coingecko_api")
+            self.assertIn("$5.4200", cg.content)
+            self.assertIn("+3.15%", cg.content)
+
+            bing_hits = await fetch_bing_news_rss_fallback(http, "Toncoin price", deadline)
+            self.assertEqual(len(bing_hits), 1)
+            self.assertEqual(bing_hits[0].url, "https://www.coindesk.com/ton-rally")
+        finally:
+            await http.aclose()
+
+    def test_rich_formatting_containers_prices_tables_and_recovery(self):
+        from services.formatting import format_answer
+        from services.messaging import is_valid_rich_html, recover_rich_blocks
+
+        # Currency/price prose must NEVER turn into <tg-math>.
+        price_text = "TON is ==$5.42== (+3.15%), range $5.18 to $5.55, market cap $13.5B."
+        price_html = format_answer(price_text)
+        self.assertNotIn("<tg-math>", price_html)
+        self.assertIn("<mark>$5.42</mark>", price_html)
+        self.assertTrue(is_valid_rich_html(price_html))
+
+        # Spaced container + nested container + unclosed trailing container + bullets in callout.
+        nested = (
+            "::: details More info\n"
+            "Summary line.\n\n"
+            "::: note Heads up\n"
+            "- Point one\n"
+            "- Point two\n"
+            ":::\n"
+            ":::"
+        )
+        nested_html = format_answer(nested)
+        self.assertIn("<details><summary>More info</summary>", nested_html)
+        self.assertIn("<blockquote><b>Heads up</b><br/>• Point one<br/>• Point two</blockquote>", nested_html)
+        self.assertTrue(is_valid_rich_html(nested_html))
+
+        # Unclosed container at EOF still renders natively.
+        unclosed = "::: footer\nLive data snapshot as of Dec 27."
+        unclosed_html = format_answer(unclosed)
+        self.assertEqual(unclosed_html, "<footer>Live data snapshot as of Dec 27.</footer>")
+        self.assertTrue(is_valid_rich_html(unclosed_html))
+
+        # Table with 2-dash separator, escaped pipe, and omitted trailing cell stays a real table.
+        table_md = (
+            "::: table striped compact Standings\n"
+            "Table: Top 2\n"
+            "| Team | Note | Pts |\n"
+            "| -- | -- | -- |\n"
+            "| Barca | A \\| B | 44 |\n"
+            "| Madrid | Trailing omitted |\n"
+            ":::"
+        )
+        table_html = format_answer(table_md)
+        self.assertIn("<table striped compact>", table_html)
+        self.assertIn("<caption>Standings</caption>", table_html)
+        self.assertIn("<td>A | B</td>", table_html)
+        self.assertIn("<td></td>", table_html)
+        self.assertTrue(is_valid_rich_html(table_html))
+
+        # recover_rich_blocks auto-closes unclosed inline tags without stripping formatting.
+        recovered = recover_rich_blocks("<p><b>Price: $5.42</p>")
+        self.assertIn("<b>Price: $5.42</b>", recovered)
+        self.assertTrue(is_valid_rich_html(recovered))
+
+
 if __name__ == "__main__":
     unittest.main()

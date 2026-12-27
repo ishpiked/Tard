@@ -28,8 +28,10 @@ from services.crawler import (
     _TTLCache,
     bm25_select_sections,
     condense_search_query,
+    detect_market_query,
     detect_news_section,
     detect_sports_league,
+    detect_sports_team,
     extract_page_content,
     is_safe_public_url,
     run_fallback_providers,
@@ -79,8 +81,9 @@ _AUTOMATIC_SEARCH = re.compile(
     r"(?:anything|what) happened (?:in|with|around|today|this week)|"
     r"what (?:changed in|are people saying about)|(?:time|date) is it in|updates? (?:on|about)|"
     r"who (?:runs|leads|owns|won)|(?:is|are) .+ (?:down|open|available|still (?:supported|active))|"
-    r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?) (?:to|in) "
-    r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)|"
+    r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?) (?:to|in) "
+    r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?)|"
+    r"market\s*cap|stock\s+price|share\s+price|spot\s+price|toncoin|crypto|"
     r"source|sources|citation|citations|reference|references"
     r")\b",
     re.IGNORECASE,
@@ -434,7 +437,8 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
         return _followup_query(body, prior_messages)
     if (_AUTOMATIC_SEARCH.search(masked) or _NEWS_CATEGORY.search(masked)
             or _ARXIV_QUERY.search(masked) or weather
-            or (_SPORTS_SUBJECT.search(masked) and _SPORTS_SCORE_QUERY.search(masked))
+            or detect_market_query(masked) is not None
+            or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None) and _SPORTS_SCORE_QUERY.search(masked))
             or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
         return _make_request(body)
@@ -509,7 +513,7 @@ _INTENT_WORDS = {
     "cost", "costs", "current", "definition", "find", "headline", "headlines",
     "latest", "match", "news", "next", "official", "price", "prices", "score", "scores",
     "source", "sources", "standing", "standings", "table", "league", "point", "points",
-    "position", "positions", "technical", "today", "version", "versions",
+    "position", "positions", "technical", "today", "todays", "version", "versions",
     "weather", "query", "summarize", "need", "information", "info", "details", "updates",
     "work", "recent", "recently", "yesterday", "tomorrow", "tonight", "live", "update",
     "breaking", "forecast", "rain", "snow", "temperature", "humidity", "wind",
@@ -521,6 +525,9 @@ _INTENT_WORDS = {
     "effects", "effect", "best", "studies", "summary", "people", "saying",
     "citations", "citation", "references", "reference", "reviews", "review", "fact",
     "gimme", "let", "some", "anything", "something", "stuff", "things", "give", "show", "tell",
+    "fixture", "fixtures", "schedule", "schedules", "upcoming", "kickoff", "lineup", "lineups",
+    "transfer", "transfers", "injury", "injuries", "rumor", "rumors", "rumour", "rumours",
+    "market", "markets", "spot", "quote", "quotes", "worth", "trading", "mcap", "cap",
     "aaj", "kal", "kya", "hai", "ka", "ki", "ke", "batao", "kaun", "kab",
 }
 
@@ -530,7 +537,10 @@ def _intent_kind(query):
         return "comparison"
     if _WEATHER_QUERY.search(query) and _extract_weather_location(query):
         return "weather"
-    if _SPORTS_SUBJECT.search(query) and _SPORTS_SCORE_QUERY.search(query):
+    if detect_market_query(query) is not None:
+        return "market"
+    if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None)
+            and _SPORTS_SCORE_QUERY.search(query)):
         return "sports"
     if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|"
                  r"implementation|runtime|syntax|technical|versions?)\b", query, re.I):
@@ -547,6 +557,7 @@ _CONVERSATIONAL_NOISE = {
     "plz", "please", "just", "gonna", "wanna", "roundup", "recap", "overview",
     "tldr", "rn", "reddit", "pick", "choose", "should", "kindly", "btw",
     "right", "now", "better", "everything", "everyone", "everybody",
+    "related", "regarding", "concerning", "about",
 }
 
 
@@ -555,16 +566,24 @@ def _entity_from_query(query):
         location = _extract_weather_location(query)
         if location:
             return location
+    market = detect_market_query(query)
+    if market is not None:
+        return market.get("label") or market.get("symbol") or ""
+    if detect_sports_team(query) is not None and _SPORTS_SCORE_QUERY.search(query):
+        return detect_sports_team(query)[0]
     terms = _query_terms(query) - _INTENT_WORDS - _CONVERSATIONAL_NOISE
     if re.search(r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)\b", query, re.I):
         terms = {term for term in terms if not term.isnumeric()}
     if _NEWS_CATEGORY.search(query):
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
                   "day", "summary", "tech", "technology", "science", "business", "sport", "sports"}
-    if _SPORTS_SUBJECT.search(query) and _SPORTS_SCORE_QUERY.search(query):
+    if (_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None) and _SPORTS_SCORE_QUERY.search(query):
         league = detect_sports_league(query)
         if league is not None:
             return league[0]
+        team_info = detect_sports_team(query)
+        if team_info is not None:
+            return team_info[0]
         teams = terms - {term for term in terms if _SPORTS_SUBJECT.fullmatch(term)}
         terms = teams or terms
     return " ".join(word for word in _WORD.findall(query) if word.lower() in terms)
@@ -657,7 +676,7 @@ def _authority_score(url, intent):
     )
     if intent == "technical" and official:
         return 1.0
-    if intent == "news" and (
+    if intent in {"news", "sports", "market"} and (
         ".gov" in host
         or ".edu" in host
         or "news" in host
@@ -667,9 +686,52 @@ def _authority_score(url, intent):
         or "theverge." in host
         or "techcrunch." in host
         or "arstechnica." in host
+        or "espn." in host
+        or "skysports." in host
+        or "coindesk." in host
+        or "cointelegraph." in host
+        or "coingecko." in host
+        or "coinmarketcap." in host
+        or "binance." in host
+        or "coinbase." in host
+        or "finance.yahoo." in host
+        or "aljazeera." in host
+        or "npr.org" in host
     ):
         return 1.5
     return 0.0
+
+
+_WRONG_SPORT_PATTERN = re.compile(
+    r"\b(?:handball|basketball|futsal|roller\s+hockey|volleyball|rugby|women(?:'s)?\s+handball|kielce)\b",
+    re.IGNORECASE,
+)
+_WRONG_COMMODITY_PATTERN = re.compile(
+    r"\b(?:commodit(?:y|ies)\s+boom|metric\s+tons?|oil\s+tankers?|lme\s+zinc|bulk\s+carrier|shipping\s+ton)\b",
+    re.IGNORECASE,
+)
+_LIVE_STRUCTURED_SOURCES = frozenset({
+    "open_meteo",
+    "espn_standings",
+    "espn_schedule",
+    "coingecko_api",
+    "coinbase_api",
+    "binance_api",
+    "kraken_api",
+    "yahoo_finance",
+    "frankfurter_fx",
+})
+_LIVE_SOURCE_BOOSTS = {
+    "espn_standings": 22.0,
+    "espn_schedule": 20.0,
+    "coingecko_api": 22.0,
+    "binance_api": 20.0,
+    "coinbase_api": 19.0,
+    "kraken_api": 18.0,
+    "yahoo_finance": 20.0,
+    "frankfurter_fx": 20.0,
+    "open_meteo": 12.0,
+}
 
 
 def _matches_subject(request, terms, matched, content):
@@ -683,6 +745,24 @@ def _matches_subject(request, terms, matched, content):
     # of the rest of a longer question.
     words = _WORD.findall(request.entity or request.query)
     anchors = {word.lower() for word in words if word[:1].isupper() or word[:1].isdigit()} & terms
+    if request.intent == "market":
+        # Allow matching either the full crypto name ("Toncoin") or ticker ("TON").
+        market = detect_market_query(request.query)
+        if market and market["kind"] in {"crypto", "crypto_or_stock"}:
+            sym = market["symbol"].lower()
+            label_toks = _query_terms(market.get("label", ""))
+            hay_toks = _query_terms(content)
+            if _WRONG_COMMODITY_PATTERN.search(content):
+                return False
+            if sym in matched or (label_toks & matched) or sym in hay_toks:
+                return True
+        if anchors and not anchors.issubset(matched):
+            return False
+        return True
+    if request.intent == "sports" and detect_sports_team(request.query) is not None:
+        if (not _WRONG_SPORT_PATTERN.search(request.query)
+                and _WRONG_SPORT_PATTERN.search(content)):
+            return False
     if anchors and not anchors.issubset(matched):
         return False
     if not anchors and len(matched) < min(2, len(terms)):
@@ -827,10 +907,15 @@ def _parse_results(data, request):
             continue
         haystack = _query_terms(f"{title} {content}")
         matched = entity_terms & haystack
-        if not _matches_subject(request, entity_terms, matched, content):
+        if not _matches_subject(
+            request,
+            entity_terms,
+            matched,
+            f"{title} {content}" if request.intent in {"sports", "market"} else content,
+        ):
             # Section-scoped news feeds are already curated by topic/region.
             item_source = _coerce_text(item.get("source"))
-            if not (request.categories == "news" and item_source in {"bbc_rss", "google_news_rss"}):
+            if not (request.categories == "news" and item_source in {"bbc_rss", "google_news_rss", "publisher_rss", "bing_news_rss"} and not entity_terms):
                 continue
         published_at = _parse_published_at(item)
         if _outside_window(published_at, request):
@@ -841,7 +926,10 @@ def _parse_results(data, request):
         authority = _authority_score(url, request.intent)
         freshness = _freshness_score(published_at, request.intent)
         item_source = _coerce_text(item.get("source"))
-        if item_source in {"bbc_rss", "google_news_rss"} and request.categories == "news":
+        if (item_source in {"bbc_rss", "google_news_rss", "bing_news_rss", "yahoo_news_rss", "publisher_rss", "espn_news"}
+                and request.categories == "news") or (
+                request.intent in {"sports", "market"}
+                and item_source in {"bing_news_rss", "yahoo_news_rss", "publisher_rss", "espn_news"}):
             authority += 1.5
         score = (
             (4.0 if exact_entity else 0.0)
@@ -1258,8 +1346,8 @@ class SearchClient:
     def _hits_to_results(self, hits, request):
         parsed = []
         for hit in hits:
-            if hit.source in {"open_meteo", "espn_standings"}:
-                boost = 18.0 if hit.source == "espn_standings" else 12.0
+            if hit.source in _LIVE_STRUCTURED_SOURCES:
+                boost = _LIVE_SOURCE_BOOSTS.get(hit.source, 16.0)
                 parsed.append(SearchResult(
                     title=hit.title,
                     url=hit.url,
@@ -1465,7 +1553,7 @@ class SearchClient:
         results = tuple(reranked)
 
         # Prefer cross-domain + community diversity in final dossier.
-        select_limit = max(self.max_crawl_pages, 6)
+        select_limit = max(self.max_crawl_pages, 8)
         selected = _select_results(results, request, limit=select_limit)
         await self._emit(
             on_event,
@@ -1475,7 +1563,7 @@ class SearchClient:
         linked_pages_crawled = 0
         if self.enable_direct_crawl:
             selected, hop1_pages = await self._enrich_with_articles_pages(selected, request, deadline, on_event)
-            # Hop-2 linked-page crawl: follow up to 2 highest-signal outbound links
+            # Hop-2 linked-page crawl: follow up to 4 highest-signal cross-domain outbound links
             # discovered inside Wave 1's crawled pages when time allows.
             if hop1_pages and _deadline_remaining(deadline) >= 2.2:
                 existing_urls = {r.url for r in results} | set(hop1_pages.keys())
@@ -1485,7 +1573,7 @@ class SearchClient:
                     request.query,
                     request.entity,
                     related_topics,
-                    limit=2,
+                    limit=4,
                 )
                 if hop2_urls:
                     await self._emit(
@@ -1495,9 +1583,9 @@ class SearchClient:
                     hop2_pages = await self.crawler.crawl_many(
                         hop2_urls,
                         deadline=deadline,
-                        max_pages=2,
-                        min_ready=1,
-                        straggler_grace_seconds=1.0,
+                        max_pages=4,
+                        min_ready=2,
+                        straggler_grace_seconds=1.2,
                     )
                     extra_results = []
                     for hop_url, page in hop2_pages.items():
@@ -1609,7 +1697,7 @@ class SearchClient:
         if self.enable_direct_crawl and self.crawler is not None:
             crawl_candidates = [
                 r for r in results[:self.max_crawl_pages]
-                if r.source not in {"weather", "open_meteo", "espn_scoreboard", "espn_standings", "reddit_oauth"}
+                if r.source not in (_LIVE_STRUCTURED_SOURCES | {"weather", "espn_scoreboard", "reddit_oauth"})
                 and r.url
                 and not (urlsplit(r.url).hostname or "").lower().endswith("news.google.com")
                 and not is_reddit_url(r.url)
@@ -1627,6 +1715,8 @@ class SearchClient:
                     [r.url for r in crawl_candidates],
                     deadline=deadline,
                     max_pages=self.max_crawl_pages,
+                    min_ready=min(5, len(crawl_candidates)),
+                    straggler_grace_seconds=1.8,
                 )
                 # For any URL the direct crawler could not fetch (e.g. JS/blocked), try Rasp /link=.
                 missed = [
@@ -2082,6 +2172,18 @@ def format_search_evidence(outcome, *, request=None):
     )
     if has_tables:
         format_hint += " Structured tables were extracted; preserve key figures cleanly in a compact table when useful."
+    if intent == "market":
+        format_hint += (
+            " Lead with the exact live price highlighted with ==...==, followed by a compact table "
+            "of Price, 24h Change, Market Cap, and 24h Volume/Range (if present), and a short :::footer "
+            "noting the timestamp without URLs."
+        )
+    elif intent == "sports":
+        format_hint += (
+            " For standings include a crisp native Markdown table with Pos, Team, GP/W/D/L/GD/Pts "
+            "(do not omit available teams). For fixtures/schedules include a compact table of Date (UTC), "
+            "Fixture, and Competition plus any key news bullets."
+        )
     if has_faqs:
         format_hint += " Extracted FAQ details are included; answer matching subquestions directly."
 
@@ -2117,7 +2219,7 @@ def format_search_evidence(outcome, *, request=None):
         lines.append("Research coverage: " + json.dumps(research_meta, ensure_ascii=False))
     records = []
     publishers = {}
-    for result in outcome.results[:6]:
+    for result in outcome.results[:8]:
         excerpts = []
         for chunk in result.chunks[:3] or (SearchChunk(result.content),):
             text = _strip_urls(chunk.text)[:1050]
