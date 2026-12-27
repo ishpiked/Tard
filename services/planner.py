@@ -92,6 +92,7 @@ def _is_safe_http_url(url: str) -> tuple[bool, str]:
         return False, "invalid"
     try:
         parsed = urlsplit(url.strip())
+        port = parsed.port
     except ValueError:
         return False, "invalid"
     if parsed.scheme not in {"http", "https"}:
@@ -99,7 +100,7 @@ def _is_safe_http_url(url: str) -> tuple[bool, str]:
     host = (parsed.hostname or "").strip().lower()
     if not host or parsed.username is not None or parsed.password is not None:
         return False, "unsafe"
-    if parsed.port == 0 or re.search(r"[\s\\]", url):
+    if port == 0 or re.search(r"[\s\\]", url):
         return False, "invalid"
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return False, "private_host"
@@ -313,6 +314,15 @@ def _looks_like_followup_detail(question: str) -> bool:
     return False
 
 
+def _research_subject(context):
+    from services.search import _PRIVATE
+
+    subject = getattr(context, "subject", "") or ""
+    if _PRIVATE.search(subject) or re.search(r"[:/\n]", subject):
+        return ""
+    return subject
+
+
 def _build_followup_plan(
     message,
     question: str,
@@ -344,7 +354,7 @@ def _build_followup_plan(
     if not (quote or research_context is not None or has_parent):
         return None
 
-    subject = quote or question or (getattr(research_context, "subject", "") if research_context else "")
+    subject = quote or _research_subject(research_context) or question
     subject = " ".join((subject or "").split())[:500]
     if not subject:
         return None
@@ -362,8 +372,7 @@ def _build_followup_plan(
                     picked = article_sources[idx]
                     selected_sources = [picked]
                     known_urls = (picked.url,)
-                    if not subject or subject == question:
-                        subject = picked.title or picked.content[:200] or subject
+                    subject = picked.title or picked.content[:200] or subject
                 break
 
     topics = split_followup_topics(subject, max_topics=3)
@@ -371,7 +380,8 @@ def _build_followup_plan(
     # Also add the user's own request when it contains concrete detail.
     cleaned_question = " ".join((question or "").split()).strip()
     if cleaned_question and len(cleaned_question) > 18 and not _FOLLOWUP_DETAIL_CUE.fullmatch(cleaned_question.lower()):
-        queries = [cleaned_question[:220], *queries]
+        detail = f"{subject} {cleaned_question}" if not quote and subject != cleaned_question else cleaned_question
+        queries = [detail[:220], *queries]
         # dedupe while preserving order
         seen_q = set()
         deduped = []
@@ -419,12 +429,19 @@ def plan_request(
     research_context=None,
 ) -> RequestPlan:
     """Single shared planner for chat and Guest Mode before any network activity."""
+    from services.crawler import wants_fixture
     from services.search import SearchRequest, build_search_request
 
     raw = request_text or ""
     # Extract links from message entities/rich content BEFORE stripping mentions.
     cleaned = latest_request_text(raw, bot_username)
     question = "" if cleaned == "(The latest message only mentions the bot.)" else cleaned
+    # Addressing has already been checked. Keep a leading salutation out of public
+    # factual queries without treating it as another group trigger.
+    question = re.sub(
+        r"^@[a-zA-Z0-9_]{3,32}[,:\s]+(?=(?:what|when|who|where|which|how)\b)",
+        "", question, flags=re.I,
+    )
 
     # Check explicit offline / do-not-open / code-only BEFORE URL extraction or routing.
     if is_offline_request(question):
@@ -437,6 +454,16 @@ def plan_request(
 
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
     is_reply_target = False
+    subject = _research_subject(research_context)
+    if not urls and not has_media and not getattr(message, "quote", None) and subject:
+        # Use only the stored topic of this exact delivered reply. Its citations
+        # aren't user-supplied links to open instead of searching a new question.
+        prior_messages = [{"role": "user", "content": subject}]
+        if wants_fixture(question):
+            req = build_search_request(question, prior_messages)
+            if req and req.intent == "sports":
+                return RequestPlan(operation="search", question=question, subject=req.entity,
+                                   is_reply_target=True, search_request=req)
 
     if not urls and message is not None:
         parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)

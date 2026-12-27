@@ -21,12 +21,7 @@ from config.settings import (
     SEARCH_RESEARCH_ENABLED,
     SEARCH_RESEARCH_MAX_ANGLES,
 )
-from services.budget import (
-    MAX_ESTIMATED_INPUT_TOKENS,
-    MAX_INPUT_CHARS,
-    check_input_budget,
-    remaining_input_chars,
-)
+from services.budget import check_input_budget, remaining_input_chars
 from services.crawler import (
     DocumentResult,
     FallbackHit,
@@ -40,9 +35,12 @@ from services.crawler import (
     detect_sports_league,
     detect_sports_team,
     extract_page_content,
+    fetch_mwmbl_fallback,
     fetch_searxng_fallback,
     is_safe_public_url,
+    other_squad,
     run_fallback_providers,
+    wants_fixture,
 )
 from services.direct_urls import (
     INDEX_KINDS,
@@ -51,11 +49,11 @@ from services.direct_urls import (
     discover_articles_from_page,
     rank_discovered_articles,
 )
-from services.formatting import resolve_citations_in_rich_html
 from services.intent import acknowledgement, lookup_start, request_body, skip_lookup
 from services.planner import canonicalize_url, extract_public_urls, is_offline_request
 from services.reddit import create_reddit_client, is_reddit_url, parse_reddit_target
 from services.research import (
+    ResearchAngle,
     fuse_ranked_results,
     plan_linked_angles,
     plan_research_angles,
@@ -91,7 +89,7 @@ _AUTOMATIC_SEARCH = re.compile(
     r"score|scores|standing|standings|points?\s+table|league\s+table|table\s+top|"
     r"price|prices|cost|costs|"
     r"weather|forecast|exchange rates?|breaking|trending|"
-    r"release date|release notes|launch date|releasing|coming out|next (?:match|game|race|episode)|"
+    r"release date|release notes|launch date|releasing|coming out|fixtures?|next (?:match|game|race|episode)|"
     r"outage|in stock|on sale|tickets? (?:available|sales?)|official (?:docs|website)|"
     r"who(?: is|'s) .*(?:ceo|president|prime minister|governor|leading|table\s+top|top\s+of)|"
     r"what(?:'s| is) (?:happening|going on|new) (?:in|with|around)|"
@@ -140,7 +138,7 @@ _CONTEXTUAL_PRONOUN = re.compile(
 )
 _FOLLOW_UP_LOOKUP = re.compile(
     r"\b(?:"
-    r"next|latest|current|today|score|scores|standings|"
+    r"next|latest|current|today|score|scores|standings|fixtures?|schedule|opponent|play(?:ing)?|"
     r"price|prices|cost|costs|weather|forecast|version|versions|"
     r"source|sources|citation|citations|reference|references|"
     r"look|lookup|find|search|check|browse|release|available|support"
@@ -303,7 +301,7 @@ def _query_label(query):
 def _domains(results):
     domains = []
     for result in results:
-        domain = urlsplit(result.url).hostname
+        domain = (urlsplit(result.url).hostname or "").removeprefix("www.")
         if domain and domain not in domains:
             domains.append(domain)
         if len(domains) == 3:
@@ -404,12 +402,21 @@ def _extract_league_from_prior(prior_messages):
 
 
 def _followup_query(text, prior_messages):
+    prior = _latest_prior_request(prior_messages)
+    if prior and wants_fixture(text) and not detect_sports_team(text):
+        team = detect_sports_team(prior)
+        if team:
+            league = detect_sports_league(text)
+            if not league and re.search(r"\b(?:league|same competition)\b", text, re.I):
+                league = detect_sports_league(prior)
+            if league or re.search(r"\b(?:play|playing|against|opponent|face|facing|fixtures?)\b", text, re.I):
+                competition = f" {league[0]}" if league else ""
+                return _make_request(f"{team[0]} next{competition} fixture")
     # Handle "what's the league standing?" / "table?" / "next fixture?" right after a club or league turn.
     if _SPORTS_SCORE_QUERY.search(text) and re.search(r"\b(?:league|standing|standings|table|points?|top|position)\b", text, re.I):
         league_label = _extract_league_from_prior(prior_messages)
         if league_label:
             return _make_request(f"{league_label} standings")
-    prior = _latest_prior_request(prior_messages)
     if not prior:
         return None
     prior = _extract_explicit_query(prior) or prior
@@ -510,7 +517,12 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
     if re.search(r"\b(?:i|me|you)\b", public_question, re.I):
         return None
     weather = _WEATHER_QUERY.search(masked) and _extract_weather_location(masked)
+    if (prior_messages and wants_fixture(masked) and not detect_sports_team(masked)
+            and (re.search(r"\b(?:they|their|them)\b", masked, re.I)
+                 or re.fullmatch(r"(?:and |what about )?(?:the )?next (?:match|game|fixture|opponent)\W*", masked, re.I))):
+        return _followup_query(body, prior_messages)
     if (_CONTEXTUAL_PRONOUN.search(masked) and _FOLLOW_UP_LOOKUP.search(masked)
+            and not (detect_sports_team(masked) and wants_fixture(masked))
             and not re.search(r"\b(?:news about|compare|versus)\b", masked, re.I) and not weather):
         return _followup_query(body, prior_messages)
     if (_AUTOMATIC_SEARCH.search(masked) or _NEWS_CATEGORY.search(masked)
@@ -518,7 +530,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
             or detect_market_query(masked) is not None
             or detect_market_overview_query(masked) is not None
             or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None or detect_sports_league(masked) is not None)
-                and _SPORTS_SCORE_QUERY.search(masked))
+                and (_SPORTS_SCORE_QUERY.search(masked) or wants_fixture(masked)))
             or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
         direct_req = _make_request(body)
@@ -563,8 +575,10 @@ def _make_request(query, *, research=False, optional=False):
         fallback_query = f"{entity} official documentation"
     elif news:
         fallback_query = entity or "top world news"
-    elif re.search(r"\bnext\s+(?:match|game)\b", query, re.I):
-        fallback_query = f"{entity} schedule"
+    elif intent == "sports" and wants_fixture(query):
+        league = detect_sports_league(query)
+        competition = f" {league[0]}" if league and league[0] != entity else ""
+        fallback_query = f"{entity}{competition} fixtures schedule"
     elif entity.casefold() != query.casefold():
         fallback_query = entity
     elif multiple:
@@ -633,7 +647,7 @@ def _intent_kind(query):
             or re.search(r"\b(?:stock|stocks|share\s+price|market\s+cap|trading\s+at)\b", query, re.I)):
         return "market"
     if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None or detect_sports_league(query) is not None)
-            and (_SPORTS_SCORE_QUERY.search(query)
+            and (_SPORTS_SCORE_QUERY.search(query) or wants_fixture(query)
                  or (detect_sports_league(query) is not None
                      and re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I)))):
         return "sports"
@@ -683,7 +697,7 @@ def _entity_from_query(query):
     market = detect_market_query(query)
     if market is not None:
         return market.get("label") or market.get("symbol") or ""
-    if detect_sports_team(query) is not None and (_SPORTS_SCORE_QUERY.search(query) or _NEWS_CATEGORY.search(query)):
+    if detect_sports_team(query) is not None and (_SPORTS_SCORE_QUERY.search(query) or _NEWS_CATEGORY.search(query) or wants_fixture(query)):
         return detect_sports_team(query)[0]
     terms = _query_terms(query) - _INTENT_WORDS - _CONVERSATIONAL_NOISE
     if re.search(r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)\b", query, re.I):
@@ -692,8 +706,6 @@ def _entity_from_query(query):
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
                   "day", "summary", "tech", "technology", "science", "business", "sport", "sports",
                   "story", "stories", "daily", "feed", "pull", "up", "fetch", "grab", "bring", "get"}
-    if detect_sports_team(query) is not None and (_SPORTS_SCORE_QUERY.search(query) or _NEWS_CATEGORY.search(query)):
-        return detect_sports_team(query)[0]
     if (detect_sports_league(query) is not None
             and (_SPORTS_SCORE_QUERY.search(query)
                  or re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I))):
@@ -998,7 +1010,7 @@ def _select_results(results, request, *, limit=3):
     primary, additional = [], []
     domains = set()
     for result in results:
-        domain = urlsplit(result.url).hostname
+        domain = (urlsplit(result.url).hostname or "").removeprefix("www.")
         (additional if domain in domains else primary).append(result)
         domains.add(domain)
     candidates = primary + additional if (request.requires_multiple or limit > 3) else primary
@@ -1008,6 +1020,54 @@ def _select_results(results, request, *, limit=3):
                 chunks=result.chunks[:max_chunks] or (SearchChunk(result.content),))
         for index, result in enumerate(candidates[:limit], 1)
     )
+
+
+_FIXTURE_CONTENT = re.compile(
+    r"\b(?:fixtures?|schedule|kick\s*off|next (?:match|game|opponent)|vs|"
+    r"hosts?|faces?|play(?:s|ing)? against|travel to|takes? on)\b", re.I,
+)
+
+
+def _next_opponent_terms(results, request):
+    if (request.intent == "sports" and not request.requires_multiple
+            and re.search(r"\b(?:next|upcoming|who)\b", request.query, re.I)):
+        match = next((r.facts[0] for r in results if r.source == "espn_schedule" and r.facts), "")
+        return _query_terms(match) - _query_terms(request.entity) - {"vs", "fc", "cf", "sc"}
+    return set()
+
+
+def _final_evidence(results, request, limit):
+    """Rank information from opened pages ahead of leads, then assign stable citation IDs."""
+    fixtures = request.intent == "sports" and wants_fixture(request.query)
+    league = detect_sports_league(request.query) if fixtures else None
+    team = detect_sports_team(request.query) if fixtures else None
+    opponent = _next_opponent_terms(results, request)
+    ranked = []
+    for result in results:
+        if result.source == "mwmbl" and not result.crawled:
+            continue
+        text = f"{result.title} {result.content}"
+        bonus = 1.5 if result.crawled else 0
+        if fixtures:
+            if result.source == "espn_schedule":
+                bonus += 50
+            else:
+                # A sidebar listing the next game is common on old match pages.
+                if opponent and not opponent.intersection(_query_terms(result.title)):
+                    continue
+                if team and other_squad(result.title) != other_squad(request.query):
+                    continue
+                if (not _FIXTURE_CONTENT.search(text)
+                        or not _query_terms(request.entity).intersection(_query_terms(text))):
+                    continue
+                if league and team and detect_sports_league(text) != league:
+                    continue
+                if result.published_at and datetime.now(timezone.utc) - result.published_at > timedelta(days=30):
+                    continue
+        if result.crawled:
+            bonus += min(4, len(_ask_terms(request.query) & _query_terms(text)))
+        ranked.append(replace(result, score=result.score + bonus))
+    return _select_results(_merge_results(ranked, ()), request, limit=limit)
 
 
 def _parse_results(data, request):
@@ -1034,7 +1094,7 @@ def _parse_results(data, request):
         url = url.strip()
         content = content.strip()[:4000]
         canonical = _canonical_url(url)
-        if not title or not content or canonical is None:
+        if not title or not content or canonical is None or not is_safe_public_url(url, allow_pdf=True):
             continue
         haystack = _query_terms(f"{title} {content}")
         matched = entity_terms & haystack
@@ -1070,6 +1130,8 @@ def _parse_results(data, request):
             + authority
             + freshness
         )
+        if request.intent == "sports" and wants_fixture(request.query) and _FIXTURE_CONTENT.search(title):
+            score += 5
         result = SearchResult(
             title=title,
             url=url,
@@ -1216,6 +1278,29 @@ def _query_route(request):
     return "search", params
 
 
+def _web_query(request):
+    if request.intent == "sports" and wants_fixture(request.query) and request.fallback_query:
+        return request.fallback_query
+    return condense_search_query(request.query, request.entity, intent=request.intent,
+                                 categories=request.categories) or request.query
+
+
+def _needs_more_sources(request, results):
+    if not results:
+        return True
+    if request.intent == "weather":
+        return False
+    if request.intent == "sports" and wants_fixture(request.query):
+        return not any(r.source == "espn_schedule" for r in results)
+    if request.intent == "market":
+        return not any(r.source in _LIVE_STRUCTURED_SOURCES for r in results)
+    if len(_domains(results)) < (3 if request.requires_multiple else 2):
+        return True
+    # Several results can match a name without addressing the requested fact.
+    ask = _ask_terms(request.query) - {"current", "latest", "today", "recent", "official", "sources", "news"}
+    return bool(ask and not any(ask & _query_terms(f"{r.title} {r.content}") for r in results))
+
+
 def _deadline_remaining(deadline):
     return max(0.0, deadline - asyncio.get_running_loop().time())
 
@@ -1326,7 +1411,7 @@ class SearchClient:
             max_entries=_QUERY_CACHE_MAX_ENTRIES,
             ttl_seconds=_QUERY_CACHE_TTL_SECONDS,
         )
-        self._inflight: dict[str, asyncio.Task] = {}
+        self._inflight: dict[tuple, asyncio.Task] = {}
         self._rasp_failure_streak = 0
         self._rasp_circuit_open_until = 0.0
 
@@ -1507,6 +1592,7 @@ class SearchClient:
                     score=boost,
                     published_at=hit.published_at,
                     source=hit.source,
+                    facts=hit.extra_facts,
                     tables=hit.extra_tables,
                 ))
                 continue
@@ -1536,22 +1622,20 @@ class SearchClient:
         if remaining <= 0.6:
             return ()
         await self._emit(on_event, SearchProgress("fallback"))
-        tasks = [run_fallback_providers(
+        providers = run_fallback_providers(
             self.crawler.http_client,
             request.query,
             request.entity,
             intent=request.intent,
             categories=request.categories,
             deadline=deadline,
-        )]
+        )
+        tasks = []
+        web_query = _web_query(request)
         if self.searxng_base_url and _deadline_remaining(deadline) > 0.8:
-            sx_query = condense_search_query(
-                request.query,
-                request.entity,
-                intent=request.intent,
-                categories=request.categories,
-            ) or request.query
-            tasks.append(self._run_searxng(sx_query, request, deadline))
+            tasks.append(self._run_searxng(web_query, request, deadline))
+        if self.enable_direct_crawl and request.intent not in {"weather", "market"}:
+            tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, web_query, deadline))
         if (
             self.reddit_client is not None
             and self.reddit_client.enabled
@@ -1560,7 +1644,11 @@ class SearchClient:
             tasks.append(self.reddit_client.search(
                 request.entity or request.query, deadline, limit=4, fetch_comments=True,
             ))
-        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        batches = await asyncio.gather(
+            providers,
+            *(asyncio.wait_for(task, _deadline_remaining(deadline)) for task in tasks),
+            return_exceptions=True,
+        )
         hits = []
         for batch in batches:
             if isinstance(batch, list):
@@ -1588,7 +1676,7 @@ class SearchClient:
 
     async def _run_swarm_research(self, request, deadline, on_event, started):
         """Execute multi-angle Wave 1, linked-query Wave 2, RRF fusion, and hop-2 linked crawl."""
-        include_rasp = not self._rasp_circuit_open()
+        include_rasp = bool(self.base_url) and not self._rasp_circuit_open()
         include_reddit = bool(self.reddit_client is not None and self.reddit_client.enabled)
         angles = plan_research_angles(
             request,
@@ -1598,6 +1686,26 @@ class SearchClient:
         )
         if not angles:
             return None
+        web_query = _web_query(request)
+        web_angles = []
+        if self.searxng_base_url:
+            web_angles.append(ResearchAngle("searxng", web_query, "searxng"))
+        if self.enable_direct_crawl and request.entity:
+            lead_query = web_query
+            if request.intent == "sports" and wants_fixture(request.query):
+                lead_query = f"{request.entity} fixtures"
+            web_angles.append(ResearchAngle("web_pages", lead_query, "mwmbl"))
+        # Preserve specialist and explicit community angles in small plans.
+        cap = min(10, self.max_research_angles)
+        for angle in web_angles:
+            if len(angles) >= cap:
+                drop = next((i for i in reversed(range(len(angles)))
+                             if angles[i].kind in {"wiki", "wikidata", "ddg", "yahoo_news",
+                                                   "publisher_rss", "bing_news", "devto", "hn"}), None)
+                if drop is None:
+                    break
+                angles = angles[:drop] + angles[drop + 1:]
+            angles += (angle,)
         await self._emit(
             on_event,
             SearchProgress("researching", query_label=f"{len(angles)} angles"),
@@ -1643,6 +1751,9 @@ class SearchClient:
                 for r in outcome.results
             ]
 
+        async def searxng_angle(query, angle_deadline):
+            return await self._run_searxng(query, request, angle_deadline)
+
         hits_by_angle: dict[str, list[FallbackHit]] = {}
         seen_angles = {(a.kind, a.query.lower()) for a in angles}
 
@@ -1650,8 +1761,10 @@ class SearchClient:
             angles,
             http_client=self.crawler.http_client,
             rasp_runner=rasp_angle,
+            searxng_runner=searxng_angle,
             reddit_client=self.reddit_client,
-            deadline=deadline,
+            stop_on_schedule=request.intent == "sports" and wants_fixture(request.query) and not request.requires_multiple,
+            deadline=deadline - _deadline_remaining(deadline) * 0.5,
         )
         hits_by_angle.update(by_angle1)
         all_hits = [h for batch in by_angle1.values() for h in batch]
@@ -1666,7 +1779,8 @@ class SearchClient:
         if _deadline_remaining(deadline) >= 2.8:
             # Allow Wave 2 Rasp queries only when Rasp was healthy in Wave 1.
             allow_wave2_rasp = (
-                not self._rasp_circuit_open()
+                include_rasp
+                and not self._rasp_circuit_open()
                 and not rasp_failed_in_turn
                 and (rasp_succeeded_in_turn or not any(a.kind == "rasp" for a in angles))
             )
@@ -1678,6 +1792,11 @@ class SearchClient:
                 include_reddit=include_reddit,
                 max_angles=4,
             )
+            if self.searxng_base_url and not any(h.source == "espn_schedule" for h in all_hits):
+                alternate = next((a.query for a in wave2_angles if a.name.startswith("linked_")), None)
+                alternate = alternate or request.fallback_query
+                if alternate and ("searxng", alternate.lower()) not in seen_angles:
+                    wave2_angles = (*wave2_angles[:3], ResearchAngle("searxng_linked", alternate, "searxng"))
             if wave2_angles:
                 wave2_used = True
                 linked_queries = [
@@ -1691,43 +1810,15 @@ class SearchClient:
                     wave2_angles,
                     http_client=self.crawler.http_client,
                     rasp_runner=rasp_angle,
+                    searxng_runner=searxng_angle,
                     reddit_client=self.reddit_client,
-                    deadline=deadline,
+                    deadline=deadline - _deadline_remaining(deadline) * 0.6,
                 )
                 hits_by_angle.update(by_angle2)
                 for batch in by_angle2.values():
                     all_hits.extend(batch)
                 succeeded.extend(ok2)
                 angles_run += count2
-
-        # Configured SearXNG/TardXNG JSON adapter provides general web discovery without hardcoded hosts.
-        if self.searxng_base_url and self.crawler is not None and _deadline_remaining(deadline) > 0.8:
-            sx_query = condense_search_query(
-                request.query,
-                request.entity,
-                intent=request.intent,
-                categories=request.categories,
-            ) or request.query
-            sx_queries: list[tuple[str, str]] = [("searxng", sx_query)]
-            # Use SearXNG for multi-query follow-up/verification when linked topics were discovered.
-            for idx, linked_q in enumerate(linked_queries[:2], 1):
-                clean = " ".join((linked_q or "").split()).strip()
-                if clean and clean.lower() != sx_query.lower():
-                    sx_queries.append((f"searxng_linked_{idx}", clean))
-            # For news/homepage-style questions, also try an "original article" discovery query.
-            if len(sx_queries) < 3 and request.categories == "news" and request.entity:
-                orig_q = f"{request.entity} original report"
-                if orig_q.lower() not in {q.lower() for _, q in sx_queries}:
-                    sx_queries.append(("searxng_original", orig_q))
-            for name, query_text in sx_queries:
-                if _deadline_remaining(deadline) <= 0.8:
-                    break
-                sx_hits = await self._run_searxng(query_text, request, deadline)
-                if sx_hits:
-                    hits_by_angle[name] = sx_hits
-                    all_hits.extend(sx_hits)
-                    succeeded.append(name)
-                    angles_run += 1
 
         if not all_hits:
             return None
@@ -1758,60 +1849,18 @@ class SearchClient:
             SearchProgress("reviewing", result_count=len(results), domains=_domains(selected)),
         )
 
-        linked_pages_crawled = 0
         if self.enable_direct_crawl:
-            selected, hop1_pages = await self._enrich_with_articles_pages(selected, request, deadline, on_event)
-            # Enforce max_crawl_pages across ALL waves combined.
-            remaining_page_budget = max(0, self.max_crawl_pages - len(hop1_pages))
-            hop2_limit = min(4, remaining_page_budget)
-            if hop1_pages and hop2_limit > 0 and _deadline_remaining(deadline) >= 2.2:
-                existing_urls = {r.url for r in results} | set(hop1_pages.keys())
-                hop2_urls = select_linked_pages(
-                    hop1_pages,
-                    existing_urls,
-                    request.query,
-                    request.entity,
-                    related_topics,
-                    limit=hop2_limit,
-                )
-                if hop2_urls:
-                    await self._emit(
-                        on_event,
-                        SearchProgress("following", result_count=len(hop2_urls), domains=_domains([SearchResult("", u, "") for u in hop2_urls])),
-                    )
-                    hop2_pages = await self.crawler.crawl_many(
-                        hop2_urls,
-                        deadline=deadline,
-                        max_pages=hop2_limit,
-                        min_ready=min(2, hop2_limit),
-                        straggler_grace_seconds=1.2,
-                    )
-                    extra_results = []
-                    for hop_url, page in hop2_pages.items():
-                        if page.word_count < 15 and not page.tables and not page.faqs:
-                            continue
-                        if _outside_window(page.published_at, request):
-                            continue
-                        base = SearchResult(
-                            title=page.title or urlsplit(hop_url).hostname or "Linked page",
-                            url=hop_url,
-                            content=page.text[:_MAX_ENRICHED_ARTICLE_CHARS],
-                            score=4.5 + page.quality_score,
-                            published_at=page.published_at,
-                            source="linked_page",
-                            site_name=page.site_name,
-                            crawled=True,
-                        )
-                        merged_hop = self._merge_crawled_page(base, page, request)
-                        if merged_hop is not None:
-                            extra_results.append(merged_hop)
-                    if extra_results:
-                        linked_pages_crawled = len(extra_results)
-                        # Keep primary crawled dossier intact and append top linked pages.
-                        combined = _merge_results(selected, extra_results)
-                        selected = _select_results(combined, request, limit=max(select_limit, 6))
+            if (not request.requires_multiple and wants_fixture(request.query)
+                    and any(r.source == "espn_schedule" for r in selected)):
+                deadline = min(deadline, asyncio.get_running_loop().time() + 2.5)
+            selected = await self._read_research_pages(
+                selected, request, deadline, on_event, related_topics=related_topics,
+            )
+        selected = _final_evidence(selected, request, select_limit)
+        linked_pages_crawled = sum(r.source == "linked_page" for r in selected)
         if not selected:
-            return None
+            # The crawl already consumed its page budget. Avoid starting it over.
+            return SearchOutcome("empty", (), request.query, fallback_used=True)
 
         summary = summarize_research(
             angles_run=angles_run,
@@ -1850,6 +1899,12 @@ class SearchClient:
         published = page.published_at or result.published_at
         if _outside_window(published, request):
             return None
+        if result.source == "mwmbl":
+            text = f"{page.title} {page.text} {' '.join(page.tables[:2])}"
+            terms = _query_terms(request.entity)
+            if not _matches_subject(request, terms, terms & _query_terms(text), text):
+                return None
+            result = replace(result, title=page.title or urlsplit(result.url).hostname, content="")
         max_chunks = 3 if (request.requires_multiple or self.enable_direct_crawl) else 2
         if page.sections:
             picked = bm25_select_sections(
@@ -1890,17 +1945,81 @@ class SearchClient:
             crawled=True,
         )
 
+    @staticmethod
+    def _can_read_page(result):
+        return (result.url and result.source not in _LIVE_STRUCTURED_SOURCES
+                and result.source not in {"weather", "reddit_oauth"}
+                and is_safe_public_url(result.url)
+                and not (urlsplit(result.url).hostname or "").lower().endswith("news.google.com")
+                and not is_reddit_url(result.url))
+
+    async def _read_research_pages(self, results, request, deadline, on_event, *, related_topics=(), known_urls=()):
+        """Share one page budget across search results and their outgoing references."""
+        candidates = [r for r in results if self._can_read_page(r)]
+        budget = max(0, self.max_crawl_pages - len(known_urls))
+        if not candidates or not budget:
+            return results
+        reserve = min(3, max(1, budget // 3)) if self.enable_research and budget > 1 else 0
+        first = candidates[:budget - reserve]
+        remaining = budget - len(first)
+        follow = self.enable_research and remaining > 0
+        first_deadline = deadline - _deadline_remaining(deadline) * 0.35 if follow else deadline
+        opened, pages = await self._enrich_with_articles_pages(first, request, first_deadline, on_event)
+        rest = [r for r in results if r not in first]
+        if not follow or _deadline_remaining(deadline) < 0.6:
+            return (*opened, *rest)
+
+        opponent = _next_opponent_terms(results, request)
+        links = select_linked_pages(
+            pages, set(known_urls) | {r.url for r in first} | {p.url for p in pages.values()},
+            request.query, request.entity, (*related_topics, *sorted(opponent)), limit=min(remaining, 4),
+        )
+        if links:
+            await self._emit(on_event, SearchProgress(
+                "following", result_count=len(links),
+                domains=tuple(dict.fromkeys(urlsplit(url).hostname for url in links))[:3],
+            ))
+        # Fill unused link slots with lower ranked search results, even if all
+        # initial reads failed. Count attempts, including blocked pages.
+        linked = {_canonical_url(url) for url in links}
+        more = [r for r in candidates[len(first):] if _canonical_url(r.url) not in linked]
+        more = more[:remaining - len(links)]
+        urls = links + [r.url for r in more]
+        if not urls:
+            return (*opened, *rest)
+        extra = await self.crawler.crawl_many(
+            urls, deadline=deadline, max_pages=remaining, min_ready=min(2, len(urls)),
+            straggler_grace_seconds=1.2,
+        )
+        by_url = {_canonical_url(r.url): r for r in rest}
+        topic = _query_terms(request.entity) or (_query_terms(request.query) - _INTENT_WORDS)
+        related = _query_terms(" ".join(related_topics))
+        for url, page in extra.items():
+            key = _canonical_url(url)
+            base = by_url.get(key)
+            if base is None:
+                # A relevant anchor alone cannot make an unrelated destination evidence.
+                title_terms = _query_terms(page.title)
+                page_terms = title_terms | _query_terms(f"{page.text[:2200]} {' '.join(page.tables[:2])}")
+                if not (len(topic & page_terms) >= max(1, min(2, len(topic)))
+                        or len(related & title_terms) >= 2):
+                    continue
+                base = SearchResult(
+                    title=page.title or urlsplit(url).hostname, url=url, content="",
+                    score=5.0 + page.quality_score, source="linked_page",
+                )
+            updated = self._merge_crawled_page(base, page, request)
+            if updated is not None:
+                by_url[key] = updated
+            else:
+                by_url.pop(key, None)
+        return (*opened, *by_url.values())
+
     async def _enrich_with_articles_pages(self, results, request, deadline, on_event):
         if not results:
             return results, {}
         if self.enable_direct_crawl and self.crawler is not None:
-            crawl_candidates = [
-                r for r in results[:self.max_crawl_pages]
-                if r.source not in (_LIVE_STRUCTURED_SOURCES | {"weather", "espn_scoreboard", "reddit_oauth"})
-                and r.url
-                and not (urlsplit(r.url).hostname or "").lower().endswith("news.google.com")
-                and not is_reddit_url(r.url)
-            ]
+            crawl_candidates = [r for r in results if self._can_read_page(r)][:self.max_crawl_pages]
             if crawl_candidates and _deadline_remaining(deadline) > 0.6:
                 await self._emit(
                     on_event,
@@ -1920,7 +2039,7 @@ class SearchClient:
                 # For any URL the direct crawler could not fetch (e.g. JS/blocked), try Rasp /link=.
                 missed = [
                     r for r in crawl_candidates
-                    if r.url not in pages and not self._rasp_circuit_open()
+                    if r.url not in pages and self.base_url and not self._rasp_circuit_open()
                 ][:_MAX_ARTICLE_FETCHES]
                 rasp_fetched = {}
                 if missed and _deadline_remaining(deadline) > 0.6:
@@ -2013,7 +2132,8 @@ class SearchClient:
                 urls=known_urls,
                 requires_multiple=len(known_urls) > 1,
             )
-            direct = await self._crawl_direct_urls(direct_req, deadline, on_event, started)
+            read_deadline = deadline - _deadline_remaining(deadline) * 0.6
+            direct = await self._crawl_direct_urls(direct_req, read_deadline, on_event, started)
             base_results = list(direct.results)
             url_outcomes = list(getattr(direct, "url_outcomes", ()) or ())
 
@@ -2023,13 +2143,13 @@ class SearchClient:
         if subject and subject.lower() not in {q.lower() for q in followup_queries}:
             followup_queries.insert(0, subject)
         # Keep bounded.
-        followup_queries = followup_queries[:4]
+        followup_queries = [q for q in followup_queries if not _PRIVATE.search(q)][:4]
 
         scoring_request = SearchRequest(
             query=subject or request.query,
             categories=request.categories,
             intent="news" if request.categories == "news" else "general",
-            entity=(getattr(request, "followup_subject", "") or request.entity or "")[:120],
+            entity=(_entity_from_query(subject) or request.entity or subject)[:120],
             requires_multiple=bool(request.requires_multiple),
         )
 
@@ -2037,13 +2157,15 @@ class SearchClient:
         if self.crawler is not None and followup_queries and _deadline_remaining(deadline) > 1.5:
             await self._emit(on_event, SearchProgress("researching", query_label=f"{len(followup_queries)} follow-up angles"))
             tasks = []
+            discovery_deadline = deadline - _deadline_remaining(deadline) * 0.4
             for q in followup_queries:
-                if _deadline_remaining(deadline) <= 1.0:
+                if _deadline_remaining(discovery_deadline) <= 0.5:
                     break
-                tasks.append(self._run_searxng(q, scoring_request, deadline))
+                if self.searxng_base_url:
+                    tasks.append(self._run_searxng(q, scoring_request, discovery_deadline))
                 # Also use Rasp search when available for independent discovery.
                 if self.base_url and not self._rasp_circuit_open() and _deadline_remaining(deadline) > 1.0:
-                    tasks.append(self._rasp_followup_hits(q, scoring_request, deadline))
+                    tasks.append(self._rasp_followup_hits(q, scoring_request, discovery_deadline))
             if tasks:
                 batches = await asyncio.gather(*tasks, return_exceptions=True)
                 for batch in batches:
@@ -2068,8 +2190,10 @@ class SearchClient:
             # Prefer diverse, relevant sources.
             selected = _select_results(filtered, request, limit=max(4, min(6, self.max_crawl_pages)))
             if self.enable_direct_crawl and self.crawler is not None and selected and _deadline_remaining(deadline) > 1.2:
-                selected, _pages = await self._enrich_with_articles_pages(selected, request, deadline, on_event)
-            extra_results.extend(selected)
+                selected = await self._read_research_pages(
+                    selected, scoring_request, deadline, on_event, known_urls=known_urls,
+                )
+            extra_results.extend(_final_evidence(selected, scoring_request, limit=6))
 
         # Preserve known follow-up sources; add discovered extras without dropping them.
         known_set = {_canonical_url(u) for u in known_urls}
@@ -2579,7 +2703,8 @@ class SearchClient:
             return await self._search_followup(request, deadline, on_event, started)
         if getattr(request, "urls", ()):
             return await self._crawl_direct_urls(request, deadline, on_event, started)
-        cache_key = f"{request.categories}|{request.time_range}|{request.intent}|{request.query.lower()}"
+        cache_key = (request.categories, request.time_range, request.intent, request.requires_multiple,
+                     request.entity.lower(), request.query.lower())
         use_cache = bool(self.enable_fallbacks or self.enable_direct_crawl)
         if use_cache:
             cached = self._query_cache.get(cache_key)
@@ -2594,33 +2719,28 @@ class SearchClient:
             inflight = self._inflight.get(cache_key)
             if inflight is not None and not inflight.done():
                 return await asyncio.shield(inflight)
+            task = asyncio.create_task(self._search_public(request, deadline, on_event, started))
+            self._inflight[cache_key] = task
+            try:
+                outcome = await task
+                if outcome.status == "ok":
+                    self._query_cache.set(cache_key, outcome, ttl_seconds=self._cache_ttl_for(request))
+                return outcome
+            finally:
+                self._inflight.pop(cache_key, None)
+        return await self._search_public(request, deadline, on_event, started)
+
+    async def _search_public(self, request, deadline, on_event, started):
+        loop = asyncio.get_running_loop()
         if (
             self.enable_research
             and self.enable_fallbacks
             and self.crawler is not None
             and should_swarm_research(request)
         ):
-            task = asyncio.create_task(self._run_swarm_research(request, deadline, on_event, started))
-            if use_cache:
-                self._inflight[cache_key] = task
-            try:
-                swarm_outcome = await task
-            finally:
-                if use_cache and self._inflight.get(cache_key) is task:
-                    self._inflight.pop(cache_key, None)
-            if swarm_outcome is not None and swarm_outcome.status == "ok":
-                if use_cache:
-                    self._query_cache.set(cache_key, swarm_outcome)
+            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started)
+            if swarm_outcome is not None:
                 return swarm_outcome
-        cached = self._query_cache.get(cache_key) if (self.enable_fallbacks or self.enable_direct_crawl) else None
-        if cached is not None:
-            logger.info(
-                "Search request (outcome=%s, result_count=%s, cache_hit=true, duration_ms=%.1f).",
-                cached.status,
-                len(cached.results),
-                (time.perf_counter() - started) * 1000,
-            )
-            return cached
         await self._emit(
             on_event,
             SearchProgress(
@@ -2643,7 +2763,8 @@ class SearchClient:
 
         # Leave headroom for Rasp retry AND open fallbacks + direct crawl.
         if self.enable_fallbacks:
-            first_deadline = min(deadline, loop.time() + self.rasp_timeout_seconds)
+            first_deadline = min(deadline - _deadline_remaining(deadline) * 0.5,
+                                 loop.time() + self.rasp_timeout_seconds)
         elif route == "search":
             first_deadline = deadline
         else:
@@ -2666,7 +2787,10 @@ class SearchClient:
         # When open fallbacks are enabled and Rasp already timed out, jump straight
         # to fallbacks instead of burning more seconds waiting on a hung Rasp host.
         skip_rasp_retry_on_timeout = self.enable_fallbacks and primary.status == "timeout"
-        need_more = primary.status == "ok" and request.requires_multiple
+        thin = self.enable_fallbacks and _needs_more_sources(request, primary.results)
+        need_more = primary.status == "ok" and (request.requires_multiple or (
+            thin and (route != "search" or request.fallback_query not in {request.entity, rasp_query})
+        ))
         fallback_query = request.query if specialist_failed else request.fallback_query
         if (
             not skip_rasp_retry_on_timeout
@@ -2677,7 +2801,8 @@ class SearchClient:
             and loop.time() < deadline
         ):
             retry_deadline = (
-                min(deadline, loop.time() + max(3.5, self.rasp_timeout_seconds * 0.6))
+                min(deadline - _deadline_remaining(deadline) * 0.65,
+                    loop.time() + max(3.5, self.rasp_timeout_seconds * 0.6))
                 if self.enable_fallbacks
                 else deadline
             )
@@ -2702,11 +2827,11 @@ class SearchClient:
         # and enrich thin research/comparison/news lookups.
         need_open_fallback = self.enable_fallbacks and (
             primary.status != "ok"
-            or (request.requires_multiple and len(primary.results) < 3)
-            or (request.intent == "comparison" and len(primary.results) < 3)
+            or _needs_more_sources(request, primary.results)
         )
         if need_open_fallback and loop.time() < deadline:
-            fb_results = await self._run_fallbacks(request, deadline, on_event)
+            discovery_deadline = deadline - _deadline_remaining(deadline) * 0.4 if self.enable_direct_crawl else deadline
+            fb_results = await self._run_fallbacks(request, discovery_deadline, on_event)
             if fb_results:
                 fallback_used = True
                 merged = _merge_results(primary.results, fb_results)
@@ -2718,16 +2843,18 @@ class SearchClient:
         if primary.status == "ok":
             select_limit = self.max_crawl_pages if (self.enable_direct_crawl or self.enable_fallbacks) else 3
             selected = _select_results(primary.results, request, limit=select_limit)
-            selected = await self._enrich_with_articles(selected, request, deadline, on_event)
+            if self.enable_direct_crawl:
+                selected = await self._read_research_pages(selected, request, deadline, on_event)
+            else:
+                selected = await self._enrich_with_articles(selected, request, deadline, on_event)
+            if self.enable_fallbacks or self.enable_direct_crawl:
+                selected = _final_evidence(selected, request, select_limit)
             primary = replace(
                 primary,
                 status="ok" if selected else "empty",
                 results=selected,
                 fallback_used=fallback_used or primary.fallback_used,
             )
-
-        if primary.status == "ok" and (self.enable_fallbacks or self.enable_direct_crawl):
-            self._query_cache.set(cache_key, primary)
 
         crawled_count = sum(1 for r in primary.results if getattr(r, "crawled", False))
         logger.info(
@@ -2892,7 +3019,7 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000):
         )
 
     intent = getattr(request, "intent", None) or "general"
-    is_direct = intent == "url" or bool(getattr(request, "urls", ()))
+    is_direct = intent == "url" or (intent != "research_followup" and bool(getattr(request, "urls", ())))
     has_tables = any(getattr(r, "tables", ()) for r in outcome.results[:5])
     has_faqs = any(getattr(r, "faqs", ()) for r in outcome.results[:5])
     format_hint = (
@@ -2919,11 +3046,18 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000):
             "noting the timestamp without URLs."
         )
     elif intent == "sports":
-        format_hint += (
-            " For standings include a crisp native Markdown table with Pos, Team, GP/W/D/L/GD/Pts "
-            "(do not omit available teams). For fixtures/schedules include a compact table of Date (UTC), "
-            "Fixture, and Competition plus any key news bullets."
-        )
+        if wants_fixture(request.query):
+            format_hint += (
+                " For a next match, lead with the opponent, competition, date and confirmed kickoff in UTC. "
+                "Use the earliest future fixture in the requested competition, or across competitions if unspecified. "
+                "Prefer dated team schedules over previews. Never substitute form, results or unrelated news. "
+                "If asked for multiple fixtures, use a compact table."
+            )
+        else:
+            format_hint += (
+                " For standings include a crisp native Markdown table with Pos, Team, GP/W/D/L/GD/Pts "
+                "(do not omit available teams)."
+            )
     if has_faqs:
         format_hint += " Extracted FAQ details are included; answer matching subquestions directly."
 
@@ -3070,6 +3204,16 @@ def _strip_search_citations(text):
     return text.strip()
 
 
+_TELEGRAM_SEARCH_CALL = (
+    r"(?:<|&lt;)tg-search\b[^<>]*?/\s*(?:>|&gt;)(?:\s*(?=(?:<|&lt;)tg-search\b))?"
+    r'(?:\s*\{\s*"query"\s*:\s*"(?:[^"\\]|\\.)*"\s*\})?'
+    r"|(?:<|&lt;)tg-search\b[^<>]*?(?:>|&gt;)[\s\S]*?(?:(?:<|&lt;)/tg-search\s*(?:>|&gt;)|\Z)"
+    r"|(?:<|&lt;)/?tg-search\b[^<>]*\Z"
+    r"|(?:<|&lt;)/tg-search\s*(?:>|&gt;)"
+)
+_CODE_OR_TOOL = re.compile(
+    r"(```[\s\S]*?```|`[^`\n]*`|" + _TELEGRAM_SEARCH_CALL + r")", re.IGNORECASE,
+)
 _LEAKED_TOOL_CALL = re.compile(
     r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?</(?:tool_call|function_call|tool_use)>"
     r"|<function=[^>]*>[\s\S]*?</function>"
@@ -3095,16 +3239,26 @@ def has_leaked_search_tool_call(text):
     """True when model emitted a pseudo search_web tool call as plain text."""
     if not isinstance(text, str) or not text:
         return False
-    return bool(_LEAKED_SEARCH_CALL.search(text))
+    for i, part in enumerate(_CODE_OR_TOOL.split(text)):
+        if i % 2:
+            if not part.startswith("`"):
+                return True
+        elif _LEAKED_SEARCH_CALL.search(part):
+            return True
+    return False
 
 
 def strip_leaked_tool_calls(text):
     """Remove raw pseudo-tool-call lines or XML tool tags accidentally emitted as prose."""
     if not isinstance(text, str) or not text:
         return text
-    parts = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", text)
-    for index in range(0, len(parts), 2):
-        parts[index] = _LEAKED_TOOL_CALL.sub("", parts[index])
+    parts = _CODE_OR_TOOL.split(text)
+    for i, part in enumerate(parts):
+        if i % 2:
+            if not part.startswith("`"):
+                parts[i] = ""
+        else:
+            parts[i] = _LEAKED_TOOL_CALL.sub("", part)
     cleaned = "".join(parts)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
@@ -3142,8 +3296,21 @@ def resolve_search_citations(answer, outcome):
     allowed_canons = {canonicalize_url(s["url"]) for s in sources.values()}
     parts = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", cleaned)
     cited_ids = []
+
+    def collect_footer(match):
+        for cid in re.findall(r"\[(\d{1,3})\]", match.group(0)):
+            if cid in sources and cid not in cited_ids:
+                cited_ids.append(cid)
+        return ""
+
     for index in range(0, len(parts), 2):
         prose = parts[index]
+        # Rebuild numeric links from this turn's evidence and emit only one footer.
+        prose = re.sub(r"\[(\d{1,3})\]\(https?://[^)\n]+\)", r"[\1]", prose)
+        prose = re.sub(
+            r"(?im)^[ \t]*(?::::footer\s*\n)?(?:\*\*)?sources?:?(?:\*\*)?[ \t]*"
+            r"(?:\[\d{1,3}\][ \t,·]*)+(?:\n:::)?[ \t]*$", collect_footer, prose,
+        )
         # Remove raw markdown links pointing at untrusted/unlisted URLs.
         def _check_md_link(match):
             label, url = match.group(1), match.group(2)
@@ -3168,13 +3335,12 @@ def resolve_search_citations(answer, outcome):
                     cited_ids.append(cid)
                 return f"[{cid}]({sources[cid]['url']})"
             return ""
-        prose = re.sub(r"(?<![\w\]])\[(\d{1,4})\](?!\()", _check_cite, prose)
+        prose = re.sub(r"(?<!\w)\[(\d{1,4})\](?!\()", _check_cite, prose)
         prose = re.sub(r"[ \t]{2,}", " ", prose)
         parts[index] = prose
     out = "".join(parts)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()
     if cited_ids:
-        footer_lines = [f"- [{cid}] {sources[cid]['title']} ({sources[cid]['url']})" for cid in cited_ids]
         # Render compact footer only if valid citations were actually used in the answer.
         out = out + "\n\n:::footer\nSources: " + " · ".join(
             f"[{cid}]({sources[cid]['url']})" for cid in cited_ids

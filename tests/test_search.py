@@ -219,6 +219,43 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Latest message", query)
         self.assertNotIn("@alex", query)
 
+    async def test_fixture_reply_uses_delivered_topic_even_after_failed_search(self):
+        from services.research_memory import ResearchMemoryStore
+        from services.formatting import format_answer
+        from services.messaging import is_valid_rich_html
+
+        record = SearchResult("Schedule", "https://example.test/team", "Barcelona play Espanyol.")
+        for first_status in ("ok", "empty"):
+            with self.subTest(status=first_status):
+                client = FakeSearchClient(SearchOutcome(first_status, (record,) if first_status == "ok" else (), "Barcelona"))
+                context = self.make_context(client)
+                context.bot.id = 99
+                context.application.bot_data["research_memory"] = ResearchMemoryStore()
+                first = self.make_update("@tardbot what's the upcoming fixture of fc barcelona")
+                second = self.make_update("who they gonna play against in their next la liga")
+                second.message.reply_to_message = SimpleNamespace(
+                    message_id=82, text="Long reply with private context. " * 15,
+                    from_user=SimpleNamespace(id=99, full_name="Bot", username="tardbot"),
+                )
+                with (
+                    patch("handlers.chat._show_typing", AsyncMock()),
+                    patch("handlers.chat.send_answer", AsyncMock(side_effect=[(82,), (84,)])) as send,
+                    patch("handlers.chat.generate_answer", AsyncMock(return_value="Espanyol. [1]\nSources: [1]")),
+                ):
+                    await chat(first, context)
+                    client.outcome = SearchOutcome("ok", (record,), "Barcelona next La Liga fixture")
+                    await chat(second, context)
+                self.assertEqual(len(client.requests), 2)
+                self.assertEqual(client.requests[1].query, "Barcelona next La Liga fixture")
+                self.assertEqual(client.requests[1].intent, "sports")
+                self.assertFalse(client.requests[1].optional)
+                self.assertEqual(send.await_count, 2)
+                html = format_answer(send.await_args.args[1])
+                self.assertTrue(is_valid_rich_html(html))
+                self.assertIn('<a href="https://example.test/team">1</a>', html)
+                self.assertNotIn("](", html)
+                self.assertEqual(html.count("Sources:"), 1)
+
     def test_contextual_follow_up_extracts_only_the_subject(self):
         request = build_search_request(
             "when’s their next match?",

@@ -55,10 +55,12 @@ BUDGET_LIMIT_MESSAGE = (
 )
 
 
-_TOOL_SHARD_PREFIXES = (
+_TOOL_TAGS = (
+    "<tg-search", "</tg-search", "&lt;tg-search", "&lt;/tg-search",
     "<tool_call", "<function_call", "<tool_use", "<function=",
-    "<|tool_call", "search_web", "retrieve_group_memory", "get_profile_photo",
+    "<|tool_call",
 )
+_TOOL_SHARD_PREFIXES = _TOOL_TAGS + ("search_web", "retrieve_group_memory", "get_profile_photo")
 
 
 def _safe_tool_prefix(text):
@@ -67,10 +69,9 @@ def _safe_tool_prefix(text):
         return 0
     lowered = text.lower()
     # If a tool-call opening tag or bare tool name already started, stop streaming from there.
-    for marker in ("<tool_call", "<function_call", "<tool_use", "<function=", "<|tool_call"):
-        idx = lowered.find(marker)
-        if idx >= 0:
-            return idx
+    first_tag = min((lowered.index(tag) for tag in _TOOL_TAGS if tag in lowered), default=len(text))
+    if first_tag < len(text):
+        return first_tag
     for line_start in (0, lowered.rfind("\n") + 1):
         line = lowered[line_start:].lstrip()
         for name in ("search_web", "retrieve_group_memory", "get_profile_photo"):
@@ -319,6 +320,20 @@ async def _stream_completion(
             last_error = error
             continue
         answer, tool_calls, _ = result
+        # A lookup already ran. Retry synthesis only, under the same time and token budgets.
+        if (attempt == 0 and not tool_calls and budget.can_attempt()
+                and not any(t["function"]["name"] == "search_web" for t in tools or ())
+                and has_leaked_search_tool_call(answer) and not strip_leaked_tool_calls(answer)
+                and any("Search evidence follows." in str(m.get("content", ""))
+                        for m in messages[-2:] if m.get("role") in {"user", "tool"})):
+            messages = [*messages, {
+                "role": "user",
+                "content": "Use the search evidence already supplied to answer the original question directly. "
+                           "Do not request another lookup or output tool markup.",
+            }]
+            if check_input_budget(messages)[0]:
+                tools = None
+                continue
         if answer.strip() or tool_calls:
             return result
         last_error = EmptyStreamError("Chat API stream completed without content.")

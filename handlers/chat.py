@@ -541,7 +541,8 @@ async def chat(
                     rm_store is not None
                     and answer_ids
                     and outcome is not None
-                    and getattr(outcome, "results", None)
+                    and (getattr(outcome, "results", None)
+                         or getattr(search_request, "intent", "") == "sports")
                 ):
                     try:
                         rm_store.remember(
@@ -550,7 +551,7 @@ async def chat(
                             message_ids=answer_ids,
                             query=getattr(search_request, "query", "") or "",
                             subject=getattr(search_request, "followup_subject", "") or getattr(search_request, "entity", "") or "",
-                            results=outcome.results,
+                            results=outcome.results or (),
                         )
                     except Exception:
                         pass

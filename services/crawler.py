@@ -478,6 +478,22 @@ def detect_sports_team(query: str) -> tuple[str, str, str] | None:
     return None
 
 
+def wants_fixture(query: str) -> bool:
+    """Recognize schedule and opponent questions, including conversational follow ups."""
+    return bool(re.search(
+        r"\b(?:fixtures?|schedules?|next\s+(?:match|game|opponent)|upcoming\s+(?:matches|games?)|"
+        r"(?:play(?:ing)?|face|facing)\s+(?:against|next)|who\b.{0,60}\b(?:play(?:ing)?|face|facing))\b",
+        query, re.I,
+    ) or (detect_sports_league(query) and re.search(r"\bnext\b", query, re.I)))
+
+
+_OTHER_SQUAD = re.compile(r"\b(?:u[\s-]?(?:17|18|19|20|21|23)|youth|women(?:'s)?|femen[ií]|reserves?)\b", re.I)
+
+
+def other_squad(text):
+    return bool(_OTHER_SQUAD.search(text))
+
+
 def detect_market_query(query: str) -> dict | None:
     """Identify crypto, stock, index, commodity, or FX live-price queries."""
     q = (query or "").strip()
@@ -686,10 +702,11 @@ class _TTLCache:
         self._store.move_to_end(key)
         return value
 
-    def set(self, key: str, value):
+    def set(self, key: str, value, *, ttl_seconds=None):
         if key in self._store:
             self._store.move_to_end(key)
-        self._store[key] = (time.monotonic() + self.ttl_seconds, value)
+        ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        self._store[key] = (time.monotonic() + ttl, value)
         while len(self._store) > self.max_entries:
             self._store.popitem(last=False)
 
@@ -763,6 +780,7 @@ def is_safe_public_url(url: str, *, allow_pdf: bool = False) -> bool:
         return False
     try:
         parsed = urlsplit(url.strip())
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme not in {"http", "https"}:
@@ -770,7 +788,7 @@ def is_safe_public_url(url: str, *, allow_pdf: bool = False) -> bool:
     host = (parsed.hostname or "").strip().lower()
     if not host or parsed.username is not None or parsed.password is not None:
         return False
-    if parsed.port == 0 or re.search(r"[\s\\]", url):
+    if port == 0 or re.search(r"[\s\\]", url):
         return False
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return False
@@ -2854,6 +2872,8 @@ class WebCrawler:
                         pages[url] = res
                 if grace_deadline is None and len(pages) >= target_ready and pending:
                     grace_deadline = loop.time() + straggler_grace_seconds
+                    if deadline is not None:
+                        grace_deadline = min(grace_deadline, deadline)
         finally:
             for task in pending:
                 if not task.done():
@@ -3552,7 +3572,7 @@ async def _resolve_espn_team(
             for lg in sp.get("leagues") or []:
                 for item in lg.get("teams") or []:
                     t = item.get("team") if isinstance(item, dict) else None
-                    if isinstance(t, dict) and t.get("id"):
+                    if isinstance(t, dict) and re.fullmatch(r"[0-9]{1,12}", str(t.get("id"))):
                         extracted.append((
                             str(t["id"]),
                             str(t.get("displayName") or t.get("name") or ""),
@@ -3564,11 +3584,14 @@ async def _resolve_espn_team(
             _ESPN_TEAMS_CACHE.set(cache_key, teams)
     if not teams:
         return None
-    target = team_name.lower()
+    target = team_name.casefold()
+    for tid, display, short, _ in teams:
+        if target in {display.casefold(), short.casefold()}:
+            return tid, display or team_name
     for tid, display, short, loc in teams:
         hay = f"{display} {short} {loc}".lower()
-        if target in hay or (short and short.lower() in target):
-            return tid, display
+        if re.search(rf"\b{re.escape(target)}\b", hay):
+            return tid, display or team_name
     return None
 
 
@@ -3579,7 +3602,7 @@ async def fetch_sports_team_fallback(
 ) -> list[FallbackHit]:
     """Fetch upcoming fixtures, recent results, and official team news from ESPN JSON API."""
     info = detect_sports_team(query)
-    if info is None:
+    if info is None or other_squad(query):
         return []
     team_name, sport, code = info
     resolved = await _resolve_espn_team(client, team_name, sport, code, deadline)
@@ -3587,6 +3610,13 @@ async def fetch_sports_team_fallback(
         return []
     team_id, display_name = resolved
     now = datetime.now(timezone.utc)
+    fixtures = wants_fixture(query)
+    league = detect_sports_league(query)
+    schedule_code = code
+    if fixtures:
+        # Resolve the club in its domestic league, then fetch the requested
+        # competition or all competitions (a cup tie can precede a league game).
+        schedule_code = league[2] if league and league[1] == sport else "all"
 
     async def load_schedule():
         rem = deadline - asyncio.get_running_loop().time()
@@ -3594,7 +3624,7 @@ async def fetch_sports_team_fallback(
             return []
         data = await _safe_get_json(
             client,
-            f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{code}/teams/{team_id}/schedule",
+            f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{schedule_code}/teams/{team_id}/schedule",
             {"fixture": "true"},
             timeout=min(4.5, rem),
         )
@@ -3609,13 +3639,35 @@ async def fetch_sports_team_fallback(
             ev_date = _parse_date(ev.get("date"))
             name = _clean_ws(str(ev.get("name") or ev.get("shortName") or ""))
             comps = ev.get("competitions") or []
-            comp = comps[0] if comps and isinstance(comps[0], dict) else {}
-            status_obj = ((comp.get("status") or {}).get("type") or {})
-            completed = bool(status_obj.get("completed"))
-            league_name = _clean_ws(str((ev.get("league") or {}).get("name") or (ev.get("season") or {}).get("displayName") or ""))
-            venue = _clean_ws(str((comp.get("venue") or {}).get("fullName") or ""))
+            comp = comps[0] if isinstance(comps, list) and comps and isinstance(comps[0], dict) else {}
+            status = comp.get("status") or ev.get("status") or {}
+            status_obj = status.get("type", {}) if isinstance(status, dict) else {}
+            if not name or not isinstance(status_obj, dict):
+                continue
+            completed = status_obj.get("completed") or status_obj.get("state") == "post"
+            event_league = ev.get("league") or {}
+            if not isinstance(event_league, dict):
+                continue
+            league_name = _clean_ws(str(event_league.get("name") or ""))
+            if fixtures:
+                if (completed or not ev_date or ev_date <= now or status_obj.get("state") == "in"
+                        or re.search(r"cancel|postpon|suspend|abandon", str(status_obj), re.I)):
+                    continue
+                event_code = str(event_league.get("slug") or "").lower()
+                if league and ((event_code and event_code != league[2])
+                               or (league_name and not event_code and detect_sports_league(league_name) != league)):
+                    continue
+            venue_obj = comp.get("venue") or {}
+            venue = _clean_ws(str(venue_obj.get("fullName") or "")) if isinstance(venue_obj, dict) else ""
             score_note = ""
             competitors = comp.get("competitors") or []
+            if fixtures and isinstance(competitors, list):
+                ids = {str(c["team"]["id"]) for c in competitors if isinstance(c, dict)
+                       and isinstance(c.get("team"), dict) and c["team"].get("id")}
+                if ids and team_id not in ids:
+                    continue
+                if not ids and not any(label.casefold() in name.casefold() for label in (display_name, team_name)):
+                    continue
             if completed and len(competitors) == 2:
                 parts = []
                 for c in competitors:
@@ -3627,7 +3679,7 @@ async def fetch_sports_team_fallback(
                             parts.append(f"{cname} {sc_val}")
                 if parts:
                     score_note = " | ".join(parts)
-            row = (ev_date, name, league_name, venue, score_note)
+            row = (ev_date, name, league_name, venue, score_note, ev.get("timeValid") is not False)
             if completed:
                 recent.append(row)
             elif ev_date is None or ev_date >= now - timedelta(hours=4):
@@ -3641,16 +3693,17 @@ async def fetch_sports_team_fallback(
         if upcoming:
             tbl = ["| Date (UTC) | Fixture | Competition |", "| --- | --- | --- |"]
             lines.append(f"Upcoming {display_name} fixtures:")
-            for ev_date, name, league_name, venue, _ in upcoming[:6]:
-                ds = ev_date.strftime("%Y-%m-%d %H:%M UTC") if ev_date else "TBD"
-                comp_label = league_name or code.upper()
+            for ev_date, name, league_name, venue, _, time_valid in upcoming[:6]:
+                fmt = "%Y-%m-%d %H:%M UTC" if time_valid else "%Y-%m-%d (time TBD)"
+                ds = ev_date.strftime(fmt) if ev_date else "TBD"
+                comp_label = league_name or (league[0] if league else "Not specified")
                 loc_str = f" ({venue})" if venue else ""
                 lines.append(f"- {ds}: {name} [{comp_label}]{loc_str}")
                 tbl.append(f"| {ds} | {name} | {comp_label} |")
             tables.append("\n".join(tbl))
         if recent:
             lines.append(f"Recent {display_name} results:")
-            for ev_date, name, league_name, _, score_note in recent[:4]:
+            for ev_date, name, league_name, _, score_note, _ in recent[:4]:
                 ds = ev_date.strftime("%Y-%m-%d") if ev_date else ""
                 label_txt = score_note or name
                 lines.append(f"- {ds}: {label_txt}" + (f" [{league_name}]" if league_name else ""))
@@ -3661,6 +3714,7 @@ async def fetch_sports_team_fallback(
                 content="\n".join(lines)[:2800],
                 source="espn_schedule",
                 published_at=now,
+                extra_facts=(upcoming[0][1],) if upcoming else (),
                 extra_tables=tuple(tables),
             ))
         return out
@@ -3702,6 +3756,8 @@ async def fetch_sports_team_fallback(
                 ))
         return out
 
+    if fixtures and not re.search(r"\bnews\b", query, re.I):
+        return await load_schedule()
     batches = await asyncio.gather(load_schedule(), load_news(), return_exceptions=True)
     return [h for b in batches if isinstance(b, list) for h in b]
 
@@ -5014,6 +5070,45 @@ async def fetch_tech_rss_fallback(
     return combined[:limit]
 
 
+async def fetch_mwmbl_fallback(client, query: str, deadline: float, *, limit=8) -> list[FallbackHit]:
+    """Discover public page candidates. The crawler must read them before citation."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.4 or not query or re.search(r"@|https?://|www\.|[\r\n]", query, re.I):
+        return []
+    body = await _safe_get_text(
+        client, "https://api.mwmbl.org/search/", {"s": query[:220]},
+        timeout=min(4.0, remaining), max_bytes=400_000,
+    )
+    try:
+        rows = json.loads(body or "[]")
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(rows, list):
+        return []
+
+    def fragments(value):
+        if isinstance(value, list):
+            value = "".join(part["value"] for part in value[:100]
+                            if isinstance(part, dict) and isinstance(part.get("value"), str))
+        return _clean_ws(value) if isinstance(value, str) else ""
+
+    hits = []
+    seen = set()
+    for row in rows[:40]:
+        if not isinstance(row, dict):
+            continue
+        url = row.get("url")
+        title = fragments(row.get("title"))[:240]
+        if not title or not is_safe_public_url(url) or url in seen:
+            continue
+        seen.add(url)
+        snippet = fragments(row.get("extract"))[:1000]
+        hits.append(FallbackHit(title, url, snippet or title, "mwmbl"))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
 async def fetch_searxng_fallback(
     client: httpx.AsyncClient,
     base_url: str,
@@ -5048,7 +5143,7 @@ async def fetch_searxng_fallback(
     if time_range in {"day", "week", "month", "year"}:
         params["time_range"] = time_range
     # Allow a little more room for Render cold starts while respecting the caller deadline.
-    timeout = min(10.0, max(1.0, remaining))
+    timeout = min(10.0, remaining)
     headers = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -5212,7 +5307,15 @@ async def run_fallback_providers(
 
     if not tasks:
         return []
-    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+    # Preserve completed providers even when another feed stalls until the deadline.
+    workers = [asyncio.create_task(task) for task in tasks]
+    try:
+        await asyncio.wait(workers, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+    finally:
+        for worker in workers:
+            if not worker.done():
+                worker.cancel()
+        raw_results = await asyncio.gather(*workers, return_exceptions=True)
     combined: list[FallbackHit] = []
     for batch in raw_results:
         if isinstance(batch, list):

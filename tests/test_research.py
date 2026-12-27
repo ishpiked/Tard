@@ -1,10 +1,12 @@
 import asyncio
 import unittest
+from unittest.mock import patch
 
 import httpx
 
 from services.crawler import CrawledPage, FallbackHit, WebCrawler
 from services.messaging import format_search_progress
+from services.planner import plan_request
 from services.reddit import RedditClient
 from services.research import (
     ResearchAngle,
@@ -106,6 +108,133 @@ class RedditClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_discovery_keeps_completed_hits_and_cancels_pending_work(self):
+        cancelled = asyncio.Event()
+
+        async def stalled(query, deadline):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        async def ready(query, deadline):
+            return [FallbackHit("Orion", "https://site.example/topic", "Orion docs", "rasp")]
+
+        from services.research import run_swarm_wave_detailed
+        hits, succeeded, count = await asyncio.wait_for(run_swarm_wave_detailed(
+            (ResearchAngle("stalled", "Orion", "searxng"), ResearchAngle("ready", "Orion", "rasp")),
+            http_client=None, rasp_runner=ready, searxng_runner=stalled, reddit_client=None,
+            deadline=asyncio.get_running_loop().time() + 0.65,
+        ), timeout=2)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(succeeded, ["ready"])
+        self.assertEqual(count, 2)
+        self.assertEqual(hits["ready"][0].title, "Orion")
+
+    async def test_next_fixture_prefers_team_schedule_over_form_and_scopes_competition(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(request.url.path)
+            if request.url.host == "rasp.example":
+                return httpx.Response(200, json={"items": [{
+                    "title": "Barcelona's form", "url": "https://news.example/form",
+                    "snippet": "Barcelona are projected to earn 108 points in La Liga.",
+                }, {
+                    "title": "Barcelona vs PriorClub", "url": "https://news.example/result",
+                    "snippet": "A past La Liga fixture. Sidebar: LeagueOpponent and CupOpponent.",
+                }]})
+            if request.url.path.endswith("/schedule"):
+                def game(name, date, slug="esp.1", status="pre"):
+                    return {
+                        "date": date, "name": name, "league": {"slug": slug},
+                        "competitions": [{"status": {"type": {"state": status}}}],
+                    }
+                return httpx.Response(200, json={"events": [
+                    game("Barcelona vs Old", "2001-02-01T12:00Z"),
+                    game("Barcelona vs Cancelled", "2099-01-01T12:00Z", status="cancelled"),
+                    game("Barcelona vs Played", "2099-01-01T13:00Z", status="post"),
+                    game("Barcelona vs Later", "2099-02-20T20:00Z"),
+                    game("Barcelona vs LeagueOpponent", "2099-01-12T20:00Z"),
+                    game("Barcelona vs CupOpponent", "2099-01-08T20:00Z", "esp.copa_del_rey"),
+                    game("Other vs Unrelated", "2099-01-03T12:00Z"),
+                ]})
+            return httpx.Response(404)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(http.aclose)
+        client = SearchClient(
+            "k", http_client=http, base_url="https://rasp.example",
+            enable_direct_crawl=True, enable_fallbacks=True, enable_research=True,
+            crawler=WebCrawler(http_client=http, verify_dns=False),
+        )
+        first = plan_request(None, "@mira what's the upcoming fixture of fc barcelona").search_request
+        self.assertTrue(should_swarm_research(first))
+        self.assertNotIn("@", first.query)
+        second = build_search_request("who they gonna play against in their next la liga",
+                                      [{"role": "user", "content": first.query}])
+        with patch("services.crawler._resolve_espn_team", return_value=("83", "Barcelona")):
+            for req, expected in ((first, "CupOpponent"), (second, "LeagueOpponent")):
+                outcome = await client.search(req)
+                self.assertEqual(outcome.status, "ok")
+                self.assertEqual(outcome.results[0].source, "espn_schedule")
+                self.assertIn(expected, outcome.results[0].content.splitlines()[1])
+                evidence = format_search_evidence(outcome, request=req)
+                for bad in ("108 points", "Cancelled", "Unrelated", "Played", "vs Old", "PriorClub"):
+                    self.assertNotIn(bad, evidence)
+        self.assertNotIn("CupOpponent", evidence)
+        self.assertTrue(any("/all/teams/83/schedule" in path for path in calls))
+        self.assertTrue(any("/esp.1/teams/83/schedule" in path for path in calls))
+
+    async def test_thin_success_expands_and_follows_relevant_links_with_full_page_queue(self):
+        opened = []
+        discovery = []
+
+        async def handler(request):
+            host = request.url.host
+            if host == "rasp.example":
+                return httpx.Response(200, json={"items": [{
+                    "title": "Orion overview", "url": "https://one.example/orion",
+                    "snippet": "Orion is a popular product.",
+                }]})
+            if host == "api.mwmbl.org":
+                discovery.append(request.url.params["s"])
+                return httpx.Response(200, json=[
+                    {"title": [{"value": "Orion features"}], "url": "https://two.example/orion",
+                     "extract": [{"value": "Orion technical information."}]},
+                    {"title": "Orion reviews", "url": "https://three.example/orion",
+                     "extract": "Orion reviews by consumers."},
+                    {"title": "Orion unsafe", "url": "http://127.0.0.1/local"},
+                    {"title": "Orion malformed", "url": "https://bad.example:bad/path"},
+                ])
+            if host.endswith(".example"):
+                opened.append(host)
+                link = '<a href="https://docs.example/docs/orion">Orion official documentation</a>'
+                body = "Orion certified specification" if host == "docs.example" else f"Orion reports from {host}"
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    f"<html><title>{body}</title><main><p>{body}. "
+                    "This document contains product data and full information for anyone hoping to learn about this product.</p>"
+                    f"<p>{link}</p></main></html>"
+                ))
+            return httpx.Response(503)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(http.aclose)
+        client = SearchClient(
+            "k", http_client=http, base_url="https://rasp.example",
+            enable_direct_crawl=True, enable_fallbacks=True, enable_research=True,
+            crawler=WebCrawler(http_client=http, verify_dns=False), max_crawl_pages=3,
+        )
+        request = build_search_request("search for Orion")
+        outcome, same = await asyncio.gather(client.search(request), client.search(request))
+        self.assertEqual(discovery, ["Orion"])
+        self.assertEqual(outcome, same)
+        self.assertEqual(len(opened), 3)
+        self.assertIn("docs.example", opened)
+        self.assertIn("Orion certified specification", format_search_evidence(outcome, request=request))
+        self.assertTrue(all(r.source != "mwmbl" or r.crawled for r in outcome.results))
+        self.assertEqual([r.source_id for r in outcome.results], [str(i + 1) for i in range(len(outcome.results))])
+
     def test_swarm_trigger_and_angle_planning(self):
         weather = build_search_request("Cairo weather today")
         self.assertFalse(should_swarm_research(weather))

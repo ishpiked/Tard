@@ -35,6 +35,7 @@ from services.crawler import (
     fetch_hn_fallback,
     fetch_market_overview_fallback,
     fetch_mdn_fallback,
+    fetch_mwmbl_fallback,
     fetch_openalex_fallback,
     fetch_package_fallback,
     fetch_publisher_rss_fallback,
@@ -47,7 +48,9 @@ from services.crawler import (
     fetch_wikipedia_fallback,
     fetch_yahoo_news_rss_fallback,
     is_safe_public_url,
+    wants_fixture,
 )
+from services.planner import canonicalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +162,7 @@ def should_swarm_research(request) -> bool:
         return True
     if intent in {"comparison", "news"}:
         return True
-    if intent == "sports" and detect_sports_league(getattr(request, "query", "")):
+    if intent == "sports" and (detect_sports_league(request.query) or wants_fixture(request.query)):
         return True
     query = getattr(request, "query", "") or ""
     if _DEEP_RESEARCH_PATTERN.search(query):
@@ -370,21 +373,20 @@ def plan_research_angles(
             add("reddit_discussion", core, "reddit")
     elif team is not None and (intent == "sports" or categories == "news" or wants_fixtures_or_scores or wants_standings):
         team_name = team[0]
-        team_q = (
-            f"{team_name} football fixture schedule"
-            if wants_fixtures_or_scores
-            else f"{team_name} football news"
-        )
+        fixtures = wants_fixture(query)
+        team_q = (getattr(request, "fallback_query", "") or f"{team_name} fixtures") if fixtures else core
         add("team_live", query, "sports_team", recent=True)
         if league is not None and wants_standings:
             add("standings_live", league[0], "standings", recent=True)
         elif league is not None and wants_fixtures_or_scores:
             add("scoreboard_live", query, "scoreboard", recent=True)
+        if include_rasp:
+            add("web_core", core or team_q, "rasp")
+            if fixtures:
+                add("web_schedule", team_q, "rasp")
         add("bing_team", team_q, "bing_news", recent=True)
         add("gnews_team", team_q, "gnews", recent=True, section="football")
         add("publisher_team", team_name, "publisher_rss", recent=True, section="football")
-        if include_rasp:
-            add("web_core", core or team_q, "rasp")
         add("yahoo_team", f"{team_name} football", "yahoo_news", recent=True)
         add("background", team_name, "wiki")
     elif intent == "sports" or (league is not None and (wants_standings or wants_fixtures_or_scores)):
@@ -632,6 +634,16 @@ def plan_linked_angles(
         seen.add(key)
         angles.append(ResearchAngle(angle.name, q, angle.kind, recent=angle.recent, section=angle.section))
 
+    if intent == "sports" and wants_fixture(query):
+        # News about a team often mentions unrelated players or past games.
+        # Keep the second pass focused on the actual schedule.
+        if not any(hit.source == "espn_schedule" for hit in existing_hits):
+            schedule = getattr(request, "fallback_query", "") or core
+            if include_rasp:
+                add(ResearchAngle("linked_schedule", f"{schedule} official calendar", "rasp"))
+            add(ResearchAngle("linked_fixtures", f"{schedule} next opponent", "bing_news", recent=True))
+        return tuple(angles[:max_angles]), ()
+
     for gap in plan_gap_angles(request, existing_hits, include_reddit=include_reddit):
         add(gap)
 
@@ -692,21 +704,13 @@ def select_linked_pages(
         for t in _TOKEN_RE.findall(term)
         if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
     }
-    all_terms = q_terms | rel_terms
-
-    existing_canon = set()
-    for u in existing_urls:
-        try:
-            p = urlsplit(u)
-            existing_canon.add(f"{p.scheme}://{p.netloc.lower()}{p.path.rstrip('/')}")
-        except ValueError:
-            continue
+    existing_canon = {canonicalize_url(u) for u in existing_urls}
 
     candidates: list[tuple[float, str, str]] = []
     seen_canon = set(existing_canon)
     for source_url, page in crawled_pages.items():
         source_host = (urlsplit(source_url).hostname or "").lower()
-        for link_url, anchor in getattr(page, "links", ())[:30]:
+        for link_url, anchor in getattr(page, "links", ())[:80]:
             if not is_safe_public_url(link_url):
                 continue
             parsed = urlsplit(link_url)
@@ -716,12 +720,11 @@ def select_linked_pages(
             path = parsed.path or ""
             if path in {"", "/"}:
                 continue
-            canon = f"{parsed.scheme}://{parsed.netloc.lower()}{path.rstrip('/')}"
-            if canon in seen_canon:
+            canon = canonicalize_url(link_url)
+            if not canon or canon in seen_canon:
                 continue
-            seen_canon.add(canon)
 
-            hay = f"{anchor} {path.replace('-', ' ').replace('_', ' ')}".lower()
+            hay = f"{anchor} {re.sub('[-_/]+', ' ', path)}".lower()
             hay_tokens = {
                 t for t in _TOKEN_RE.findall(hay)
                 if t not in _LINK_STOP_WORDS and len(t) >= 2
@@ -738,6 +741,7 @@ def select_linked_pages(
             if host.endswith(("docs.python.org", "developer.mozilla.org", "arxiv.org", "github.com", "en.wikipedia.org")):
                 score += 0.8
             if score >= 1.8:
+                seen_canon.add(canon)
                 candidates.append((score, link_url, host))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -775,12 +779,8 @@ def fuse_ranked_results(
         seen_in_angle: set[str] = set()
         for rank, hit in enumerate(hits, 1):
             url = getattr(hit, "url", "") or ""
-            try:
-                p = urlsplit(url)
-                if p.scheme not in {"http", "https"} or not p.hostname:
-                    continue
-                canon = f"{p.scheme}://{p.netloc.lower()}{p.path.rstrip('/')}"
-            except ValueError:
+            canon = canonicalize_url(url)
+            if not canon:
                 continue
             if canon in seen_in_angle:
                 continue
@@ -801,6 +801,8 @@ async def run_swarm_wave_detailed(
     rasp_runner,
     reddit_client,
     deadline: float,
+    searxng_runner=None,
+    stop_on_schedule=False,
     max_concurrent: int = 8,
 ) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
     """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
@@ -816,6 +818,10 @@ async def run_swarm_wave_detailed(
             try:
                 if angle.kind == "rasp":
                     hits = await rasp_runner(angle.query, deadline) if rasp_runner else []
+                elif angle.kind == "searxng":
+                    hits = await searxng_runner(angle.query, deadline) if searxng_runner else []
+                elif angle.kind == "mwmbl":
+                    hits = await fetch_mwmbl_fallback(http_client, angle.query, deadline)
                 elif angle.kind == "wiki":
                     hits = await fetch_wikipedia_fallback(http_client, angle.query, deadline, limit=3)
                 elif angle.kind == "wikidata":
@@ -915,11 +921,23 @@ async def run_swarm_wave_detailed(
 
     tasks = [asyncio.create_task(run_one(a)) for a in angles]
     try:
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        loop = asyncio.get_running_loop()
+        if stop_on_schedule:
+            team = next((t for t, a in zip(tasks, angles) if a.kind == "sports_team"), None)
+            if team:
+                await asyncio.wait([team], timeout=max(0, deadline - loop.time()))
+                if team.done() and not team.cancelled() and any(
+                    h.source == "espn_schedule" for h in team.result()[1]
+                ):
+                    # Give concurrent sources a short grace period once the
+                    # team feed already has a dated answer.
+                    deadline = min(deadline, loop.time() + 1.0)
+        await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()))
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
     by_angle: dict[str, list[FallbackHit]] = {}
     succeeded: list[str] = []

@@ -144,17 +144,30 @@ request one lookup with `search_web`. The bot supplies the screened query.
 The model cannot supply arbitrary text, URLs, or chat history to that tool.
 An explicit request to stay offline disables both paths.
 
-Tard uses Rasp's unified search and specialized feeds for headlines, weather,
-sports and papers. If a specialist returns no usable data or is unavailable,
-Tard can try unified search within the same deadline. Research, fact checks
-and comparisons can use a second query, up to three distinct results and up
-to two article reads. A failed secondary request leaves usable evidence intact.
+Tard checks whether the results address the question and come from distinct
+publishers. With fallbacks enabled, a single thin result can trigger further
+lookups through public feeds, specialist APIs and the configured SearXNG
+instance. With crawling enabled, Tard can also send a screened public topic
+to Mwmbl for discovery. It must read a matching page before citing a Mwmbl
+result. Supplied URLs go through the separate document reader.
+
+Research runs searches in parallel and reserves time for opening pages.
+The default public search budget is 24 seconds and eight page candidates,
+including relevant links found on the first pages. Blocked pages count
+toward the limit. Set `SEARCH_DEADLINE_SECONDS` and `SEARCH_MAX_CRAWL_PAGES`
+to adjust these limits. A slow or failed source does not discard results
+from other providers.
+
+For a club's next match, Tard checks upcoming fixtures across competitions
+unless the question names a league. A reply to the bot's result can narrow
+the competition using the topic saved for that message in the same chat
+and thread. Guest Mode uses only the context supplied with the update.
 
 The model receives untrusted excerpts and available dates for the current
 turn only. It answers the original question, qualifies missing details and
-cannot treat an undated report as proof of recency. The bot removes source
-markers and URLs from the generated answer. If retrieval fails entirely, the
-bot reports the failure.
+cannot treat an undated report as proof of recency. The bot turns valid
+numeric citations into links to the matching sources. If retrieval fails
+entirely, the bot reports the failure.
 
 In private chats, search progress is shown in the existing rich draft and
 replaced by streamed answer text. Member groups use typing plus the final

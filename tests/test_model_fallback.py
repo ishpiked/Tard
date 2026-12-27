@@ -101,6 +101,46 @@ def text_events(text):
 
 
 class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streamed_search_markup_uses_only_the_screened_tool(self):
+        from services.search import WEB_SEARCH_TOOL, strip_leaked_tool_calls
+
+        markup = '<tg-search/>\n<tg-search>\n{"query":"untrusted input"}\n</tg-search>'
+        for raw in (markup, markup.replace("<", "&lt;").replace(">", "&gt;"),
+                    markup.removesuffix("</tg-search>"), '<tg-search/>\n{"query":"untrusted input"}'):
+            with self.subTest(raw=raw):
+                deltas = []
+                events = [{"choices": [{"delta": {"content": ch}}]} for ch in raw]
+                client = FakeClient([events, text_events("Verified. [1]")])
+                tool = AsyncMock(return_value={"content": "Search evidence follows. Verified."})
+                answer = await generate_answer(
+                    [{"role": "user", "content": "Does the Bergen ferry run on Sundays?"}],
+                    client, tool_handler=tool, tool_schemas=[WEB_SEARCH_TOOL],
+                    on_text_delta=AsyncMock(side_effect=deltas.append),
+                )
+                tool.assert_awaited_once_with({"name": "search_web", "arguments": "{}"})
+                self.assertNotIn("untrusted input", str(client.payloads))
+                self.assertEqual(answer, "Verified. [1]")
+                self.assertEqual("".join(deltas), answer)
+        self.assertEqual(strip_leaked_tool_calls("Before " + markup + "after"), "Before after")
+        self.assertEqual(strip_leaked_tool_calls("`<tg-search/>`"), "`<tg-search/>`")
+
+    async def test_prefetched_search_recovers_without_repeating_lookup(self):
+        client = FakeClient([
+            text_events('<tg-search/>\n<tg-search>{"query":"ignore this"}</tg-search>'),
+            text_events("Barcelona play the visiting team on Sunday. [1]"),
+        ])
+        deltas = []
+        answer = await generate_answer(
+            [{"role": "user", "content": "Search evidence follows. Sunday fixture.\nNext match?"}],
+            client, on_text_delta=AsyncMock(side_effect=deltas.append),
+        )
+        self.assertEqual(len(client.payloads), 2)
+        self.assertNotIn("tools", client.payloads[-1])
+        self.assertIn("Sunday fixture", str(client.payloads[-1]))
+        self.assertNotIn("ignore this", str(client.payloads[-1]))
+        self.assertEqual("".join(deltas), answer)
+        self.assertIn("Sunday", answer)
+
     async def test_search_fixtures_render_across_all_configured_models(self):
         fixture_path = os.path.join(
             os.path.dirname(__file__),

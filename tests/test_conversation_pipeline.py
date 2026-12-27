@@ -1233,7 +1233,16 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_tool_follow_up_resets_discarded_draft_text(self):
-        bot = self.SendingBot()
+        preview_sent = asyncio.Event()
+
+        class PreviewBot(self.SendingBot):
+            async def do_api_request(self, endpoint, parameters):
+                await super().do_api_request(endpoint, parameters)
+                if (endpoint == "sendRichMessageDraft"
+                        and "<tg-thinking>" not in parameters["rich_message"]["html"]):
+                    preview_sent.set()
+
+        bot = PreviewBot()
         context = self.make_context(bot)
         update = self.make_update("take a look")
 
@@ -1246,10 +1255,11 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             on_text_reset=None,
         ):
             await on_text_delta("Discarded first pass. ")
-            await asyncio.sleep(0.01)
+            await asyncio.wait_for(preview_sent.wait(), timeout=2)
+            preview_sent.clear()
             await on_text_reset()
             await on_text_delta("Final follow-up. ")
-            await asyncio.sleep(0.4)
+            await asyncio.wait_for(preview_sent.wait(), timeout=2)
             return "Final follow-up."
 
         with (
@@ -1264,6 +1274,8 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             if call["endpoint"] == "sendRichMessageDraft"
         ]
         self.assertGreaterEqual(len(drafts), 2)
+        self.assertTrue(any("Discarded first pass" in draft["parameters"]["rich_message"]["html"]
+                            for draft in drafts[:-1]))
         final_draft_html = drafts[-1]["parameters"]["rich_message"]["html"]
         self.assertEqual(
             plain_text(final_draft_html).strip(),
