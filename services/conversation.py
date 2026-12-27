@@ -2,7 +2,7 @@ import asyncio
 import re
 import time
 
-from services.group_memory import clear_discussion
+from config.settings import BOT_ALIASES, GROUP_DISCUSSION_MAX_MESSAGES
 
 
 MAX_HISTORY_TURNS = 6
@@ -173,19 +173,87 @@ def remember_group_activity(update, context):
         return
     if getattr(context, "chat_data", None) is None:
         return
-    context.chat_data.setdefault("group_activity_at", {})[scope_key(update)] = time.monotonic()
+    activity = context.chat_data.setdefault("group_activity_at", {})
+    key = scope_key(update)
+    activity[key] = time.monotonic()
+    # Keep search carryover blocked for active histories, without retaining
+    # a permanent watermark for every topic the bot has ever observed.
+    if len(activity) > GROUP_DISCUSSION_MAX_MESSAGES:
+        histories = context.chat_data.get("conversation_histories", {})
+        inactive = next((old for old in activity if old != key and old not in histories), None)
+        if inactive is not None:
+            del activity[inactive]
+
+
+def bot_trigger_handles(bot_username=None, aliases=BOT_ALIASES):
+    handles = []
+    seen = set()
+    for raw in ((bot_username,) if bot_username else ()) + tuple(aliases or ()):
+        handle = (raw or "").strip().lstrip("@")
+        if not handle:
+            continue
+        key = handle.casefold()
+        if key not in seen:
+            seen.add(key)
+            handles.append(handle)
+    return tuple(handles)
+
+
+def _trigger_alternation(bot_username=None, aliases=BOT_ALIASES):
+    handles = bot_trigger_handles(bot_username, aliases)
+    if not handles:
+        return ""
+    return "|".join(re.escape(handle) for handle in sorted(handles, key=len, reverse=True))
+
+
+def contains_bot_trigger(text, bot_username=None, aliases=BOT_ALIASES):
+    """Match the bot username or configured alias case-insensitively with strict boundaries."""
+    if not text:
+        return False
+    alt = _trigger_alternation(bot_username, aliases)
+    if not alt:
+        return False
+    if re.search(rf"(?<![\w@])@(?:{alt})(?!(?:\w|\.[A-Za-z]))", text, re.IGNORECASE):
+        return True
+    return bool(
+        re.search(
+            rf"(?<!\w)/[A-Za-z0-9_]+@(?:{alt})(?!(?:\w|\.[A-Za-z]))",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def strip_bot_triggers(text, bot_username=None, aliases=BOT_ALIASES):
+    """Remove recognized bot mentions while preserving unrelated usernames and prose."""
+    if not text:
+        return ""
+    alt = _trigger_alternation(bot_username, aliases)
+    if not alt:
+        return text.strip()
+    pattern = re.compile(
+        rf"(?<![\w@])@(?:{alt})(?!(?:\w|\.[A-Za-z]))",
+        re.IGNORECASE,
+    )
+    cleaned_lines = []
+    for line in text.splitlines():
+        if not line.strip():
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        updated = pattern.sub("", line)
+        updated = re.sub(r"^[ \t]*[,:;]+[ \t]*", "", updated)
+        updated = re.sub(r"[ \t]+([,.;:!?])", r"\1", updated)
+        updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
+        if updated:
+            cleaned_lines.append(updated)
+    while cleaned_lines and cleaned_lines[-1] == "":
+        cleaned_lines.pop()
+    return "\n".join(cleaned_lines).strip()
 
 
 def latest_request_text(text, bot_username=None):
-    text = text or ""
-    if bot_username:
-        text = re.sub(
-            rf"(?<![\w@])@{re.escape(bot_username)}(?!\w)",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        )
-    text = text.strip()
+    text = strip_bot_triggers(text or "", bot_username)
     text = _truncate(
         text,
         MAX_LATEST_REQUEST_CHARS,
@@ -194,13 +262,34 @@ def latest_request_text(text, bot_username=None):
     return text or "(The latest message only mentions the bot.)"
 
 
+def topic_id(chat, message):
+    """A reply thread is not necessarily a Telegram forum topic."""
+    thread = getattr(message, "message_thread_id", None) or 0
+    kind = getattr(chat, "type", None)
+    if kind not in {"group", "supergroup"}:
+        return thread
+    if kind == "group" or getattr(chat, "is_forum", None) is False:
+        return 0
+    # General (topic 1) also carries arbitrary reply thread IDs. Only
+    # Telegram's topic flag identifies a message inside a named topic.
+    if getattr(message, "is_topic_message", False) and thread > 1:
+        return thread
+    return 0
+
+
+def history_cutoff(message, received):
+    # Telegram dates have second precision. IDs disambiguate messages in
+    # the same second, and receipt time also bounds locally generated answers.
+    date = getattr(message, "date", None)
+    return min(received, int(date.timestamp()) + 0.999999) if date else received
+
+
 def scope_key(update):
     chat = update.effective_chat
     message = update.effective_message
     if chat is None:
         raise ValueError("A chat is required for conversation state.")
-    thread_id = getattr(message, "message_thread_id", None) if message else None
-    return chat.id, thread_id or 0
+    return chat.id, topic_id(chat, message)
 
 
 def conversation_history(context, update):
@@ -321,7 +410,8 @@ def speaker_key(update):
     return getattr(update.effective_user, "id", None)
 
 
-def record_turn(history, user_message, answer, *, speaker=None, at=None, message_id=None):
+def record_turn(history, user_message, answer, *, speaker=None, at=None,
+                message_id=None, answer_ids=()):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -341,6 +431,8 @@ def record_turn(history, user_message, answer, *, speaker=None, at=None, message
         "at": time.monotonic() if at is None else at,
         "speaker": speaker,
         "message_id": message_id,
+        "answer_ids": answer_ids,
+        "answered_at": time.time(),
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},
     })
@@ -349,12 +441,19 @@ def record_turn(history, user_message, answer, *, speaker=None, at=None, message
 
 
 def reset_conversation(context, update):
+    from services.group_memory import clear_discussion
+
     histories = context.chat_data.get("conversation_histories", {})
     key = scope_key(update)
     versions = context.chat_data.setdefault("conversation_versions", {})
     versions[key] = versions.get(key, 0) + 1
     histories.pop(key, None)
     clear_discussion(context.chat_data, key)
+    if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
+        message_id = getattr(update.effective_message, "message_id", None)
+        if message_id:
+            cutoffs = context.chat_data.setdefault("discussion_after", {})
+            cutoffs[key] = max(cutoffs.get(key, 0), message_id)
     pending = context.chat_data.get("pending_images", {}).pop(key, None)
     if pending:
         pending[1].cancel()

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -552,6 +553,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         from services.conversation import remember_group_activity, reset_conversation
         from services.user import history_request
         message = FakeMessage("Meet at eight")
+        message.is_topic_message = True
         update = SimpleNamespace(effective_chat=SimpleNamespace(type="supergroup", id=-8),
                                  effective_user=self.user, effective_message=message, guest_message=None)
         remember_group_activity(update, self.context)
@@ -597,7 +599,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             build_search_request("Look it up", lookup_history(history, update, self.context)).query,
             "Barcelona",
         )
-        self.context.chat_data["group_activity_at"] = {(-8, 12): history[-1]["at"] + 1}
+        self.context.chat_data["group_activity_at"] = {(-8, 0): history[-1]["at"] + 1}
         context = self.context
         with patch("services.conversation.time.monotonic", return_value=history[-1]["at"] + 2):
             prior = lookup_history(history, update, context)
@@ -773,6 +775,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_reset_requires_admin_and_clears_only_active_topic(self):
         message = FakeMessage("/reset@tardbot", chat_id=-200)
+        message.is_topic_message = True
         update = SimpleNamespace(
             message=message,
             effective_message=message,
@@ -974,7 +977,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         # Same conversation scope (shared history) must be serialized.
         self.assertEqual(peak, 1)
         self.assertEqual(
-            len(context.chat_data["conversation_histories"][(-20, 12)]),
+            len(context.chat_data["conversation_histories"][(-20, 0)]),
             2,
         )
 
@@ -1702,6 +1705,43 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             request=self.request,
             get_updates_request=self.request,
         )
+
+    async def test_ordinary_group_replies_reach_stream_and_preserve_delivery_thread(self):
+        app = build_application("99:TEST_TOKEN")
+        client = ModelTests.StreamClient([
+            {"choices": [{"delta": {"content": "Confirmed."}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ])
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="TheTardBot", do_api_request=self.bot.do_api_request,
+                                send_chat_action=AsyncMock()),
+            application=SimpleNamespace(bot_data={"model_client": client}), chat_data={},
+        )
+        for number, text, thread in (
+            (10, "Dinner at the pier", None), (11, "Agreed, at eight", 10),
+            (12, "@TheTardBot what was the plan?", 11),
+        ):
+            message = {
+                "message_id": number, "date": int(time.time()), "text": text,
+                "chat": {"id": -20, "type": "supergroup"}, "message_thread_id": thread,
+                "from": {"id": number, "is_bot": False, "first_name": f"Member{number}"},
+            }
+            update = Update.de_json({"update_id": number, "message": message}, self.bot)
+            for group in (-1, 0):
+                route = next(handler for handler in app.handlers[group] if handler.check_update(update))
+                await route.callback(update, context)
+            if number < 12:
+                self.assertFalse(client.payloads)
+                self.assertFalse(self.request.calls)
+                context.bot.send_chat_action.assert_not_awaited()
+        self.assertEqual(len(client.payloads), 1)
+        request = client.payloads[0]["messages"][-1]["content"]
+        self.assertIn("Dinner at the pier", request)
+        self.assertIn("Agreed, at eight", request)
+        self.assertEqual(len(self.request.calls), 1)
+        self.assertEqual(self.request.calls[0]["parameters"]["message_thread_id"], "11")
+        turn = context.chat_data["conversation_histories"][(-20, 0)][0]
+        self.assertEqual(turn["answer_ids"], (41,))
 
     async def test_custom_emoji_is_verified_and_falls_back_to_alt_text(self):
         html = (
@@ -2714,6 +2754,302 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
         with patch("handlers.chat.generate_answer", AsyncMock()) as generate:
             await chat(update, context)
         generate.assert_not_awaited()
+
+    async def test_alias_valid_and_invalid_triggers_without_entities(self):
+        from services.conversation import contains_bot_trigger, latest_request_text
+
+        bot = Bot("99:TEST_TOKEN")
+        bot_info = SimpleNamespace(id=99, username="TheTardBot")
+        context = SimpleNamespace(bot=bot_info)
+
+        valid_cases = (
+            ("@tard", "(The latest message only mentions the bot.)"),
+            ("@Tard", "(The latest message only mentions the bot.)"),
+            ("@TARD", "(The latest message only mentions the bot.)"),
+            ("@tard explain this", "explain this"),
+            ("yo @tard what's happening?", "yo what's happening?"),
+            ("what do you think @tard?", "what do you think?"),
+            ("@tard, thoughts?", "thoughts?"),
+            ("@TheTardBot", "(The latest message only mentions the bot.)"),
+        )
+        for chat_type in ("group", "supergroup"):
+            for text, expected in valid_cases:
+                with self.subTest(chat_type=chat_type, text=text):
+                    update = Update.de_json({
+                        "update_id": 10,
+                        "message": {
+                            "message_id": 10,
+                            "date": 1,
+                            "chat": {"id": -30, "type": chat_type},
+                            "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                            "text": text,
+                        },
+                    }, bot)
+                    self.assertTrue(await is_addressed(update, context))
+                    self.assertTrue(contains_bot_trigger(text, "TheTardBot"))
+                    self.assertEqual(latest_request_text(text, "TheTardBot"), expected)
+
+        # Invalid triggers must never activate the bot.
+        for text in (
+            "tard",
+            "@tardbot",
+            "@tard123",
+            "@tard_username",
+            "@retard",
+            "example@tard.com",
+            "@tard.com",
+            "@@tard",
+        ):
+            with self.subTest(invalid=text):
+                update = Update.de_json({
+                    "update_id": 11,
+                    "message": {
+                        "message_id": 11,
+                        "date": 1,
+                        "chat": {"id": -30, "type": "supergroup"},
+                        "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                        "text": text,
+                    },
+                }, bot)
+                self.assertFalse(await is_addressed(update, context))
+                self.assertFalse(contains_bot_trigger(text, "TheTardBot"))
+                # Invalid mentions remain intact when normalizing text.
+                self.assertEqual(latest_request_text(text, "TheTardBot"), text)
+
+        # Alias works even if bot_username is missing, without any network calls.
+        update = Update.de_json({
+            "update_id": 12,
+            "message": {
+                "message_id": 12,
+                "date": 1,
+                "chat": {"id": -30, "type": "group"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "text": "@tard hi",
+            },
+        }, bot)
+        self.assertTrue(await is_addressed(update, SimpleNamespace(bot=SimpleNamespace(id=99, username=None))))
+
+    async def test_alias_in_captions_and_rich_messages_and_not_from_quotes(self):
+        bot = Bot("99:TEST_TOKEN")
+        context = SimpleNamespace(bot=SimpleNamespace(id=99, username="TheTardBot"))
+
+        caption_update = Update.de_json({
+            "update_id": 20,
+            "message": {
+                "message_id": 20,
+                "date": 1,
+                "chat": {"id": -31, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "caption": "yo @tard what is this?",
+                "photo": [{"file_id": "p1", "file_unique_id": "u1", "width": 10, "height": 10}],
+            },
+        }, bot)
+        self.assertTrue(await is_addressed(caption_update, context))
+
+        rich_update = Update.de_json({
+            "update_id": 21,
+            "message": {
+                "message_id": 21,
+                "date": 1,
+                "chat": {"id": -31, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "rich_message": {"html": "<p>Hey <b>@Tard</b>, check this</p>"},
+            },
+        }, bot)
+        self.assertTrue(await is_addressed(rich_update, context))
+
+        # Mentions inside replied-to parent or selected quote alone must NOT trigger.
+        parent_only = Update.de_json({
+            "update_id": 22,
+            "message": {
+                "message_id": 22,
+                "date": 1,
+                "chat": {"id": -31, "type": "supergroup"},
+                "from": {"id": 18, "is_bot": False, "first_name": "Ben"},
+                "text": "I agree with that.",
+                "reply_to_message": {
+                    "message_id": 21,
+                    "date": 1,
+                    "chat": {"id": -31, "type": "supergroup"},
+                    "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                    "text": "@tard explain this earlier",
+                },
+                "quote": {"text": "@tard explain", "position": 0},
+            },
+        }, bot)
+        self.assertFalse(await is_addressed(parent_only, context))
+
+    async def test_alias_normalization_dedup_and_preserves_other_usernames(self):
+        from services.conversation import latest_request_text
+
+        self.assertEqual(
+            latest_request_text("@tard @TARD @TheTardBot ask @alice about example@tard.com", "TheTardBot"),
+            "ask @alice about example@tard.com",
+        )
+
+        bot = Bot("99:TEST_TOKEN")
+        update = Update.de_json({
+            "update_id": 30,
+            "message": {
+                "message_id": 30,
+                "date": 100,
+                "chat": {"id": -32, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "text": "@tard @TARD @TheTardBot tell @alice about python",
+            },
+        }, bot)
+        app = SimpleNamespace(bot_data={"model_client": object(), "search_client": None})
+        sent = AsyncMock(return_value=())
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=99, username="TheTardBot"),
+            chat_data={},
+            application=app,
+        )
+        captured = []
+
+        async def fake_generate(messages, *args, **kwargs):
+            captured.append(messages)
+            return "Sure."
+
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", fake_generate),
+            patch("handlers.chat.send_answer", sent),
+            patch("handlers.chat.build_search_request", return_value=None) as search_builder,
+        ):
+            await chat(update, context)
+
+        sent.assert_awaited_once()
+        self.assertEqual(search_builder.call_args.args[0], "tell @alice about python")
+        self.assertIn("tell @alice about python", captured[0][-1]["content"])
+        self.assertNotIn("@tard", captured[0][-1]["content"].lower())
+        self.assertNotIn("@thetardbot", captured[0][-1]["content"].lower())
+        self.assertIn("@alice", captured[0][-1]["content"])
+        stored = context.chat_data["conversation_histories"][(-32, 0)][0]["user"]["content"]
+        self.assertIn("tell @alice about python", stored)
+        self.assertNotIn("@tard", stored.lower())
+
+    async def test_alias_bare_mention_context_and_group_debate(self):
+        from services.group_memory import message_record, remember_discussion
+
+        bot = Bot("99:TEST_TOKEN")
+        bot_ns = SimpleNamespace(id=99, username="TheTardBot")
+
+        # 1. Bare @tard replying to another message uses parent_message as subject.
+        reply_update = Update.de_json({
+            "update_id": 40,
+            "message": {
+                "message_id": 40,
+                "date": 200,
+                "chat": {"id": -33, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "text": "@tard",
+                "reply_to_message": {
+                    "message_id": 39,
+                    "date": 190,
+                    "chat": {"id": -33, "type": "supergroup"},
+                    "from": {"id": 18, "is_bot": False, "first_name": "Ben"},
+                    "text": "Should we deploy on Friday?",
+                },
+            },
+        }, bot)
+        self.assertTrue(await is_addressed(reply_update, SimpleNamespace(bot=bot_ns)))
+        reply_ctx = await user_message(reply_update, SimpleNamespace(bot=bot_ns), "@tard")
+        self.assertIn("Should we deploy on Friday?", reply_ctx["content"])
+        self.assertIn("(The latest message only mentions the bot.)", reply_ctx["content"])
+
+        # 2. Bare @tard with native quote prioritizes selected_quote.
+        quote_update = Update.de_json({
+            "update_id": 41,
+            "message": {
+                "message_id": 41,
+                "date": 210,
+                "chat": {"id": -33, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "text": "@TARD",
+                "reply_to_message": {
+                    "message_id": 39,
+                    "date": 190,
+                    "chat": {"id": -33, "type": "supergroup"},
+                    "from": {"id": 18, "is_bot": False, "first_name": "Ben"},
+                    "text": "Full parent with unrelated sentence. Focus here instead.",
+                },
+                "quote": {"text": "Focus here instead.", "position": 37},
+            },
+        }, bot)
+        self.assertTrue(await is_addressed(quote_update, SimpleNamespace(bot=bot_ns)))
+        quote_ctx = await user_message(quote_update, SimpleNamespace(bot=bot_ns), "@TARD")
+        self.assertIn('"selected_quote": "Focus here instead."', quote_ctx["content"])
+        self.assertIn('"current_request": "(The latest message only mentions the bot.)"', quote_ctx["content"])
+
+        # 3. Ongoing debate: User A, User B, then User C "@tard who's right?"
+        chat_data = {}
+        now = time.time()
+        for mid, uid, name, text in (
+            (1, 10, "User A", "Ronaldo is better than Messi."),
+            (2, 11, "User B", "That's genuinely ridiculous."),
+        ):
+            msg_update = Update.de_json({
+                "update_id": mid,
+                "message": {
+                    "message_id": mid,
+                    "date": int(now) - 10 + mid,
+                    "chat": {"id": -34, "type": "supergroup"},
+                    "from": {"id": uid, "is_bot": False, "first_name": name},
+                    "text": text,
+                },
+            }, bot)
+            remember_discussion(
+                chat_data,
+                msg_update.effective_message,
+                message_record(msg_update.effective_message, msg_update.effective_chat, 99),
+            )
+
+        debate_update = Update.de_json({
+            "update_id": 3,
+            "message": {
+                "message_id": 3,
+                "date": int(now),
+                "chat": {"id": -34, "type": "supergroup"},
+                "from": {"id": 12, "is_bot": False, "first_name": "User C"},
+                "text": "@tard who's right?",
+            },
+        }, bot)
+        app = SimpleNamespace(bot_data={"model_client": object(), "search_client": None})
+        debate_ctx = SimpleNamespace(bot=bot_ns, chat_data=chat_data, application=app)
+        captured = []
+
+        async def capture_generate(messages, *args, **kwargs):
+            captured.append(messages)
+            return "Both have strong cases."
+
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.generate_answer", capture_generate),
+            patch("handlers.chat.send_answer", AsyncMock(return_value=())),
+            patch("handlers.chat.build_search_request", return_value=None),
+        ):
+            await chat(debate_update, debate_ctx)
+        prompt_text = captured[0][-1]["content"]
+        self.assertIn("Ronaldo is better than Messi.", prompt_text)
+        self.assertIn("That's genuinely ridiculous.", prompt_text)
+        self.assertIn("who's right?", prompt_text)
+        self.assertNotIn("@tard", prompt_text.lower())
+
+        # 4. Bare @tard with no context passes mention-only marker cleanly.
+        bare_update = Update.de_json({
+            "update_id": 50,
+            "message": {
+                "message_id": 50,
+                "date": 300,
+                "chat": {"id": -35, "type": "supergroup"},
+                "from": {"id": 17, "is_bot": False, "first_name": "Alex"},
+                "text": "@tard",
+            },
+        }, bot)
+        bare_ctx = await user_message(bare_update, SimpleNamespace(bot=bot_ns, chat_data={}), "@tard")
+        self.assertIn("(The latest message only mentions the bot.)", bare_ctx["content"])
+        self.assertNotIn("Recent group discussion", bare_ctx["content"])
 
 
 if __name__ == "__main__":

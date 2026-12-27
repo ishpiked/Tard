@@ -69,12 +69,12 @@ _STOP_WORDS = {
 }
 _AUTOMATIC_SEARCH = re.compile(
     r"\b(?:"
-    r"latest|current(?:ly)?|recent(?:ly)?|right now|as of today|this (?:week|month|year)|"
+    r"latest|current(?:ly)?|recent(?:ly)?|right now|as of today|this (?:week|weekend|month|year|season)|"
     r"compare|disputed|versus|vs|fact[ -]?check|research (?:on|papers?)|"
     r"score|scores|standing|standings|points?\s+table|league\s+table|table\s+top|"
     r"price|prices|cost|costs|"
     r"weather|forecast|exchange rates?|breaking|trending|"
-    r"release date|release notes|launch date|next (?:match|game|race|episode)|"
+    r"release date|release notes|launch date|releasing|coming out|next (?:match|game|race|episode)|"
     r"outage|in stock|on sale|tickets? (?:available|sales?)|official (?:docs|website)|"
     r"who(?: is|'s) .*(?:ceo|president|prime minister|governor|leading|table\s+top|top\s+of)|"
     r"what(?:'s| is) (?:happening|going on|new) (?:in|with|around)|"
@@ -134,8 +134,10 @@ _FOLLOW_UP_LOOKUP = re.compile(
 _WEATHER_QUERY = re.compile(r"\b(?:weather|forecast|temperature|rain|snow|wind|humidity)\b", re.IGNORECASE)
 _SPORTS_SCORE_QUERY = re.compile(
     r"\b(?:score|scores|result|results|live|match|matches|game|games|fixture|fixtures|"
-    r"standing|standings|table|table\s+top|top\s+of\s+the\s+table|points?\s+table|"
-    r"league\s+table|leader|leaders|kick\s*off|lineup|lineups|leaderboard)\b",
+    r"schedule|schedules|calendar|upcoming|standing|standings|table|table\s+top|"
+    r"top\s+of\s+the\s+table|points?\s+table|league\s+table|leader|leaders|kick\s*off|"
+    r"lineup|lineups|leaderboard|stat|stats|statistics|scorers?|assists?|goals?|"
+    r"rankings?|form|golden\s+boot)\b",
     re.IGNORECASE,
 )
 _SPORTS_SUBJECT = re.compile(
@@ -447,9 +449,13 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
             return _followup_query(query, prior_messages)
         return _make_request(query, research=bool(_RESEARCH.search(masked)))
     public_question = re.sub(
-        r"^(?:(?:hey|hi|yo|bro|dude|pls|plz|please)[,\s]+)*"
-        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
-        r"(?:tell|give|show|send|gimme)(?:\s+me)?\b",
+        r"^(?:(?:hey|hi|yo|bro|bruh|dude|pls|plz|please)[,\s]+)*"
+        r"(?:"
+        r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:tell|give|show|send|gimme)(?:\s+me)?"
+        r"|(?:do|did)\s+you\s+(?:have|got|know|see|get)"
+        r"|have\s+you\s+(?:got|seen)"
+        r"|you\s+(?:got|have|know|seen)"
+        r")\b",
         "",
         masked,
         flags=re.I,
@@ -483,10 +489,24 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
         if prior_messages and _SPORTS_SCORE_QUERY.search(masked):
             return _followup_query(body, prior_messages)
         return None
-    if (allow_optional and _FACT_QUESTION.search(body) and len(body) <= 240
-            and any(term.isalpha() for term in _query_terms(body))
-            and body == masked and "\n" not in body and not _CONTEXTUAL_PRONOUN.search(body)
-            and not re.search(r"\b(?:this|that|these|those|here|above|earlier|said|wrote)\b", body, re.I)):
+    if (
+        allow_optional
+        and len(body) <= 240
+        and any(term.isalpha() for term in _query_terms(body))
+        and body == masked
+        and "\n" not in body
+        and not _CONTEXTUAL_PRONOUN.search(body)
+        and not _BARE_GREETING.match(body)
+        and not _PURE_MATH.match(body)
+        and (_FACT_QUESTION.search(body) or _OPTIONAL_PUBLIC_CUE.search(body))
+        and not re.search(
+            r"\b(?!(?:this|that)\s+(?:season|year|month|week|weekend|round|matchday|quarter|"
+            r"summer|winter|spring|fall|morning|afternoon|evening|night)\b)"
+            r"(?:this|that|these|those|here|above|earlier|said|wrote)\b",
+            body,
+            re.I,
+        )
+    ):
         return _make_request(body, optional=True)
     return None
 
@@ -580,8 +600,10 @@ def _intent_kind(query):
         return "weather"
     if detect_market_query(query) is not None:
         return "market"
-    if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None)
-            and _SPORTS_SCORE_QUERY.search(query)):
+    if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None or detect_sports_league(query) is not None)
+            and (_SPORTS_SCORE_QUERY.search(query)
+                 or (detect_sports_league(query) is not None
+                     and re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I)))):
         return "sports"
     if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|"
                  r"implementation|runtime|syntax|technical|versions?)\b", query, re.I):
@@ -591,18 +613,31 @@ def _intent_kind(query):
     return "general"
 
 
+_OPTIONAL_PUBLIC_CUE = re.compile(
+    r"\b(?:features?|specs?|specifications?|changelog|roadmap|reviews?|rumou?rs?|"
+    r"info(?:rmation)?|details?|updates?|status|out\s+yet|drop(?:ped)?|released?|"
+    r"releasing|coming\s+out|announced?|launch(?:ed)?|winner|champion|leading|"
+    r"today|tonight|tomorrow|yesterday|lately|currently|right\s+now|rn)\b",
+    re.IGNORECASE,
+)
+_BARE_GREETING = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|hiya|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+today)?|what(?:'s| is)\s+up|wsg|wyd)\W*$",
+    re.IGNORECASE,
+)
+_PURE_MATH = re.compile(r"^(?:what(?:'s| is)\s+)?[\d\s+\-*/^().=]+$", re.IGNORECASE)
 _CONVERSATIONAL_NOISE = {
     "most", "very", "really", "actually", "basically", "pretty", "super",
     "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
-    "short", "brief", "hard", "easy", "bro", "bruh", "brah", "dude", "man",
-    "fam", "gng", "gang", "dawg", "blud", "cuh", "homie", "bestie", "twin",
-    "mate", "chief", "boss", "buddy", "pal", "guys", "yall", "bhai", "yaar",
-    "dost", "hey", "yo", "pls", "plz", "please", "just", "gonna", "wanna",
-    "roundup", "recap", "overview", "tldr", "rn", "reddit", "pick", "choose",
-    "should", "kindly", "btw", "right", "now", "better", "everything",
-    "everyone", "everybody", "related", "regarding", "concerning", "about",
-    "fr", "ngl", "tbh", "icl", "smh", "idk", "imo", "imho", "lol", "lmao",
-    "lmfao", "rofl", "deadass", "lowkey", "highkey",
+    "short", "brief", "hard", "easy", "bro", "bruh", "brah", "dude",
+    "fam", "gng", "gang", "dawg", "blud", "cuh", "homie", "bestie",
+    "mate", "bhai", "yaar", "dost", "hey", "yo", "pls", "plz", "please",
+    "just", "gonna", "wanna", "roundup", "recap", "overview", "tldr", "rn",
+    "reddit", "pick", "choose", "should", "kindly", "btw", "right", "now",
+    "better", "everything", "everyone", "everybody", "related", "regarding",
+    "concerning", "about", "got", "have", "know", "seen", "ngl", "tbh",
+    "icl", "smh", "idk", "imo", "imho", "lol", "lmao", "lmfao", "rofl",
+    "deadass", "lowkey", "highkey",
 }
 
 
@@ -614,7 +649,7 @@ def _entity_from_query(query):
     market = detect_market_query(query)
     if market is not None:
         return market.get("label") or market.get("symbol") or ""
-    if detect_sports_team(query) is not None and _SPORTS_SCORE_QUERY.search(query):
+    if detect_sports_team(query) is not None and (_SPORTS_SCORE_QUERY.search(query) or _NEWS_CATEGORY.search(query)):
         return detect_sports_team(query)[0]
     terms = _query_terms(query) - _INTENT_WORDS - _CONVERSATIONAL_NOISE
     if re.search(r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)\b", query, re.I):
@@ -622,6 +657,10 @@ def _entity_from_query(query):
     if _NEWS_CATEGORY.search(query):
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
                   "day", "summary", "tech", "technology", "science", "business", "sport", "sports"}
+    if (detect_sports_league(query) is not None
+            and (_SPORTS_SCORE_QUERY.search(query)
+                 or re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I))):
+        return detect_sports_league(query)[0]
     if (_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None) and _SPORTS_SCORE_QUERY.search(query):
         league = detect_sports_league(query)
         if league is not None:
@@ -2323,14 +2362,21 @@ def _strip_search_citations(text):
 
 _LEAKED_TOOL_CALL = re.compile(
     r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?</(?:tool_call|function_call|tool_use)>"
+    r"|<function=[^>]*>[\s\S]*?</function>"
+    r"|<\|tool_calls?_section_begin\|>[\s\S]*?<\|tool_calls?_section_end\|>"
+    r"|<\|tool_call_start\|>[\s\S]*?<\|tool_call_end\|>"
+    r"|<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*$"
     r"|</?(?:tool_call|function_call|tool_use)\b[^>]*>"
+    r"|<\|tool_call[^|]*\|>"
     r"|^[ \t]*(?:search_web|retrieve_group_memory|get_profile_photo)"
     r"(?:[ \t]*\n?[ \t]*\{[^\n]*\})?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _LEAKED_SEARCH_CALL = re.compile(
-    r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?\bsearch_web\b[\s\S]*?</(?:tool_call|function_call|tool_use)>"
-    r"|^[ \t]*search_web(?:[ \t]*\n?[ \t]*\{\s*\})?[ \t]*$",
+    r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?\bsearch_web\b[\s\S]*?(?:</(?:tool_call|function_call|tool_use)>|$)"
+    r"|<function\s*=\s*search_web\b[\s\S]*?(?:</function>|$)"
+    r"|<\|tool_call[^|]*\|>[\s\S]*?\bsearch_web\b"
+    r"|^[ \t]*search_web(?:[ \t]*\n?[ \t]*\{[^\n]*\})?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 

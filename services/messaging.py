@@ -749,6 +749,7 @@ async def reply_plain_answer(
         chunks.append((chunk, chunk_start, chunk_end))
         cursor += len(original) - len(remaining) if remaining else len(chunk)
 
+    delivered = []
     for index, (chunk, chunk_start, chunk_end) in enumerate(chunks):
         entities = _mention_entities(
             text,
@@ -757,7 +758,7 @@ async def reply_plain_answer(
             chunk_end,
         )
         if index == 0 and reply_to_original:
-            await message.reply_text(
+            sent = await message.reply_text(
                 chunk,
                 reply_parameters=ReplyParameters(
                     message_id=message.message_id,
@@ -765,11 +766,14 @@ async def reply_plain_answer(
                 **({"entities": entities} if entities else {}),
             )
         else:
-            await message.reply_text(
+            sent = await message.reply_text(
                 chunk,
                 do_quote=False,
                 **({"entities": entities} if entities else {}),
             )
+        if isinstance(getattr(sent, "message_id", None), int):
+            delivered.append(sent.message_id)
+    return delivered
 
 
 def _native_mention_anchor(user_id, name):
@@ -1227,13 +1231,12 @@ async def reply_answer(
         logger.warning(
             "Rich fallback (reason=local_validation); sending plain text."
         )
-        await reply_plain_answer(
+        return await reply_plain_answer(
             message,
             text,
             reply_to_original,
             native_mentions=native_mentions,
         )
-        return
 
     parameters = {
         "chat_id": message.chat_id,
@@ -1249,14 +1252,16 @@ async def reply_answer(
         parameters["business_connection_id"] = message.business_connection_id
 
     try:
-        await bot.do_api_request("sendRichMessage", parameters)
+        sent = await bot.do_api_request("sendRichMessage", parameters)
+        mid = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
+        return [mid] if isinstance(mid, int) else []
     except BadRequest as error:
         reason = re.sub(r"[\r\n]+", " ", str(error))[:80]
         logger.warning(
             "Rich fallback (reason=telegram_rejected, detail=%s); sending plain text.",
             reason or "bad_request",
         )
-        await reply_plain_answer(
+        return await reply_plain_answer(
             message,
             text,
             reply_to_original,
@@ -1290,20 +1295,22 @@ async def send_answer(
         logger.warning(
             "Rich fallback (reason=single_block_limit); sending plain text."
         )
-        await reply_plain_answer(
+        return await reply_plain_answer(
             message,
             answer,
             reply_to_original,
             native_mentions=native_mentions,
         )
-        return
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
+    delivered = []
     for index, chunk in enumerate(chunks):
-        await reply_answer(
+        ids = await reply_answer(
             message,
             chunk,
             bot,
             reply_to_original=reply_to_original and index == 0,
             native_mentions=native_mentions,
         )
+        delivered.extend(ids)
+    return delivered

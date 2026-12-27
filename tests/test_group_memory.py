@@ -13,12 +13,17 @@ from telegram.constants import ChatType
 
 from handlers.memory import ingest_group_message, memory_command
 from handlers.chat import chat as chat_handler
-from services.conversation import reset_conversation
+from services.budget import check_input_budget
+from services.conversation import (
+    conversation_history, conversation_lock, record_turn, reset_conversation, scope_key,
+)
 from services.user import user_message
 from services.group_memory import (
     GROUP_MEMORY_TOOL,
     GroupMemoryStore,
     DISCUSSION_LIMIT,
+    DISCUSSION_SECONDS,
+    discussion_stats,
     message_record,
     participant_ref,
     recent_discussion,
@@ -613,6 +618,54 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
         search = await self.store.retrieve(-100, 0, {"mode": "search", "query": "hello"})
         self.assertEqual([m["text"] for m in search["messages"]], ["hello there"])
 
+    async def test_cutoffs_apply_before_limit_search_fallback_and_reply_expansion(self):
+        await self.store.set_enabled(-100, True)
+        now = time.time()
+        for number in range(1, 23):
+            await self.store.store_message(self.record(
+                number, 9, "Sam", f"launch {number}", timestamp=now - 10,
+                reply=1 if number != 1 else 20, edited_at=now + 1 if number == 4 else None,
+            ))
+        await store_assistant_reply(
+            self.store, chat_id=-100, thread_id=0, bot=SimpleNamespace(id=99),
+            text="Later answer", reply_to_message_id=1,
+        )
+        for mode, query in (("recent", ""), ("search", "launch"), ("search", "absent")):
+            for fts in (self.store.fts_available, False):
+                with patch.object(self.store, "fts_available", fts):
+                    call = {"arguments": json.dumps({"mode": mode, "query": query,
+                                                     "before_id": 99, "exclude": []})}
+                    seen = {2}
+                    result = await retrieve_group_memory_tool(
+                        call, self.store, -100, 0, before_id=5, before_time=now, seen=seen,
+                    )
+                    rows = json.loads(result["content"])["messages"]
+                    self.assertEqual([row["message_id"] for row in rows], [1, 3])
+                    again = await retrieve_group_memory_tool(
+                        call, self.store, -100, 0, before_id=5, before_time=now, seen=seen,
+                    )
+                    self.assertEqual(json.loads(again["content"])["messages"], [])
+
+    async def test_pause_invalidates_inflight_tool_result_without_deleting_history(self):
+        await self.store.set_enabled(-100, True)
+        await self.store.store_message(self.record(1, 5, "Alex", "Saved earlier"))
+        ready, finish = asyncio.Event(), asyncio.Event()
+        recent = self.store.recent
+
+        async def delayed(*args, **kwargs):
+            rows = await recent(*args, **kwargs)
+            ready.set()
+            await finish.wait()
+            return rows
+
+        with patch.object(self.store, "recent", side_effect=delayed):
+            pending = asyncio.create_task(self.store.retrieve(-100, 0, {"mode": "recent"}))
+            await asyncio.wait_for(ready.wait(), 2)
+            await self.store.set_enabled(-100, False)
+            finish.set()
+            self.assertEqual((await pending)["messages"], [])
+        self.assertEqual((await self.store.status(-100))["count"], 1)
+
     async def test_retrieval_racing_with_clear_does_not_return_stale_rows(self):
         await self.store.set_enabled(-100, True, 7)
         await self.store.store_message(self.record(1, 1, "A", "sensitive topic memory", topic=7))
@@ -861,6 +914,7 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
             caption=None,
             message_id=100,
             message_thread_id=12,
+            is_topic_message=True,
             business_connection_id=None,
             reply_text=AsyncMock(),
         )
@@ -971,10 +1025,11 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     def update(self, number, text, sender=12, topic=4, *, edit=False, **fields):
-        chat = SimpleNamespace(id=-300, type="supergroup")
+        chat = SimpleNamespace(id=-300, type="supergroup", is_forum=True)
         user = SimpleNamespace(id=sender, full_name="Kai", username=None, is_bot=False)
         message = SimpleNamespace(
             message_id=number, chat=chat, message_thread_id=topic, from_user=user,
+            is_topic_message=bool(topic),
             text=text, caption=None, reply_to_message=None, reply_text=AsyncMock(), **fields,
         )
         return SimpleNamespace(
@@ -982,6 +1037,268 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
             message=None if edit else message, edited_message=message if edit else None,
             guest_message=None,
         )
+
+    def ordinary(self, number, text, sender=12, thread=None, *, parent=None, **fields):
+        update = self.update(number, text, sender, thread, **fields)
+        update.effective_chat.is_forum = False
+        update.effective_message.is_topic_message = None
+        update.effective_message.reply_to_message = parent
+        return update
+
+    async def test_movie_decision_survives_interleaved_chatter_without_passive_work(self):
+        context = self.context
+        context.bot.username = "TheTardBot"
+        context.bot.get_file = AsyncMock()
+        context.bot.get_me = AsyncMock()
+        alex = self.ordinary(1, "Let's watch Interstellar tonight.")
+        ryan = self.ordinary(3, "Nah, let's watch Inception instead.", 13, 1, parent=alex.message)
+        final = self.ordinary(6, "Fine, 9 PM then.", 12, 3, parent=ryan.message)
+        alex.effective_user.full_name = final.effective_user.full_name = "Alex"
+        ryan.effective_user.full_name = "Ryan"
+        other = self.ordinary(2, "Football practice?", 41)
+        updates = [
+            alex, other, ryan,
+            self.ordinary(4, "Practice at 7 PM", 42, 2, parent=other.message),
+            self.ordinary(5, None, photo=[SimpleNamespace(file_id="never-download")]), final,
+        ]
+        updates.extend(self.ordinary(i, f"Score update {i}", 41, 2) for i in range(7, 110))
+        updates.extend(self.ordinary(i, "lol", 42) for i in range(110, 150))
+        with (
+            patch("handlers.chat._keep_typing", AsyncMock()) as typing,
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="Answer.")) as model,
+            patch("handlers.chat.send_answer", AsyncMock(return_value=[151])) as send,
+            patch("handlers.chat.build_search_request", return_value=None) as search,
+        ):
+            for update in updates:
+                await ingest_group_message(update, context)
+                await chat_handler(update, context)
+            for method in (model, send, typing, context.bot.get_file, context.bot.get_me):
+                method.assert_not_awaited()
+            search.assert_not_called()
+            question = self.ordinary(150, "@TheTardBot what are we watching and when?", 14, 109)
+            question.effective_user.full_name = "Sam"
+            await ingest_group_message(question, context)
+            await chat_handler(question, context)
+            model.assert_awaited_once()
+            send.assert_awaited_once()
+            messages = model.await_args.args[0]
+            self.assertTrue(check_input_budget(messages)[0])
+            body = messages[-1]["content"]
+            discussion = body.split("\n\n", 1)[0]
+            self.assertLessEqual(len(discussion), 8000)
+            rows = [json.loads(line) for line in discussion.splitlines()[1:]]
+            self.assertLessEqual(len(rows), 40)
+            self.assertEqual([r["message_id"] for r in rows], sorted(r["message_id"] for r in rows))
+            decision = [r for r in rows if r["message_id"] in (1, 3, 6)]
+            self.assertEqual([r["name"] for r in decision], ["Alex", "Ryan", "Alex"])
+            self.assertEqual([r["text"] for r in decision],
+                             [u.message.text for u in (alex, ryan, final)])
+            self.assertEqual([r.get("reply_to_message_id") for r in decision], [None, 1, 3])
+            self.assertEqual(decision[0]["participant_ref"], decision[2]["participant_ref"])
+            self.assertIn("Latest message from Sam", body)
+            self.assertNotIn("Interstellar", str(search.call_args))
+            self.assertEqual(send.await_args.args[0].message_thread_id, 109)
+
+    async def test_scopes_use_topic_metadata_for_histories_locks_edits_and_reset(self):
+        context = self.context
+        plain = self.ordinary(1, "Shared group")
+        reply = self.ordinary(2, "Ordinary reply", thread=17)
+        forum = self.update(3, "Named topic", topic=17)
+        general = self.update(4, "General", topic=1)
+        general_reply = self.update(5, "General reply", topic=99)
+        general_reply.message.is_topic_message = None
+        other = self.ordinary(6, "Other group")
+        other.effective_chat.id = -400
+        self.assertEqual(scope_key(plain), scope_key(reply))
+        self.assertEqual(scope_key(general), (-300, 0))
+        self.assertEqual(scope_key(general_reply), (-300, 0))
+        self.assertNotEqual(scope_key(forum), scope_key(reply))
+        self.assertIs(conversation_history(context, plain), conversation_history(context, reply))
+        async with conversation_lock(context, plain) as lock:
+            async with conversation_lock(context, forum) as other_lock:
+                self.assertIsNot(lock, other_lock)
+                self.assertEqual(len(context.application.bot_data["conversation_locks"]), 2)
+        for update in (plain, reply, forum, general, general_reply, other):
+            await ingest_group_message(update, context)
+        edited = self.ordinary(2, "Edited reply", thread=88, edit=True)
+        await ingest_group_message(edited, context)
+        shared = recent_discussion(context.chat_data, (-300, 0), 7)
+        self.assertIn("Edited reply", shared)
+        self.assertNotIn("Ordinary reply", shared)
+        self.assertNotIn("Named topic", shared)
+        self.assertNotIn("Other group", shared)
+        reset_conversation(context, reply)
+        self.assertFalse(recent_discussion(context.chat_data, (-300, 0), 7))
+        self.assertIn("Named topic", recent_discussion(context.chat_data, (-300, 17), 7))
+        self.assertIn("Other group", recent_discussion(context.chat_data, (-400, 0), 7))
+
+    async def test_reply_history_and_tool_do_not_duplicate_or_expose_future(self):
+        context = self.context
+        await self.store.set_enabled(-300, True)
+        prior = self.ordinary(10, "@tardbot prior request", thread=8)
+        target = self.ordinary(11, "Quoted idea", 13, 10)
+        ambient = self.ordinary(12, "Ambient detail", 14, 11)
+        ask = self.ordinary(13, "@tardbot explain that", 15, 11, parent=target.message)
+        future = self.ordinary(14, "Future detail", thread=42)
+        history = conversation_history(context, ask)
+        record_turn(history, {"role": "user", "content": "prior request"}, "Earlier answer",
+                    message_id=10, answer_ids=(9,))
+        record_turn(history, {"role": "user", "content": "Later request"}, "Later answer", message_id=14)
+        for update in (prior, target, ambient, ask, future):
+            await ingest_group_message(update, context)
+        calls = []
+
+        async def model(messages, _client, tool_handler, **_):
+            result = await tool_handler({"name": "retrieve_group_memory",
+                                         "arguments": '{"mode":"recent","thread_id":42}'})
+            calls.append((messages, json.loads(result["content"])))
+            return "Answer for 13"
+
+        with (
+            patch("handlers.chat.generate_answer", side_effect=model),
+            patch("handlers.chat.send_answer", return_value=[16]),
+            patch("handlers.chat._keep_typing", AsyncMock()),
+            patch("handlers.chat.build_search_request", return_value=None),
+        ):
+            await chat_handler(ask, context)
+            messages, retrieved = calls[0]
+            self.assertEqual(retrieved["messages"], [])
+            body = str(messages[1:])
+            for text in ("Quoted idea", "prior request", "Ambient detail", "explain that", "Earlier answer"):
+                self.assertEqual(body.count(text), 1)
+            self.assertNotIn("Future detail", body)
+            self.assertNotIn("Later request", body)
+            saved = await self.store.recent(-300, 0)
+            self.assertEqual(saved[-1]["message_id"], 16)
+            self.assertEqual(saved[-1]["reply_to_message_id"], 13)
+            bot_reply = self.ordinary(16, "Answer for 13", sender=99)
+            again = self.ordinary(17, "Why?", thread=16, parent=bot_reply.message)
+            await chat_handler(again, context)
+            self.assertEqual(str(calls[1]).count("Answer for 13"), 1)
+
+    async def test_edit_caption_forward_quote_attribution_and_expiration(self):
+        context = self.context
+        now = time.time()
+        date = datetime.fromtimestamp(now - 60, timezone.utc)
+        original = self.ordinary(5, "Meet at six", date=date)
+        edited = self.ordinary(
+            5, None, edit=True, photo=[object()], date=date,
+            edit_date=datetime.fromtimestamp(now - 10, timezone.utc),
+            quote=SimpleNamespace(text="early estimate"),
+            forward_origin=SimpleNamespace(sender_user_name="Original speaker"),
+        )
+        edited.effective_message.caption = "Correction, meet at seven"
+        await self.store.set_enabled(-300, True)
+        for event in (original, edited, original):
+            await ingest_group_message(event, context)
+        data = context.chat_data
+        row = json.loads(recent_discussion(data, (-300, 0), 9).splitlines()[1])
+        self.assertEqual(row["text"], "Correction, meet at seven")
+        self.assertEqual(row["quote"], "early estimate")
+        self.assertEqual(row["forwarded_from"], "Original speaker")
+        self.assertEqual(row["timestamp"], int(now - 60))
+        self.assertEqual(row["edited_at"], int(now - 10))
+        self.assertTrue(row["has_media"])
+        self.assertEqual((await self.store.recent(-300))[0]["text"], row["text"])
+        with patch("services.group_memory.time.monotonic", return_value=time.monotonic() + DISCUSSION_SECONDS):
+            self.assertFalse(recent_discussion(data, (-300, 0), 9))
+            self.assertEqual(discussion_stats(data, (-300, 0)), (0, None))
+
+    async def test_status_distinguishes_permissions_observations_and_persistence(self):
+        context = self.context
+        context.args = ["status"]
+        context.bot.get_me = AsyncMock(return_value=SimpleNamespace(can_read_all_group_messages=True))
+        context.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
+        status = self.ordinary(10, "/memory status")
+
+        async def report():
+            await memory_command(status, context)
+            return status.message.reply_text.await_args.args[0]
+
+        initial = await report()
+        context.bot.get_chat_member.assert_not_awaited()
+        self.assertIn("Full access configured", initial)
+        self.assertIn("this topic: 0", initial)
+        self.assertIn("Recent discussion: active", initial)
+        self.assertIn("Saved group memory: off", initial)
+        context.bot.get_me.return_value.can_read_all_group_messages = False
+        await ingest_group_message(self.ordinary(
+            1, "Sensitive detail", date=datetime.fromtimestamp(time.time() - 125, timezone.utc),
+        ), context)
+        await ingest_group_message(self.update(2, "Different topic"), context)
+        limited = await report()
+        self.assertIn("Limited", limited)
+        self.assertIn("this topic: 1. Latest: 2 minutes ago", limited)
+        self.assertNotIn("Sensitive detail", limited)
+        context.bot.get_chat_member.assert_awaited_once_with(chat_id=-300, user_id=99)
+        context.bot.get_chat_member.return_value.status = "administrator"
+        await self.store.set_enabled(-300, True)
+        admin = await report()
+        self.assertIn("administrator rights", admin)
+        self.assertIn("Saved group memory: on", admin)
+        context.args = ["off"]
+        await memory_command(status, context)
+        context.args = ["status"]
+        context.bot.get_me.side_effect = asyncio.TimeoutError
+        context.bot.get_chat_member.side_effect = asyncio.TimeoutError
+        paused = await report()
+        self.assertIn("visibility: Unknown", paused)
+        self.assertIn("Recent discussion: paused", paused)
+        self.assertIn("this topic: 0", paused)
+
+    async def test_inflight_ingestion_cannot_repopulate_after_clear_off_or_reset(self):
+        context = self.context
+        context.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
+        for action in ("clear", "off", "reset"):
+            with self.subTest(action=action):
+                await self.store.set_enabled(-300, True)
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def delayed(*args, **kwargs):
+                    started.set()
+                    await release.wait()
+                    return True
+
+                event = self.ordinary(7, "Before admin action")
+                with patch.object(self.store, "is_enabled", side_effect=delayed):
+                    pending = asyncio.create_task(ingest_group_message(event, context))
+                    await asyncio.wait_for(started.wait(), 1)
+                    command = self.ordinary(8, "/memory " + action, thread=7)
+                    if action == "reset":
+                        reset_conversation(context, command)
+                    else:
+                        context.args = [action]
+                        await memory_command(command, context)
+                    release.set()
+                    await pending
+                self.assertFalse(recent_discussion(context.chat_data, (-300, 0), 9))
+                await ingest_group_message(self.ordinary(7, "Delayed edit", edit=True), context)
+                self.assertFalse(recent_discussion(context.chat_data, (-300, 0), 9))
+                if action != "reset":
+                    self.assertEqual(await self.store.recent(-300), [])
+
+    async def test_tight_budget_prioritizes_native_reply_over_ambient_and_old_history(self):
+        context = self.context
+        target = self.ordinary(24, "Explicit target")
+        ask = self.ordinary(25, "@tardbot explain this", parent=target.message)
+        for i in range(1, 24):
+            await ingest_group_message(self.ordinary(i, "Discussion " + str(i) + "x" * 550), context)
+        await ingest_group_message(target, context)
+        record_turn(conversation_history(context, ask), {"role": "user", "content": "x" * 2000},
+                    "Earlier answer", message_id=1)
+        with (
+            patch("services.budget.MAX_INPUT_CHARS", 15500),
+            patch("handlers.chat._keep_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()),
+            patch("handlers.chat.build_search_request", return_value=None),
+            patch("handlers.chat.generate_answer", return_value="Answer") as model,
+        ):
+            await chat_handler(ask, context)
+            messages = model.await_args.args[0]
+            self.assertTrue(check_input_budget(messages)[0])
+            self.assertEqual(str(messages).count("Explicit target"), 1)
+            self.assertIn("Discussion ", messages[-1]["content"])
+            self.assertNotIn("Earlier answer", str(messages))
 
     async def test_silent_messages_reach_only_the_correct_group_answer(self):
         context = self.context
@@ -1073,7 +1390,8 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
         ask = self.update(5, "Tell me more")
         ask.message.reply_to_message = anonymous.message
         content = (await user_message(ask, self.context, ask.message.text))["content"]
-        self.assertEqual(content.count(participant_ref(-300, sender_chat_id=-700)), 2)
+        self.assertEqual(content.count(participant_ref(-300, sender_chat_id=-700)), 1)
+        self.assertEqual(content.count("Channel message"), 1)
         self.assertIn("Channel message", content)
         self.assertIn("Other Name", content)
 

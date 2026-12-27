@@ -15,11 +15,13 @@ from services.budget import (
     InputBudgetExceeded,
     check_input_budget,
     input_too_large,
+    remaining_input_chars,
 )
 from services.conversation import (
     conversation_version,
     conversation_history,
     conversation_lock,
+    history_cutoff,
     history_messages,
     latest_request_text,
     lookup_history,
@@ -52,7 +54,7 @@ from services.profile import (
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
 from services.slang import add_slang_hint
-from services.user import history_request, user_message
+from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
 logger = logging.getLogger(__name__)
@@ -110,12 +112,16 @@ async def chat(
     _queued=False,
     _received_at=None,
     _received_monotonic=None,
+    _received_wall=None,
     _dedupe_claim=None,
+    _group_version=None,
 ):
     if _received_at is None:
         _received_at = time.perf_counter()
     if _received_monotonic is None:
         _received_monotonic = time.monotonic()
+    if _received_wall is None:
+        _received_wall = time.time()
 
     if update.guest_message is not None or getattr(update, "edited_message", None) is not None:
         return
@@ -135,6 +141,10 @@ async def chat(
                 if claim is not None:
                     claim.commit()
                 return
+            if getattr(getattr(update, "effective_chat", None), "type", None) in {"group", "supergroup"}:
+                _group_version = (
+                    context.chat_data.get("discussion_epoch", 0), conversation_version(context, update),
+                )
             request_queue = context.application.bot_data.get("user_request_queue")
             user_id = getattr(getattr(update, "effective_user", None), "id", None)
             if request_queue is not None and user_id is not None:
@@ -146,7 +156,9 @@ async def chat(
                             _queued=True,
                             _received_at=_received_at,
                             _received_monotonic=_received_monotonic,
+                            _received_wall=_received_wall,
                             _dedupe_claim=claim,
+                            _group_version=_group_version,
                         )
                     except BaseException:
                         if claim is not None:
@@ -197,7 +209,12 @@ async def chat(
             return
         lock = conversation_lock(context, update, per_user=True)
         async with lock:
-            previous = pending_image(update, context, scope_key(update), current_text)
+            message = update.effective_message
+            scope = scope_key(update)
+            group = update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+            before_time = history_cutoff(message, _received_wall)
+            seen = set()
+            previous = pending_image(update, context, scope, current_text)
             if not current_text.strip():
                 if update.effective_chat.type == ChatType.PRIVATE or not request_image(update.effective_message):
                     return
@@ -207,21 +224,27 @@ async def chat(
             context_started = time.perf_counter()
             model_timings = {}
             try:
+                history = conversation_history(context, update)
+                history_version = conversation_version(context, update)
+                request = latest_request_text(current_text, getattr(context.bot, "username", None))
+                intent_text = "" if request == "(The latest message only mentions the bot.)" else request
                 message_context = await user_message(
                     update,
                     context,
                     current_text,
+                    include_discussion=False,
                 )
                 if media:
                     message_context = await attach_image(message_context, context.bot, media)
-                history = conversation_history(context, update)
-                history_version = conversation_version(context, update)
-                prior_messages = history_messages(history)
+                prior = history
+                if group:
+                    prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen)
+                prior_messages = history_messages(prior)
                 messages = [
                     {
                         "role": "system",
                         "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
-                            current_text,
+                            intent_text,
                             update.effective_chat.type,
                         ),
                     },
@@ -239,7 +262,6 @@ async def chat(
                 )
                 answer_started = asyncio.Event()
                 generation_started_at = time.perf_counter()
-                message = update.effective_message
                 preview = None
                 draft_session = {"stopped": False, "generation_task": None}
                 draft_key = None
@@ -277,8 +299,6 @@ async def chat(
                 search_client = context.application.bot_data.get(
                     "search_client"
                 )
-                request = latest_request_text(current_text, getattr(context.bot, "username", None))
-                intent_text = "" if request == "(The latest message only mentions the bot.)" else request
                 photo_needed = not media and (
                     profile_photo_requested(intent_text)
                     or (update.effective_chat.type == ChatType.PRIVATE
@@ -295,7 +315,7 @@ async def chat(
                 search_request = None
                 if not video and not photo_needed and (not media or explicit_lookup(intent_text)):
                     search_request = build_search_request(
-                        intent_text, lookup_history(history, update, context),
+                        intent_text, lookup_history(prior, update, context),
                         allow_optional=search_client is not None and not media,
                     )
                 lookup = video or WebLookup(search_client, search_request, on_search_event)
@@ -304,7 +324,7 @@ async def chat(
                         SYSTEM_PROMPT
                         + "\n\n"
                         + presentation_guidance(
-                            current_text,
+                            intent_text,
                             update.effective_chat.type,
                             search_intent=getattr(search_request, "intent", None),
                         )
@@ -357,7 +377,7 @@ async def chat(
                         "group_memory_store"
                     )
                     if (
-                        update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+                        group
                         and not media and not video
                         and group_memory_store is not None
                         and await group_memory_store.is_enabled(update.effective_chat.id)
@@ -367,8 +387,17 @@ async def chat(
                         tool_schemas.append(PROFILE_PHOTO_TOOL)
                     if lookup.optional:
                         tool_schemas.append(WEB_SEARCH_TOOL)
+                    if group and not answer:
+                        add_group_discussion(
+                            messages, update, context, intent_text, seen,
+                            before_time=before_time, history=prior,
+                            reserve=1536 if tool_schemas else 0,
+                        )
                     if tool_schemas:
+                        memory_room = remaining_input_chars(messages) - 64
+
                         async def handle_context_tool(call):
+                            nonlocal memory_room
                             if not any(
                                 schema["function"]["name"] == call.get("name")
                                 for schema in tool_schemas
@@ -377,12 +406,13 @@ async def chat(
                             if call.get("name") == "search_web":
                                 return await lookup.tool(call)
                             if call.get("name") == "retrieve_group_memory":
-                                return await retrieve_group_memory_tool(
-                                    call,
-                                    group_memory_store,
-                                    update.effective_chat.id,
-                                    getattr(update.effective_message, "message_thread_id", None),
+                                result = await retrieve_group_memory_tool(
+                                    call, group_memory_store, *scope,
+                                    before_id=getattr(message, "message_id", None),
+                                    before_time=before_time, seen=seen, max_chars=memory_room,
                                 )
+                                memory_room -= len(result["content"]) + 16
+                                return result
                             if call.get("name") == "get_profile_photo":
                                 return await execute_profile_photo_tool(
                                     call,
@@ -444,11 +474,12 @@ async def chat(
 
             try:
                 delivery_started = time.perf_counter()
-                await send_answer(
+                delivered = await send_answer(
                     update.message,
                     answer,
                     context.bot,
                 )
+                answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()
                 logger.info(
                     "Telegram answer delivery (duration_ms=%.1f).",
                     (time.perf_counter() - delivery_started) * 1000,
@@ -470,16 +501,19 @@ async def chat(
                         else "unavailable"
                     ),
                 )
-                if ((video and video.direct) or getattr(message, "has_protected_content", False)
+                stale = group and _group_version != (context.chat_data.get("discussion_epoch", 0), history_version)
+                if ((video and video.direct) or getattr(message, "has_protected_content", False) or stale
                         or history_version != conversation_version(context, update)):
                     # Never save a direct transcript, protected turn or cleared context.
                     return
-                if update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+                if group:
                     try:
                         await store_assistant_reply(
                             context.application.bot_data.get("group_memory_store"),
                             chat_id=update.effective_chat.id,
-                            thread_id=getattr(update.effective_message, "message_thread_id", None),
+                            thread_id=scope[1],
+                            message_id=answer_ids[0] if answer_ids else None,
+                            ingested_at=_received_wall,
                             bot=context.bot,
                             text=answer,
                             reply_to_message_id=getattr(message, "message_id", None),
@@ -508,6 +542,7 @@ async def chat(
                     answer,
                     speaker=speaker_key(update),
                     message_id=getattr(message, "message_id", None),
+                    answer_ids=answer_ids,
                     at=_received_monotonic,
                 )
 

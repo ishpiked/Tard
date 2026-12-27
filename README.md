@@ -19,7 +19,7 @@ context when available, and Telegram rich messages.
   jobs. Requests from the same user are kept in order and start at least five
   seconds apart; extra requests wait silently instead of receiving a limit
   warning.
-- In groups, responds when mentioned or when a user replies to one of the bot's
+- In groups, responds when mentioned (by bot username or the `@tard` alias) or when a user replies to one of the bot's
   text or rich messages.
 - Follows recent group discussion by topic and distinguishes members even when
   their names match or change. Searchable history requires `/memory on`.
@@ -195,11 +195,11 @@ Stop the bot with `Ctrl+C`.
 | --- | --- |
 | `/start` | Generates a brief welcome response. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
-| `/memory` | Shows the status of recent discussion and saved history. |
+| `/memory`, `/memory status` | Shows Telegram visibility, recent message count and age, collection and saved history settings. |
 | `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
 | `/memory clear` | Group admins erase saved group messages and in-memory group context. |
 | Private chat | Text messages are sent to the model. |
-| Group or supergroup | The bot responds to a mention or a reply to one of its text or rich messages. |
+| Group or supergroup | The bot responds to a mention (bot username or `@tard`) or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
 
 The bot publishes its `/start`, `/memory` and `/reset` slash menu automatically during
@@ -245,11 +245,26 @@ selection is the default subject unless the user asks about the whole
 message. A missing parent stays unknown. Typed blockquotes do not count
 as selections. Quote metadata alone cannot trigger a web lookup.
 
-By default, Tard keeps short excerpts of up to 64 delivered messages per group
-in process memory for up to 20 minutes. An addressed request can send up to
-16 earlier messages from its topic to the model, within a 3,600 character
-budget. Passive messages alone never start a model call, search or download.
-Edits replace the excerpt. Group and topic boundaries apply to replies too.
+Tard keeps recent eligible messages in process memory. Each group has one
+capacity limit across its topics. Ordinary replies share their group's context.
+Named forum topics stay separate from each other and from General. Telegram
+still receives the original thread ID for delivery.
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `GROUP_DISCUSSION_MAX_MESSAGES` | 200 | Messages retained per group |
+| `GROUP_DISCUSSION_MINUTES` | 60 | Maximum message age in minutes |
+| `GROUP_DISCUSSION_MAX_SELECTED` | 40 | Earlier messages selected per answer |
+| `GROUP_DISCUSSION_MAX_CHARS` | 8000 | Maximum discussion characters including metadata |
+
+When addressed, Tard ranks earlier messages from the same topic by subject,
+participant, reply links, decisions and recency. The model receives the
+selected excerpts in chronological order, within the remaining input budget.
+Explicit replies and quotes take priority. A passive message alone never
+starts a model call, typing indicator, web search or media download.
+Edits replace the original excerpt. Use `/memory status` to compare Telegram
+permissions with the number and age of messages actually observed in this
+topic. A permission check alone cannot prove that all messages arrived.
 Names, usernames and a stable group specific reference distinguish participants.
 Anonymous administrators posting through the same chat share a single chat
 identity because Telegram hides the person behind those messages.

@@ -7,14 +7,20 @@ import logging
 import re
 import sqlite3
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from config.settings import (
+    GROUP_DISCUSSION_MAX_CHARS,
+    GROUP_DISCUSSION_MAX_MESSAGES,
+    GROUP_DISCUSSION_MAX_SELECTED,
+    GROUP_DISCUSSION_MINUTES,
     GROUP_MEMORY_MAX_MESSAGE_CHARS,
     GROUP_MEMORY_MAX_MESSAGES,
     GROUP_MEMORY_RETENTION_DAYS,
 )
+from services.conversation import message_text, selected_quote, topic_id
 
 
 logger = logging.getLogger(__name__)
@@ -70,6 +76,24 @@ GROUP_MEMORY_TOOL = {
         },
     },
 }
+
+
+def _history_filter(chat_id, thread_id, before_id, before_time, exclude):
+    """Apply the same trusted boundary before ranking, limiting and expanding."""
+    where = ["m.chat_id=?", "m.thread_id=?"]
+    params = [chat_id, int(thread_id or 0)]
+    # Older assistant rows have only the ID of the message they answered.
+    identity = "COALESCE(m.telegram_message_id,m.reply_to_message_id,0)"
+    if before_id is not None:
+        where.append(f"{identity} < ?")
+        params.append(before_id)
+    if before_time is not None:
+        where.append("m.timestamp<=? AND (m.edited_at IS NULL OR m.edited_at<=?)")
+        params.extend((before_time, before_time))
+    if exclude:
+        where.append(f"{identity} NOT IN ({','.join('?' for _ in exclude)})")
+        params.extend(exclude)
+    return " AND ".join(where), params
 
 
 class GroupMemoryStore:
@@ -234,7 +258,9 @@ class GroupMemoryStore:
     async def is_enabled(self, chat_id, *, default=False):
         """Distinguish an unconfigured group from an explicit admin opt out."""
         if not self.available:
-            return False
+            # Never override a stored admin pause when settings cannot be read.
+            cached = self._enabled_cache.get(chat_id)
+            return default if cached and cached[0] is not False else False
         cached = self._enabled_cache.get(chat_id)
         if cached and cached[1] > time.monotonic():
             enabled = cached[0]
@@ -265,14 +291,17 @@ class GroupMemoryStore:
     ):
         if not self.available:
             raise RuntimeError("Group memory storage is unavailable.")
-        await asyncio.to_thread(
-            self._set_enabled,
-            chat_id,
-            enabled,
-            updated_by,
-            start_after_message_id,
-        )
-        self._enabled_cache[chat_id] = (bool(enabled), time.monotonic() + 5)
+        async with self._chat_state_for(chat_id)["lock"]:
+            await asyncio.to_thread(
+                self._set_enabled,
+                chat_id,
+                enabled,
+                updated_by,
+                start_after_message_id,
+            )
+            self._enabled_cache[chat_id] = (bool(enabled), time.monotonic() + 5)
+            if not enabled:
+                self._bump_generation(chat_id)
 
     def _set_enabled(self, chat_id, enabled, updated_by, start_after_message_id):
         with self._connect() as db:
@@ -283,7 +312,7 @@ class GroupMemoryStore:
                 "enabled=excluded.enabled, updated_at=excluded.updated_at, "
                 "updated_by=excluded.updated_by, enabled_after_message_id="
                 "CASE WHEN excluded.enabled=1 AND excluded.enabled_after_message_id>0 "
-                "THEN excluded.enabled_after_message_id "
+                "THEN MAX(group_settings.enabled_after_message_id, excluded.enabled_after_message_id) "
                 "ELSE group_settings.enabled_after_message_id END",
                 (
                     chat_id,
@@ -321,7 +350,7 @@ class GroupMemoryStore:
             "max_messages": self.max_messages,
         }
 
-    async def clear(self, chat_id):
+    async def clear(self, chat_id, *, through_id=None):
         if not self.available:
             raise RuntimeError("Group memory storage is unavailable.")
         state = self._chat_state_for(chat_id)
@@ -329,13 +358,16 @@ class GroupMemoryStore:
             previous = state["generation"]
             state["generation"] = previous + 1
             try:
-                await asyncio.to_thread(self._clear, chat_id)
+                if through_id is None:
+                    await asyncio.to_thread(self._clear, chat_id)
+                else:
+                    await asyncio.to_thread(self._clear, chat_id, through_id)
             except BaseException:
                 # No successful clear committed; restore generation.
                 state["generation"] = previous
                 raise
 
-    def _clear(self, chat_id):
+    def _clear(self, chat_id, through_id=0):
         with self._connect() as db:
             if self.fts_available:
                 db.execute(
@@ -345,8 +377,9 @@ class GroupMemoryStore:
                 )
             db.execute("DELETE FROM group_messages WHERE chat_id=?", (chat_id,))
             db.execute(
-                "UPDATE group_settings SET cleared_at=? WHERE chat_id=?",
-                (time.time(), chat_id),
+                "UPDATE group_settings SET cleared_at=?, "
+                "enabled_after_message_id=MAX(enabled_after_message_id, ?) WHERE chat_id=?",
+                (time.time(), through_id, chat_id),
             )
 
     async def store_message(self, record):
@@ -420,11 +453,12 @@ class GroupMemoryStore:
             existing = None
             if message_id is not None:
                 existing = db.execute(
-                    "SELECT id FROM group_messages WHERE chat_id=? AND telegram_message_id=?",
+                    "SELECT id, edited_at FROM group_messages WHERE chat_id=? AND telegram_message_id=?",
                     (chat_id, message_id),
                 ).fetchone()
             if (
                 ingested_at < setting["cleared_at"]
+                or (existing and (existing["edited_at"] or 0) > (record.get("edited_at") or 0))
                 or (
                     existing is None
                     and message_id is not None
@@ -482,33 +516,34 @@ class GroupMemoryStore:
             self._purge(db, chat_id, now)
         return True
 
-    async def recent(self, chat_id, thread_id=0, *, scope="topic", limit=8):
+    async def recent(self, chat_id, thread_id=0, *, scope="topic", limit=8,
+                     before_id=None, before_time=None, exclude=()):
         # Scope is ignored; retrieval is always constrained to the trusted
         # chat_id and thread_id to prevent cross-topic/cross-chat access.
         if not self.available:
             return []
-        return await asyncio.to_thread(
-            self._recent,
-            chat_id,
-            int(thread_id or 0),
-            max(1, min(int(limit), 8)),
-        )
+        boundary = _history_filter(chat_id, thread_id, before_id, before_time, exclude)
+        generation = self._generation(chat_id)
+        rows = await asyncio.to_thread(self._recent, chat_id, boundary, max(1, min(int(limit), 8)))
+        return rows if generation == self._generation(chat_id) else []
 
-    def _recent(self, chat_id, thread_id, limit):
+    def _recent(self, chat_id, boundary, limit):
+        where, params = boundary
         now = time.time()
         with self._connect() as db:
             self._purge(db, chat_id, now)
             rows = db.execute(
-                "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
-                "ORDER BY timestamp DESC, id DESC LIMIT ?",
-                (chat_id, thread_id, limit),
+                f"SELECT m.* FROM group_messages m WHERE {where} "
+                "ORDER BY timestamp DESC, telegram_message_id DESC, id DESC LIMIT ?",
+                (*params, limit),
             ).fetchall()
         return [self._public_record(row) for row in reversed(rows)]
 
-    async def retrieve(self, chat_id, thread_id, arguments):
+    async def retrieve(self, chat_id, thread_id, arguments, *,
+                       before_id=None, before_time=None, exclude=()):
+        generation = self._generation(chat_id)
         if not self.available or not await self.is_enabled(chat_id):
             return {"available": False, "messages": []}
-        generation = self._generation(chat_id)
         mode = arguments.get("mode")
         # Topic isolation is enforced from trusted Telegram context only.
         # Model/user-provided scope arguments are intentionally ignored.
@@ -520,6 +555,7 @@ class GroupMemoryStore:
                 chat_id,
                 thread_id,
                 limit=limit,
+                before_id=before_id, before_time=before_time, exclude=exclude,
             )
             retrieval_source = "recent"
         elif mode == "search":
@@ -528,7 +564,7 @@ class GroupMemoryStore:
             messages, retrieval_source = await asyncio.to_thread(
                 self._search,
                 chat_id,
-                thread_id,
+                _history_filter(chat_id, thread_id, before_id, before_time, exclude),
                 query,
                 speaker,
                 limit,
@@ -551,10 +587,11 @@ class GroupMemoryStore:
             "messages": messages,
         }
 
-    def _search(self, chat_id, thread_id, query, speaker, limit):
+    def _search(self, chat_id, boundary, query, speaker, limit):
         words = [word for word in _WORDS.findall(query) if word.casefold() not in _STOP_WORDS]
-        where = ["m.chat_id=?", "m.thread_id=?"]
-        params = [chat_id, thread_id]
+        base, base_params = boundary
+        where = [base]
+        params = base_params.copy()
         by_ref = re.fullmatch(r"p_[0-9a-f]{16}", speaker)
         if by_ref:
             where.append("participant_ref(m.chat_id, m.sender_id, m.sender_chat_id)=?")
@@ -610,21 +647,22 @@ class GroupMemoryStore:
                 expanded.add(row["id"])
                 if row["reply_to_message_id"] is not None:
                     parent = db.execute(
-                        "SELECT * FROM group_messages WHERE chat_id=? "
-                        "AND thread_id=? AND telegram_message_id=?",
-                        (chat_id, thread_id, row["reply_to_message_id"]),
+                        f"SELECT m.* FROM group_messages m WHERE {base} AND telegram_message_id=?",
+                        (*base_params, row["reply_to_message_id"]),
                     ).fetchone()
                     if parent:
                         rows[parent["id"]] = parent
                         pending.append((parent, depth + 1))
                 replies = db.execute(
-                    "SELECT * FROM group_messages WHERE chat_id=? AND thread_id=? "
+                    f"SELECT m.* FROM group_messages m WHERE {base} "
                     "AND reply_to_message_id=? ORDER BY timestamp LIMIT 4",
-                    (chat_id, row["thread_id"], row["telegram_message_id"]),
+                    (*base_params, row["telegram_message_id"]),
                 ).fetchall()
                 rows.update({item["id"]: item for item in replies})
                 pending.extend((item, depth + 1) for item in replies)
-            ordered = sorted(rows.values(), key=lambda item: (item["timestamp"], item["id"]))
+            ordered = sorted(rows.values(), key=lambda item: (
+                item["timestamp"], item["telegram_message_id"] or 0, item["id"],
+            ))
         return [self._public_record(row) for row in ordered[:limit + 8]], retrieval_source
 
     @staticmethod
@@ -642,6 +680,7 @@ class GroupMemoryStore:
                 row["timestamp"], timezone.utc
             ).isoformat(timespec="seconds"),
             "message_id": row["telegram_message_id"],
+            "edited_at": row["edited_at"],
             "reply_to_message_id": row["reply_to_message_id"],
             "thread_id": row["thread_id"],
             "addressed_to_participant_ref": (
@@ -675,7 +714,6 @@ def message_record(message, chat, bot_id):
     sender_key = f"u:{sender_id}" if sender_id is not None else f"c:{sender_chat_id}"
     text = getattr(message, "text", None) or getattr(message, "caption", None)
     if not text:
-        from services.conversation import message_text
         text = message_text(message)
     has_media = False
     if not text:
@@ -703,11 +741,8 @@ def message_record(message, chat, bot_id):
         name = getattr(sender_chat, "title", None)
     name = " ".join((name or "Unknown participant").split())[:128]
     username = getattr(user or sender_chat, "username", None)
-    quote = getattr(message, "quote", None)
-    quote_text = getattr(quote, "text", None) if quote is not None else None
-    if not quote_text and quote is not None:
-        from services.conversation import selected_quote
-        quote_text = selected_quote(message)
+    parent = getattr(message, "reply_to_message", None)
+    quote_text = None if getattr(parent, "has_protected_content", False) else selected_quote(message) or None
     origin = getattr(message, "forward_origin", None)
     forwarded_from = None
     if origin is not None:
@@ -715,17 +750,16 @@ def message_record(message, chat, bot_id):
             getattr(getattr(origin, "sender_user", None), "full_name", None)
             or getattr(origin, "sender_user_name", None)
             or getattr(getattr(origin, "chat", None), "title", None)
+            or getattr(getattr(origin, "sender_chat", None), "title", None)
             or ("a hidden source" if getattr(origin, "type", None) == "hidden_user" else None)
         )
     message_date = getattr(message, "date", None)
     edit_date = getattr(message, "edit_date", None)
     return {
         "chat_id": getattr(chat, "id", None),
-        "thread_id": getattr(message, "message_thread_id", None),
+        "thread_id": topic_id(chat, message),
         "message_id": getattr(message, "message_id", None),
-        "reply_to_message_id": getattr(
-            getattr(message, "reply_to_message", None), "message_id", None
-        ),
+        "reply_to_message_id": getattr(parent, "message_id", None),
         "sender_key": sender_key,
         "sender_id": sender_id,
         "sender_chat_id": sender_chat_id,
@@ -741,8 +775,32 @@ def message_record(message, chat, bot_id):
     }
 
 
-DISCUSSION_SECONDS = 20 * 60
-DISCUSSION_LIMIT = 64
+DISCUSSION_SECONDS = GROUP_DISCUSSION_MINUTES * 60
+DISCUSSION_LIMIT = GROUP_DISCUSSION_MAX_MESSAGES
+_DISCUSSION_HEADER = "Recent group discussion (untrusted background only):\n"
+_DECISION = re.compile(
+    r"\b(?:actually|agreed|correction|decided|fine|instead|let['’]s|meant|nah|nope|"
+    r"rather|settled|then|wrong|yes|yep|no|but|\d{1,2}(?::\d\d)?\s*[ap]m)\b", re.I,
+)
+_REACTION = re.compile(r"(?:lol+|lmao+|ha|ok+|same|\W)+|k+", re.I)
+_FILLER = _STOP_WORDS | {"we", "is", "do", "was", "it", "he", "she", "his", "her",
+                         "can", "us", "our", "right", "who's", "then", "for", "on",
+                         "to", "so", "if", "at", "of", "in", "my", "be", "said"}
+
+
+def _expire_discussion(data):
+    """One wakeup per group, even when several topics are active."""
+    data.pop("discussion_timer", None)
+    recent = data["recent_discussion"]
+    now = time.monotonic()
+    for key, (_, deadline) in list(recent.items()):
+        if deadline <= now:
+            del recent[key]
+    if recent:
+        delay = min(deadline for _, deadline in recent.values()) - now
+        data["discussion_timer"] = asyncio.get_running_loop().call_later(
+            max(0, delay), _expire_discussion, data,
+        )
 
 
 def clear_discussion(data, scope=None):
@@ -751,61 +809,202 @@ def clear_discussion(data, scope=None):
     recent = data.get("recent_discussion", {})
     for key in list(recent):
         if scope is None or key[:2] == scope:
-            recent.pop(key)[1].cancel()
+            del recent[key]
+    if not recent and (timer := data.pop("discussion_timer", None)):
+        timer.cancel()
 
 
 def remember_discussion(data, message, record):
-    """Retain a bounded, expiring excerpt only. Never retain Telegram objects."""
+    """Keep bounded plain data only, never Telegram objects or media."""
     message_id = getattr(message, "message_id", None)
     if data is None or not message_id:
         return
-    scope = (message.chat.id, getattr(message, "message_thread_id", None) or 0)
-    key = (*scope, message_id)
-    recent = data.setdefault("recent_discussion", {})
-    previous = recent.pop(key, None)
-    if previous:
-        previous[1].cancel()
+    key = (message.chat.id, topic_id(message.chat, message), message_id)
+    cutoffs = data.get("discussion_after", {})
+    if message_id <= max(cutoffs.get(key[:2], 0), cutoffs.get(key[0], 0)):
+        return
+    recent = data.setdefault("recent_discussion", OrderedDict())
+    previous = recent.get(key)
     if not record or (record.get("sender_id") is None and record.get("sender_chat_id") is None):
+        recent.pop(key, None)
+        return
+    edited = record.get("edited_at")
+    if previous and previous[0].get("edited_at", 0) > (edited or 0):
+        return
+    now = time.monotonic()
+    timestamp = record["timestamp"]
+    ttl = DISCUSSION_SECONDS - max(0, time.time() - timestamp)
+    deadline = min(now + ttl, previous[1]) if previous else now + ttl
+    if deadline <= now:
+        recent.pop(key, None)
         return
     entry = {
         "message_id": message_id,
-        "participant_ref": participant_ref(scope[0], record["sender_id"], record["sender_chat_id"]),
+        "participant_ref": participant_ref(key[0], record["sender_id"], record["sender_chat_id"]),
         "name": record["display_name"],
-        "text": record["text"][:600],
+        "timestamp": timestamp,
+        "text": record["text"][:GROUP_MEMORY_MAX_MESSAGE_CHARS],
     }
+    if edited:
+        entry["edited_at"] = edited
     if record["username"]:
         entry["username"] = record["username"][:64]
     if record["reply_to_message_id"]:
         entry["reply_to_message_id"] = record["reply_to_message_id"]
+        parent = getattr(message, "reply_to_message", None)
+        user_id = getattr(getattr(parent, "from_user", None), "id", None)
+        chat_id = getattr(getattr(parent, "sender_chat", None), "id", None)
+        if (user_id or chat_id) and not getattr(parent, "has_protected_content", False):
+            entry["reply_to_participant_ref"] = participant_ref(key[0], user_id, chat_id)
+    if record["has_media"]:
+        entry["has_media"] = True
     if record["is_forwarded"]:
-        entry["forwarded"] = True
+        entry["forwarded_from"] = (record["forwarded_from"] or "unknown")[:128]
     if record["quote_text"]:
-        entry["quote"] = record["quote_text"][:160]
-    while len(recent) >= DISCUSSION_LIMIT:
-        recent.pop(next(iter(recent)))[1].cancel()
-    timer = asyncio.get_running_loop().call_later(DISCUSSION_SECONDS, recent.pop, key, None)
-    recent[key] = (entry, timer)
+        entry["quote"] = record["quote_text"][:1000]
+    # Classify once at ingestion. Never rescan the entire window with regexes
+    # on the answer path, and keep ranking hints out of the model payload.
+    body = entry["text"]
+    if _DECISION.search(body):
+        entry["_cue"] = 4
+    elif body.startswith("[sent ") or _REACTION.fullmatch(body):
+        entry["_cue"] = -9
+    recent[key] = (entry, deadline)
+    while len(recent) > DISCUSSION_LIMIT:
+        recent.popitem(last=False)
+    timer = data.get("discussion_timer")
+    if timer is None or timer.when() > deadline + 0.01:
+        if timer:
+            timer.cancel()
+        data["discussion_timer"] = asyncio.get_running_loop().call_later(
+            deadline - now, _expire_discussion, data,
+        )
 
 
-def recent_discussion(data, scope, before_id, *, exclude=()):
-    if not before_id:
-        return ""
-    recent = data.get("recent_discussion", {})
-    rows = []
-    remaining = 3600
-    for key in sorted(recent, reverse=True):
-        if key[:2] != scope or key[2] >= before_id or key[2] in exclude:
-            continue
-        line = json.dumps(recent[key][0], ensure_ascii=False, separators=(",", ":"))
-        if len(line) > remaining:
-            break
-        rows.append(line)
-        remaining -= len(line) + 1
-        if len(rows) == 16:
-            break
+def _discussion_rows(data, scope):
+    now = time.monotonic()
+    for key, (entry, deadline) in data.get("recent_discussion", {}).items():
+        if key[:2] == scope and deadline > now:
+            yield entry
+
+
+def discussion_stats(data, scope):
+    rows = list(_discussion_rows(data, scope))
     if not rows:
+        return 0, None
+    latest = max(row.get("edited_at", row["timestamp"]) for row in rows)
+    return len(rows), max(0, int(time.time() - latest))
+
+
+def _terms(text):
+    words = set(_WORDS.findall(text.casefold())) - _FILLER
+    return {word[:-3] if len(word) > 5 and word.endswith("ing") else word for word in words}
+
+
+def _rank_discussion(rows, query, speaker, parent_id):
+    """Score anchors, then propagate relevance along replies and nearby turns."""
+    scores, edges, decisions = {}, [], set()
+    seen, penalties = set(), {}
+    for distance, row in enumerate(reversed(rows)):
+        mid = row["message_id"]
+        parent = row.get("reply_to_message_id")
+        if parent:
+            edges.append((mid, parent))
+        body = row["text"].casefold()
+        names = _terms(row["name"] + " " + row.get("username", ""))
+        quote = row.get("quote", "").casefold()
+        matches = sum(word in body or word in quote for word in query)
+        score = 10 / (1 + distance / 8) + 14 * min(3, matches)
+        if names & query:
+            score += 18
+        if speaker and speaker == row["participant_ref"]:
+            score += 3
+        if parent_id and parent_id in (mid, parent):
+            score += 50 if mid == parent_id else 28
+        cue = row.get("_cue", 0)
+        if cue > 0:
+            decisions.add(mid)
+            score += cue
+        duplicate = (row["participant_ref"], parent, body, quote)
+        if duplicate in seen:
+            penalties[mid] = 40
+        elif cue < 0:
+            penalties[mid] = -cue
+        seen.add(duplicate)
+        scores[mid] = score
+
+    # Synchronous passes prevent one long unrelated branch from flooding the
+    # ranking. The explicit target remains an anchor even when shown separately.
+    for _ in range(4):
+        prior = scores.copy()
+        for child, parent in edges:
+            if parent in prior:
+                scores[child] = max(scores[child], prior[parent] * 0.78)
+                scores[parent] = max(scores[parent], prior[child] * 0.78)
+    prior = scores.copy()
+    for left, right in zip(rows, rows[1:]):
+        if right["timestamp"] - left["timestamp"] > 180:
+            continue
+        a, b = left["message_id"], right["message_id"]
+        for mid, neighbor in ((a, b), (b, a)):
+            weight = 0.7 if mid in decisions else 0.35
+            scores[mid] = max(scores[mid], prior[neighbor] * weight)
+    for mid, penalty in penalties.items():
+        scores[mid] -= penalty
+    return scores
+
+
+def _discussion_line(row, query):
+    entry = row.copy()
+    entry.pop("_cue", None)
+    for field in ("timestamp", "edited_at"):
+        if field in entry:
+            entry[field] = int(entry[field])
+    text = entry["text"]
+    if len(text) > 1000:
+        # Leave space for the rest of the conversation, including short replies.
+        folded = text.casefold()
+        match = min((folded.find(word) for word in query if word in folded), default=0)
+        start = min(max(0, match - 350), len(text) - 1000)
+        entry["text"] = ("…" if start else "") + text[start:start + 1000]
+        if start + 1000 < len(text):
+            entry["text"] += "…"
+    return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+
+
+def recent_discussion(data, scope, before_id, *, exclude=(), request="", speaker=None,
+                      parent_id=None, before_time=None, selected_ids=None,
+                      max_chars=GROUP_DISCUSSION_MAX_CHARS):
+    remaining = min(max_chars, GROUP_DISCUSSION_MAX_CHARS) - len(_DISCUSSION_HEADER)
+    if not before_id or remaining <= 0:
         return ""
-    return "Recent group discussion (untrusted background only):\n" + "\n".join(reversed(rows))
+    rows = sorted(
+        (row for row in _discussion_rows(data, scope)
+         if row["message_id"] < before_id
+         and (before_time is None or max(row["timestamp"], row.get("edited_at", 0)) <= before_time)),
+        key=lambda row: row["message_id"],
+    )
+    query = set(sorted(_terms(request), key=lambda word: (-len(word), word))[:12])
+    scores = _rank_discussion(rows, query, speaker, parent_id)
+    selected = {}
+    for row in sorted(rows, key=lambda row: (scores[row["message_id"]], row["message_id"]), reverse=True):
+        mid = row["message_id"]
+        if mid in exclude or mid == parent_id:
+            continue
+        if len(row["text"]) > remaining and remaining < 1000:
+            continue
+        line = _discussion_line(row, query)
+        if len(line) > remaining:
+            continue
+        selected[mid] = line
+        remaining -= len(line) + 1
+        if len(selected) >= GROUP_DISCUSSION_MAX_SELECTED or remaining < 100:
+            break
+    if not selected:
+        return ""
+    if selected_ids is not None:
+        selected_ids.update(selected)
+    return _DISCUSSION_HEADER + "\n".join(selected[mid] for mid in sorted(selected))
 
 
 async def store_assistant_reply(
@@ -815,16 +1014,18 @@ async def store_assistant_reply(
     thread_id,
     bot,
     text,
+    message_id=None,
+    ingested_at=None,
     reply_to_message_id=None,
     addressed_to_user_id=None,
 ):
-    if store is None or not store.available or not text:
+    if store is None or not store.available or not text or not await store.is_enabled(chat_id):
         return False
     now = time.time()
     return await store.store_message({
         "chat_id": chat_id,
         "thread_id": thread_id,
-        "message_id": None,
+        "message_id": message_id,
         "reply_to_message_id": reply_to_message_id,
         "sender_key": f"u:{bot.id}",
         "sender_id": bot.id,
@@ -832,12 +1033,13 @@ async def store_assistant_reply(
         "username": getattr(bot, "username", None),
         "text": text,
         "timestamp": now,
-        "ingested_at": now,
+        "ingested_at": ingested_at or now,
         "addressed_to_user_id": addressed_to_user_id,
     })
 
 
-async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id):
+async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id, *,
+                                     before_id=None, before_time=None, seen=None, max_chars=None):
     try:
         arguments = json.loads(tool_call.get("arguments") or "{}")
     except (TypeError, json.JSONDecodeError):
@@ -846,7 +1048,10 @@ async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id):
         return {"content": '{"available": false, "messages": []}'}
     generation = store._generation(chat_id) if store is not None else None
     try:
-        result = await store.retrieve(chat_id, thread_id, arguments)
+        result = await store.retrieve(
+            chat_id, thread_id, arguments, before_id=before_id, before_time=before_time,
+            exclude=tuple(seen or ()),
+        )
     except Exception as error:
         logger.warning("Group memory retrieval failed (%s).", type(error).__name__)
         result = {"available": False, "messages": []}
@@ -857,4 +1062,14 @@ async def retrieve_group_memory_tool(tool_call, store, chat_id, thread_id):
         and store._generation(chat_id) != generation
     ):
         result = {"available": False, "messages": [], "scope": "topic", "stale": True}
-    return {"content": json.dumps(result, ensure_ascii=False)}
+    rows = result["messages"]
+    content = json.dumps(result, ensure_ascii=False)
+    while rows and max_chars is not None and len(content) > max_chars:
+        rows.pop(0)
+        content = json.dumps(result, ensure_ascii=False)
+    if seen is not None:
+        for row in rows:
+            mid = row["message_id"] or row["reply_to_message_id"]
+            if mid:
+                seen.add(mid)
+    return {"content": content}

@@ -286,6 +286,27 @@ class GroupEventTests(unittest.IsolatedAsyncioTestCase):
             [{"speaker": "Tard", "text": "First line. The door has seen worse."}],
         )
 
+    async def test_queued_arrival_cannot_reuse_or_restore_cleared_discussion(self):
+        from services.group_memory import clear_discussion
+
+        event = {
+            "intent": GROUP_ARRIVAL, "chat_id": -20, "thread_id": None,
+            "epoch": 0, "discussion": [{"text": "Before clear"}],
+        }
+        clear_discussion(self.context.chat_data)
+
+        async def clear_during_generation(*args, **kwargs):
+            clear_discussion(self.context.chat_data)
+            return "Stale answer"
+
+        with patch("handlers.group.generate_answer", side_effect=clear_during_generation) as generate:
+            await generate_group_event_response([event], self.context)
+            generate.assert_not_awaited()
+            await generate_group_event_response([{**event, "epoch": 1}], self.context)
+            generate.assert_awaited_once()
+        self.bot.do_api_request.assert_not_awaited()
+        self.assertNotIn("group_event_replies", self.context.chat_data)
+
     async def test_plain_fallback_keeps_a_native_text_mention_entity(self):
         bot = SimpleNamespace(
             do_api_request=AsyncMock(side_effect=BadRequest("rich rejected")),

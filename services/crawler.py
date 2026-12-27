@@ -476,6 +476,19 @@ def detect_market_query(query: str) -> dict | None:
             return {"kind": "fx", "base": base, "quote": quote_ccy, "label": f"{base} {quote_ccy}"}
 
     has_market_cue = bool(_MARKET_PRICE_HINT.search(q))
+    has_index_live_cue = bool(re.search(r"\b(?:today|now|rn|live|right\s+now|close|closed|open|points?|up|down|chart|performance|levels?)\b", low))
+
+    # 3. Known stock / index / commodity aliases (indices also trigger on live/today cues).
+    if has_market_cue or has_index_live_cue:
+        for alias, (ticker, label) in sorted(_STOCK_ALIASES.items(), key=lambda kv: -len(kv[0])):
+            if alias in {"s&p 500", "s&p500", "sp500", "nasdaq", "dow jones", "nifty", "nifty 50", "sensex"} or has_market_cue:
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", low):
+                    if alias in {"gold", "silver", "oil"} and re.search(r"\b(?:iphone|paint|watch|jewelry|edition|color|colour)\b", low):
+                        continue
+                    if alias in {"apple", "google", "amazon", "meta", "microsoft", "tesla", "nvidia", "netflix", "intel", "amd"} and not has_market_cue:
+                        continue
+                    return {"kind": "stock", "symbol": ticker, "label": f"{label} ({ticker})"}
+
     if not has_market_cue:
         return None
 
@@ -495,13 +508,6 @@ def detect_market_query(query: str) -> dict | None:
                 if is_commodity:
                     continue
             return {"kind": "crypto", "coingecko_id": cg_id, "symbol": sym, "label": f"{label} ({sym})"}
-
-    # 3. Known stock / index / commodity aliases.
-    for alias, (ticker, label) in sorted(_STOCK_ALIASES.items(), key=lambda kv: -len(kv[0])):
-        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", low):
-            if alias in {"gold", "silver", "oil"} and re.search(r"\b(?:iphone|paint|watch|jewelry|edition|color|colour)\b", low):
-                continue
-            return {"kind": "stock", "symbol": ticker, "label": f"{label} ({ticker})"}
 
     # 4. Unknown uppercase ticker in explicit price/market query ("price of PEPE", "HYPE coin price", "$AAPL").
     dollar_ticker = re.search(r"\$([A-Z]{2,6})\b", q)
@@ -1868,7 +1874,7 @@ def bm25_select_sections(
 
 
 _QUERY_CONVERSATIONAL_PREFIX = re.compile(
-    r"^(?:(?:hey|hi|yo|ok(?:ay)?|alright|bro|dude|man|pls|plz|please)[,\s]+)*"
+    r"^(?:(?:(?:hey|hi|yo|ok(?:ay)?|alright|bro|bruh|dude|pls|plz|please)[,\s]+)|(?:man,\s+))*"
     r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?"
     r"(?:tell\s+me|find(?:\s+me)?|check|look\s+up|search(?:\s+(?:the\s+web|online))?(?:\s+for)?|"
     r"give\s+me|gimme|show\s+me|summarize|explain)\s+)?",
@@ -1877,6 +1883,8 @@ _QUERY_CONVERSATIONAL_PREFIX = re.compile(
 _QUERY_QUESTION_PREFIX = re.compile(
     r"^(?:what(?:'s|’s|\s+is|\s+are)|who(?:'s|’s|\s+is|\s+are)|when(?:'s|’s|\s+is|\s+does)|"
     r"where(?:'s|’s|\s+is|\s+are)|how\s+much\s+(?:is|does)|"
+    r"(?:(?:do|did)\s+you\s+(?:have|got|know)|have\s+you\s+(?:got|seen)|you\s+(?:got|have|know))\s+"
+    r"(?:(?:any\s+)?(?:info(?:rmation)?|news|updates?|details?)\s+(?:on|about|for|regarding)\s+|(?:the|a|an)\s+)?|"
     r"tell\s+me\s+(?:about|the)|give\s+me\s+(?:a\s+|the\s+)?|gimme\s+(?:a\s+|the\s+)?|"
     r"(?:check\s+)?reddit\s+(?:for|about|on)\s+|"
     r"what\s+people\s+are\s+saying\s+about\s+|"
@@ -1899,19 +1907,18 @@ _QUERY_TRAILING_REQUEST = re.compile(
     r"(?:\s+(?:nicely|simply|briefly|shortly|clearly|in\s+detail|for\s+me))*"
     r"|"
     # Leading/trailing casual vocatives ("what's the news today gng" -> "what's the news today").
-    # Preserve standalone queries like "look up GNG" by checking word count >= 3 or lowercase suffix.
-    r"[,.;!?]*\s+(?:gng|gang|bruh|brah|fam|dawg|blud|cuh|homie|bestie|twin|mate|chief|boss|buddy|pal|guys|yall|bhai|yaar|fr|ngl|tbh|icl|smh|lol|lmao|lmfao|deadass|lowkey|highkey)"
+    # Do not drop words like "man" or "twin" globally because they appear in entity names ("Man United", "Twin Peaks").
+    r"[,.;!?]*\s+(?:gng|gang|bruh|brah|fam|dawg|blud|cuh|homie|bestie|mate|bhai|yaar|dost|fr|ngl|tbh|icl|smh|lol|lmao|lmfao|deadass|lowkey|highkey)"
     r"|"
     r"[,.;!?]*\s+(?:in\s+detail|with\s+details|for\s+me|right\s+now|rn|please|pls|plz|bro|dude|thanks?)"
     r")+$",
     re.IGNORECASE,
 )
 _CASUAL_VOCATIVES = frozenset({
-    "bro", "bruh", "brah", "dude", "man", "fam", "gng", "gang", "dawg", "blud",
-    "cuh", "homie", "bestie", "twin", "mate", "chief", "boss", "bud", "buddy",
-    "pal", "guys", "folks", "yall", "bhaiya", "bhai", "yaar", "dost", "bossman",
-    "fr", "ngl", "tbh", "icl", "smh", "idk", "imo", "imho", "btw", "rn",
+    "bro", "bruh", "brah", "dude", "fam", "gng", "gang", "dawg", "blud",
+    "cuh", "homie", "bestie", "mate", "bhai", "yaar", "dost", "bossman",
     "pls", "plz", "please", "thanks", "thx", "ty", "lol", "lmao", "lmfao", "rofl",
+    "ngl", "tbh", "icl", "smh", "idk", "imo", "imho", "btw", "rn",
     "deadass", "lowkey", "highkey",
 })
 _QUERY_FILLER_WORDS = frozenset({

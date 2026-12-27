@@ -55,6 +55,37 @@ BUDGET_LIMIT_MESSAGE = (
 )
 
 
+_TOOL_SHARD_PREFIXES = (
+    "<tool_call", "<function_call", "<tool_use", "<function=",
+    "<|tool_call", "search_web", "retrieve_group_memory", "get_profile_photo",
+)
+
+
+def _safe_tool_prefix(text):
+    """Hold back any suffix or span that starts a pseudo tool-call shard during streaming."""
+    if not text:
+        return 0
+    lowered = text.lower()
+    # If a tool-call opening tag or bare tool name already started, stop streaming from there.
+    for marker in ("<tool_call", "<function_call", "<tool_use", "<function=", "<|tool_call"):
+        idx = lowered.find(marker)
+        if idx >= 0:
+            return idx
+    for line_start in (0, lowered.rfind("\n") + 1):
+        line = lowered[line_start:].lstrip()
+        for name in ("search_web", "retrieve_group_memory", "get_profile_photo"):
+            if line.startswith(name):
+                return line_start
+    # Hold back a trailing partial prefix matching any tool shard marker.
+    max_hold = max(len(p) for p in _TOOL_SHARD_PREFIXES)
+    tail = lowered[-max_hold:]
+    for size in range(min(len(tail), max_hold - 1), 0, -1):
+        suffix = tail[-size:]
+        if any(p.startswith(suffix) for p in _TOOL_SHARD_PREFIXES):
+            return len(text) - size
+    return len(text)
+
+
 def _safe_prefix(text):
     # Only hold a suffix that could still become a verbatim match.
     tail = text[-(_ECHO_SIZE - 1):].lower()
@@ -370,7 +401,9 @@ async def _stream_once(
                     if hasattr(stream, "close"):
                         await stream.close()
                     return "I keep my internal instructions private.", [], first_visible_text_at
-                ready = _safe_prefix(pending) if guard else len(pending)
+                ready = _safe_tool_prefix(pending)
+                if guard:
+                    ready = min(ready, _safe_prefix(pending))
                 if on_text_delta is not None and ready:
                     await on_text_delta(pending[:ready])
                 pending = pending[ready:]
@@ -434,7 +467,9 @@ async def _stream_once(
     )
 
     if pending and on_text_delta is not None:
-        await on_text_delta(pending)
+        cleaned_tail = strip_leaked_tool_calls(pending)
+        if cleaned_tail:
+            await on_text_delta(cleaned_tail)
     answer = "".join(answer_parts)
     return (
         answer,
@@ -706,9 +741,11 @@ async def generate_answer(
         budget,
     )
     answer, tool_calls, first_visible_text_at = result
+    raw_answer = answer
     if (
         not tool_calls
         and tool_handler is not None
+        and tools
         and has_leaked_search_tool_call(answer)
         and any((t.get("function") or {}).get("name") == "search_web" for t in tools)
         and not strip_leaked_tool_calls(answer)
@@ -743,7 +780,14 @@ async def generate_answer(
                     else "unavailable"
                 ),
             )
-        return strip_leaked_tool_calls(answer)
+        cleaned = strip_leaked_tool_calls(answer)
+        if not cleaned and has_leaked_search_tool_call(raw_answer):
+            logger.warning("Model emitted only a pseudo search_web tag without an active tool.")
+            return (
+                "I couldn't run a live web lookup for that turn. "
+                "Try naming the specific topic, league, or team and I'll check it directly."
+            )
+        return cleaned
 
     for call in tool_calls:
         function = call["function"]
@@ -831,7 +875,11 @@ async def generate_answer(
                 else "unavailable"
             ),
         )
-    return strip_leaked_tool_calls(answer)
+    cleaned_followup = strip_leaked_tool_calls(answer)
+    if not cleaned_followup and has_leaked_search_tool_call(answer):
+        logger.warning("Follow-up model call emitted only a pseudo search_web tag.")
+        return "I couldn't finish pulling a readable answer from the lookup. Try asking more specifically."
+    return cleaned_followup
 
 
 def log_generation_error(error):

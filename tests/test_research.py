@@ -770,6 +770,82 @@ class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
             strip_leaked_tool_calls("`<tool_call>search_web</tool_call>`"),
         )
 
+    def test_casual_you_got_sports_and_public_lookups(self):
+        for text, expected_intent, expected_entity in (
+            ("yo, you got the schedule of barcelona's matches?", "sports", "Barcelona"),
+            ("do you have barcelona's schedule?", "sports", "Barcelona"),
+            ("you got the la liga standings?", "sports", "La Liga"),
+            ("barcelona schedule", "sports", "Barcelona"),
+            ("you got the price of TON?", "market", "Toncoin (TON)"),
+            ("you got any news on barcelona?", "news", "Barcelona"),
+        ):
+            with self.subTest(text=text):
+                req = build_search_request(text, allow_optional=True)
+                self.assertIsNotNone(req, f"Expected search request for: {text}")
+                self.assertEqual(req.intent, expected_intent)
+                self.assertEqual(req.entity, expected_entity)
+                self.assertFalse(req.optional)
+
+        # Ensure personal "you" questions stay offline.
+        self.assertIsNone(build_search_request("do you remember me?", allow_optional=True))
+        self.assertIsNone(build_search_request("what do you think about me?", allow_optional=True))
+
+    def test_sports_stats_and_this_season_routing(self):
+        for text, expected_entity in (
+            ("what's the stats of la liga this season by now", "La Liga"),
+            ("premier league top scorers this season", "Premier League"),
+            ("who is leading the premier league", "Premier League"),
+            ("barcelona stats this season", "Barcelona"),
+        ):
+            with self.subTest(text=text):
+                req = build_search_request(text, allow_optional=True)
+                self.assertIsNotNone(req)
+                self.assertEqual(req.intent, "sports")
+                self.assertEqual(req.entity, expected_entity)
+                self.assertFalse(req.optional)
+
+    def test_broad_query_routing_and_tool_shard_streaming_guard(self):
+        from services.crawler import condense_search_query
+        from services.model import _safe_tool_prefix
+        from services.search import has_leaked_search_tool_call, strip_leaked_tool_calls
+
+        for text in (
+            "s&p 500 today",
+            "nextjs 16 features",
+            "yo you got info on deepseek v4",
+            "movies releasing this weekend",
+            "when is the next iphone coming out",
+            "man united next match",
+            "who won the arsenal game yesterday",
+            "bitcoin price rn",
+            "usd to inr rate",
+        ):
+            with self.subTest(text=text):
+                req = build_search_request(text, allow_optional=True)
+                self.assertIsNotNone(req, f"Expected search request for: {text}")
+
+        # "man" inside "man united" must not be stripped as a casual vocative.
+        self.assertIn("man", condense_search_query("man united next match", "Manchester United").lower())
+        self.assertEqual(
+            condense_search_query("yo you got info on deepseek v4", "deepseek v4").lower(),
+            "deepseek v4",
+        )
+
+        # Streaming prefix holdback must stop tool-call shards before they reach Telegram.
+        self.assertEqual(_safe_tool_prefix("<tool_call>search_web</tool_call>"), 0)
+        self.assertEqual(_safe_tool_prefix("Answer: <tool_ca"), len("Answer: "))
+        self.assertEqual(_safe_tool_prefix("Hello\n<function=search_web>"), len("Hello\n"))
+        self.assertEqual(_safe_tool_prefix("Hello\nsearch_web {}"), len("Hello\n"))
+        self.assertEqual(_safe_tool_prefix("Normal prose."), len("Normal prose."))
+
+        # Unclosed and alternate tool-call shard formats must be stripped.
+        self.assertTrue(has_leaked_search_tool_call("<tool_call>search_web"))
+        self.assertEqual(strip_leaked_tool_calls("<tool_call>search_web"), "")
+        self.assertEqual(
+            strip_leaked_tool_calls("Hi\n<function=search_web>{}</function>\nDone"),
+            "Hi\n\nDone",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

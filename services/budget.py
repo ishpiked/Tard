@@ -178,7 +178,7 @@ def estimate_message_tokens(messages):
     return math.ceil(total_chars / ESTIMATED_CHARS_PER_TOKEN) + (images * IMAGE_TOKEN_ESTIMATE)
 
 
-def check_input_budget(messages):
+def _input_chars(messages):
     total_chars = 0
     for message in messages:
         content = message.get("content")
@@ -195,7 +195,17 @@ def check_input_budget(messages):
                     total_chars += len(str(part))
         elif content is not None:
             total_chars += len(str(content))
-    if total_chars > MAX_INPUT_CHARS:
+    return total_chars
+
+
+def remaining_input_chars(messages):
+    """Space for extra text, accounting for images and message overhead."""
+    tokens = MAX_ESTIMATED_INPUT_TOKENS - estimate_message_tokens(messages)
+    return max(0, min(MAX_INPUT_CHARS - _input_chars(messages), tokens * ESTIMATED_CHARS_PER_TOKEN))
+
+
+def check_input_budget(messages):
+    if _input_chars(messages) > MAX_INPUT_CHARS:
         return False, "chars"
     if estimate_message_tokens(messages) > MAX_ESTIMATED_INPUT_TOKENS:
         return False, "tokens"

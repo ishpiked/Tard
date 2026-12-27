@@ -10,7 +10,8 @@ from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
-from services.budget import BUDGET_EXCEEDED_MESSAGE, InputBudgetExceeded
+from services.budget import InputBudgetExceeded
+from services.conversation import history_cutoff, topic_id
 from services.formatting import format_answer
 from services.intent import GROUP_ARRIVAL, MEMBER_ARRIVAL
 from services.group_memory import store_assistant_reply
@@ -53,11 +54,19 @@ def _group_title(chat):
     return " ".join(title.split())[:256]
 
 
-async def _recent_discussion(context, chat_id, thread_id):
+async def _recent_discussion(context, chat_id, thread_id, message=None):
     store = context.application.bot_data.get("group_memory_store")
+    cutoff = history_cutoff(message, time.time())
     if store is None or not await store.is_enabled(chat_id):
         return []
-    return await store.recent(chat_id, thread_id, limit=8)
+    return await store.recent(
+        chat_id, thread_id, limit=8, before_id=getattr(message, "message_id", None),
+        before_time=cutoff,
+    )
+
+
+def _discussion_epoch(context):
+    return (getattr(context, "chat_data", None) or {}).get("discussion_epoch", 0)
 
 
 def _recent_event_replies(context, chat_id, thread_id):
@@ -151,7 +160,8 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "thread_id": None,
             "added_by": actor,
             "members": [],
-            "discussion": await _recent_discussion(context, chat.id, None),
+            "epoch": _discussion_epoch(context),
+            "discussion": await _recent_discussion(context, chat.id, None, change),
             "source_message": None,
         }
         await _submit(
@@ -196,7 +206,8 @@ async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TY
             "thread_id": None,
             "added_by": None,
             "members": [member],
-            "discussion": await _recent_discussion(context, chat.id, None),
+            "epoch": _discussion_epoch(context),
+            "discussion": await _recent_discussion(context, chat.id, None, change),
             "source_message": None,
         }
         event_key = ("member-status", update.update_id, member["user_id"])
@@ -243,18 +254,15 @@ async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if message is None or chat is None or not _is_group(chat):
             return
 
-        discussion = await _recent_discussion(
-            context,
-            chat.id,
-            getattr(message, "message_thread_id", None),
-        )
+        thread_id = topic_id(chat, message)
+        epoch = _discussion_epoch(context)
+        discussion = await _recent_discussion(context, chat.id, thread_id, message)
         for user in getattr(message, "new_chat_members", ()) or ():
             member = _identity(user)
             if (member is None or getattr(user, "is_bot", False)
                     or member["user_id"] == getattr(context.bot, "id", None)):
                 continue
 
-            thread_id = getattr(message, "message_thread_id", None)
             payload = {
                 "intent": MEMBER_ARRIVAL,
                 "chat_id": chat.id,
@@ -262,6 +270,7 @@ async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "thread_id": thread_id,
                 "added_by": None,
                 "members": [member],
+                "epoch": epoch,
                 "discussion": discussion,
                 "source_message": message,
             }
@@ -303,6 +312,8 @@ def _member_tokens(answer, members):
 
 
 async def generate_group_event_response(events, context):
+    epoch = _discussion_epoch(context)
+    events = [item for item in events if item.get("epoch", epoch) == epoch]
     if not events:
         return
     event = events[0]
@@ -406,6 +417,8 @@ async def generate_group_event_response(events, context):
         logger.warning("Group event response could not be generated.")
         return
 
+    if epoch != _discussion_epoch(context):
+        return
     if not answer.strip():
         logger.warning("Group event model returned an empty response.")
         return
@@ -439,13 +452,15 @@ async def generate_group_event_response(events, context):
         )
 
     try:
-        await send_answer(
+        delivered = await send_answer(
             source_message,
             answer,
             context.bot,
             reply_to_original=event.get("source_message") is not None,
             native_mentions=(native_mentions if intent == MEMBER_ARRIVAL else None),
         )
+        if epoch != _discussion_epoch(context):
+            return
         remembered = _remember_event_reply(
             context,
             event["chat_id"],
@@ -460,6 +475,7 @@ async def generate_group_event_response(events, context):
                 thread_id=event.get("thread_id"),
                 bot=context.bot,
                 text=remembered,
+                message_id=delivered[0] if isinstance(delivered, list) and delivered else None,
                 reply_to_message_id=getattr(
                     event.get("source_message"), "message_id", None
                 ),
