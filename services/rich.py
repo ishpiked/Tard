@@ -208,13 +208,6 @@ _CODE_INTENT = re.compile(r"\b(?:code|program|script|function|api|install|comman
 _COMPARE_INTENT = re.compile(r"\b(?:compare|comparison|versus|vs\.?|difference|benchmark|options?)\b", re.I)
 _MATH_INTENT = re.compile(r"\b(?:equation|calculate|derivative|integral|formula|math|solve)\b|[=^_{}\\]", re.I)
 _DETAIL_INTENT = re.compile(r"\b(?:explain|steps|guide|troubleshoot|research|report|detailed|why)\b", re.I)
-_SEARCH_INTENT = re.compile(
-    r"\b(?:latest|current(?:ly)?|recent(?:ly)?|today|news|headlines?|price|prices|cost|weather|"
-    r"forecast|score|scores|standing|standings|fixture|fixtures|schedule|market(?:\s*cap)?|"
-    r"crypto|coin|token|stock|exchange\s+rate|release|update|updates|search|look up|find|verify|"
-    r"fact[ -]?check|who is|what happened|trending|breaking|arxiv|papers?)\b",
-    re.I,
-)
 
 
 def presentation_guidance(text: str, chat_type: str = "private", *, search_intent: str | None = None) -> str:
@@ -254,7 +247,7 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
             "Sports layout: for standings use a clean native Markdown table (Pos, Team, GP/W/D/L/GD/Pts) "
             "with all supplied teams. For one fixture give opponent, competition, date and time in prose."
         )
-    if search_intent or _SEARCH_INTENT.search(body):
+    if search_intent:
         details.append(
             "Web result layout: lead with the answer, use **bold** headline bullets for roundups, "
             "compact tables (<=4 cols, inline cells only) for comparisons/specs/scores/forecasts, "

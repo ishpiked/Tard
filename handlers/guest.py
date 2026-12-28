@@ -28,7 +28,7 @@ from services.conversation import (
     message_text,
     reply_context,
 )
-from services.images import ImageUnavailable, attach_image, explicit_lookup, request_image
+from services.images import ImageUnavailable, request_image
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     _preview_rich_message,
@@ -47,8 +47,8 @@ from services.model import generate_answer, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
-from services.media import MediaError, attachment, media_slot, prepare
-from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
+from services.media import MediaError, attachment, media_slot, route_turn
+from services.search import WEB_SEARCH_TOOL, WebLookup
 from services.slang import add_slang_hint
 from services.user import user_message
 from services.youtube import subtitle_file, video_lookup
@@ -576,8 +576,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await edit_stream.set_status(format_search_progress(event))
 
     try:
-        prepared = await prepare(
-            guest, intent_text, context.bot, context.application.bot_data.get("model_client"), guest=True,
+        decision, prepared = await route_turn(
+            guest, intent_text, context.bot, context.application.bot_data.get("model_client"), guest=True, images=media,
             crawler=getattr(search_client, "crawler", None),
         )
     except MediaError as error:
@@ -604,25 +604,20 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         video = None if prepared else video_lookup(guest, intent_text, on_search_event, bot=context.bot)
         photo_needed = not prepared and not video and not media and profile_photo_requested(intent_text)
         search_request = None
-        if not prepared and not video and not photo_needed:
+        if (not prepared or (search_client is not None and prepared.can_search())) and not video and not photo_needed:
             plan = plan_request(
-                guest,
-                guest_request_text(guest),
+                None if prepared and prepared.spoken else guest,
+                intent_text if prepared else guest_request_text(guest),
+                decision=decision,
                 bot_username=getattr(context.bot, "username", None),
                 prior_messages=None,
-                allow_optional=search_client is not None and not media,
-                has_media=bool(media),
+                allow_optional=search_client is not None and not prepared,
+                has_media=bool(prepared and prepared.image),
             )
             if not plan.offline:
                 search_request = plan.search_request
-            if search_request is None and not plan.offline and (not media or explicit_lookup(intent_text)):
-                search_request = build_search_request(
-                    intent_text, allow_optional=search_client is not None and not media,
-                )
         lookup = video or WebLookup(search_client, search_request, on_search_event)
         request = await user_message(update, context, request_text)
-        if media:
-            request = await attach_image(request, context.bot, media)
         messages = [
             {
                 "role": "system",

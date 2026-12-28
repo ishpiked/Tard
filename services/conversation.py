@@ -378,11 +378,28 @@ def history_messages(history):
 
 def lookup_history(history, update, context):
     """Never turn someone else's group conversation into an outbound query."""
+    def request_for(turn):
+        if turn.get("lookup_query"):
+            return {"role": "user", "content": turn["lookup_query"], "previous_search": True}
+        return turn["user"]
+
     message = update.effective_message
     if getattr(message, "quote", None):
         return []
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     if parent is not None:
+        if getattr(parent, "has_protected_content", False):
+            return []
+        author = getattr(getattr(parent, "from_user", None), "id", None)
+        if author and author == getattr(context.bot, "id", None):
+            # Never search the bot's prose. Resolve an exact delivered reply
+            # back to the original speaker's question in this conversation.
+            target = getattr(parent, "message_id", None)
+            speaker = speaker_key(update)
+            for turn in reversed(history):
+                if target and target in turn.get("answer_ids", ()):
+                    return [request_for(turn)] if speaker and speaker == turn.get("speaker") else []
+            return []
         if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
             # Reply text is model context, not permission to send another
             # member's words to public search. Delivered research has its own scope.
@@ -406,7 +423,7 @@ def lookup_history(history, update, context):
     for turn in reversed(history):
         if turn.get("speaker") != speaker:
             break
-        recent.append(turn["user"])
+        recent.append(request_for(turn))
     return list(reversed(recent))
 
 
@@ -418,7 +435,7 @@ def speaker_key(update):
 
 
 def record_turn(history, user_message, answer, *, speaker=None, at=None,
-                message_id=None, answer_ids=()):
+                message_id=None, answer_ids=(), lookup_query=""):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -439,6 +456,7 @@ def record_turn(history, user_message, answer, *, speaker=None, at=None,
         "speaker": speaker,
         "message_id": message_id,
         "answer_ids": answer_ids,
+        "lookup_query": lookup_query,
         "answered_at": time.time(),
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},

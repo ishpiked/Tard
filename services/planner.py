@@ -427,6 +427,7 @@ def plan_request(
     has_media: bool = False,
     max_urls: int = SEARCH_MAX_DIRECT_URLS,
     research_context=None,
+    decision=None,
 ) -> RequestPlan:
     """Single shared planner for chat and Guest Mode before any network activity."""
     from services.crawler import wants_fixture
@@ -453,6 +454,9 @@ def plan_request(
         )
 
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
+    purpose = getattr(decision, "intent", "")
+    if not urls and purpose in {"chat", "analyze", "read", "extract"}:
+        return RequestPlan(operation="conversation", question=question, has_media=has_media)
     is_reply_target = False
     subject = _research_subject(research_context)
     if question and not urls and not has_media and not getattr(message, "quote", None):
@@ -460,6 +464,14 @@ def plan_request(
         from services.search import _latest_prior_request
 
         anchor = subject or _latest_prior_request(prior_messages)
+        if purpose in {"headlines", "retry", "followup"} and not _looks_like_followup_detail(question):
+            scoped = prior_messages
+            if subject and not scoped:
+                scoped = [{"role": "user", "content": subject}]
+            request = build_search_request(question, scoped, decision=decision)
+            if request:
+                return RequestPlan(operation="research", question=question, subject=request.subject,
+                                   search_request=request)
         resolved = contextual_query(question, anchor)
         if resolved != question or football_stat(question):
             request = build_search_request(resolved)
@@ -471,7 +483,7 @@ def plan_request(
             and not re.search(r"\b(?:this|that|it|they|their|them|these|those|link|article|sources?)\b", question, re.I)):
         # A native reply often starts a new subject. Don't open citations or
         # reuse a prior entity when the latest request stands on its own.
-        standalone = build_search_request(question)
+        standalone = build_search_request(question, decision=decision)
         if standalone and standalone.entity and not standalone.optional:
             return RequestPlan(operation="search", question=question, subject=standalone.entity,
                                search_request=standalone)
@@ -555,6 +567,7 @@ def plan_request(
         question,
         prior_messages,
         allow_optional=allow_optional and not has_media,
+        decision=decision,
     )
     if search_req is None:
         return RequestPlan(

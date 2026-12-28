@@ -1,5 +1,6 @@
 """Understand already screened public queries. No message metadata or page text enters rewrites."""
 import re
+from calendar import month_name
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -29,6 +30,7 @@ class QueryProfile:
     season: int | None = None
     player: str = ""
     variants: tuple[str, ...] = ()
+    relation: str = ""
 
 
 _LEADERS = re.compile(
@@ -56,9 +58,34 @@ _SOURCE_TYPES = (
     ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?"),
 )
 _CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this (?:week|year|season)|live|upcoming|right now|price)\b", re.I)
+_FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market value|transfermarkt valuation)\b", re.I)
+_OFFICE = re.compile(r"\b(prime minister|president|governor|chancellor|mayor) of (?:the )?([\w '’.-]{2,55})$", re.I)
+_PERIOD = re.compile(r"\b(" + "|".join(month_name[1:]) + r")\s+((?:19|20)\d\d)\b", re.I)
+_DEATHS = re.compile(r"\b(actors?|actress(?:es)?|singers?|musicians?|artists?|directors?|athletes?|footballers?|writers?)\b", re.I)
+
+
+def fact_focus(text):
+    """Return the relation and its subject separately for fact-specific searches."""
+    text = text.strip(" .?!")
+    if (office := _OFFICE.search(text)) and not re.search(r"\b(?:former|was|first|previous|next|last|history|election)\b", text, re.I):
+        return "officeholder", office[2].strip()
+    if (role := _DEATHS.search(text)) and _PERIOD.search(text) and re.search(
+            r"\b(?:died|deaths?|passed away|obituaries)\b", text, re.I):
+        return "obituaries", re.sub(r"(?<!s)s$|(?<=ss)es$", "", role[1].lower())
+    if _FEE.search(text) and not re.search(
+            r"\b(?:stocks?|currency|shares?|crypto|bank|wire|money|bitcoin|cap|company|gold|dollars? per)\b", text, re.I):
+        name = re.sub(r"^(?:(?:what['’]?s|what is|how much is|tell me|show me|the|current|latest|player|footballer|football|of|for|"
+                      r"transfer (?:price|fee|value)|market value|release clause|transfermarkt valuation)\s+)+", "", text, flags=re.I)
+        name = re.sub(r"(?:['’]s)?\s+(?:(?:current|latest) )?" + _FEE.pattern + "$", "", name, flags=re.I)
+        if (re.fullmatch(r"[^\W\d_][\w’'.-]*(?: [^\W\d_][\w’'.-]*){0,4}", name)
+                and not re.search(r"\b(?:it|him|her|he|them|his|their|what|is|of|for|value|price|transfer)\b", name, re.I)
+                and (" " in name or re.search(r"\b(?:transfer|football|player|clause|transfermarkt)\b", text, re.I))):
+            return "valuation", name
+    return "", ""
 
 
 def correct_terms(query):
+    query = re.sub(r"\bprime min(?:ster|ist(er|re)r)\b", "prime minister", query, flags=re.I)
     if not re.search(r"\b(?:league|liga|football|soccer|goals?|standings?|match|scores?|scor\w+|fixtures?|laliga|epl)\b", query, re.I):
         return query
     def correct(m):
@@ -99,6 +126,10 @@ def contextual_query(text, prior):
             return f"{label} " + ("top assists" if "assist" in text.lower() else "top scorers") + " this season"
     if not prior:
         return text
+    if _FEE.search(text) and re.search(r"\b(?:him|her|his|their|them)\b", text, re.I):
+        topic, name = fact_focus(prior)
+        if topic == "valuation":
+            return f"{name} {_FEE.search(text)[0]}"
     compare = _COMPARE.fullmatch(text)
     if compare and (pair := entities(prior)):
         return f"compare {pair[0]} vs {pair[1]} {compare[1] or ''}".strip()
@@ -111,7 +142,7 @@ def contextual_query(text, prior):
 
 
 def needs_context(text):
-    return bool(_LAST.fullmatch(text) or _COMPARE.fullmatch(text) or (
+    return bool(_LAST.fullmatch(text) or _COMPARE.fullmatch(text) or _FEE.search(text) or (
         _LEADERS.search(text) and not detect_sports_league(text) and not detect_sports_team(text)))
 
 
@@ -147,7 +178,20 @@ def profile(query, entity, intent, multiple):
         r"\b(?:last|latest|result)\b", query, re.I) else entity)
     season, player = None, ""
     variants = []
-    if metric:
+    focus, subject = fact_focus(query)
+    if focus == "valuation":
+        domain, topic, player, current = "sports", focus, subject, True
+        variants = [f"{subject} {_FEE.search(query)[0]}", f"{subject} market value",
+                    f"{subject} valor de mercado", f"{subject} Transfermarkt"]
+    elif focus == "officeholder":
+        domain, topic, current = "government", focus, True
+        role = _OFFICE.search(query)[1]
+        variants = [f"{role} of {subject}", f"{subject} current {role} official government", f"{subject} {role} sworn in"]
+    elif focus == "obituaries":
+        domain, topic = "biography", focus
+        period = _PERIOD.search(query)[0].title()
+        variants = [f"{subject} died {period}", f"{period} {subject} obituaries", f"Deaths in {period}"]
+    elif metric:
         now = datetime.now(timezone.utc)
         year = re.search(r"\b((?:19|20)\d{2})(?:[/–-]\d{2,4})?\b", query)
         season = int(year[1]) if year else now.year - int(now.month < 7 and league[2] != "usa.1")
@@ -181,4 +225,4 @@ def profile(query, entity, intent, multiple):
     elif current:
         variants = [f"{entity} latest update"]
     return QueryProfile(task, domain, topic, subjects or ((entity,) if entity else ()), current, place, answer,
-                        metric, season, player, tuple(dict.fromkeys(q for q in variants if entity and len(q) <= 230)))
+                        metric, season, player, tuple(dict.fromkeys(q for q in variants if entity and len(q) <= 230)), focus)

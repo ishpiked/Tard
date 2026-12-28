@@ -10,11 +10,12 @@ import httpx
 
 from services.crawler import DocumentResult, WebCrawler
 from services.formatting import format_answer
-from services.messaging import is_valid_rich_html
+from services.messaging import is_valid_rich_html, reply_plain_answer
 from services.planner import plan_request
 from services.research import plan_research_angles
+from services.routing import Decision
 from services.search import (SearchClient, SearchOutcome, SearchResult, WebLookup, _merge_results,
-                             _shared_figures, build_search_request)
+                             _shared_figures, build_search_request, resolve_search_citations)
 from services.understanding import publisher
 
 
@@ -37,6 +38,76 @@ def history(text):
 
 
 class Retrieval(unittest.IsolatedAsyncioTestCase):
+    def test_public_lookup_intent_and_privacy(self):
+        for text in ("I got a news to tell you", "I've got news for you",
+                     "what's this now? you said you don't have live feed but now giving me the news"):
+            self.assertIsNone(build_search_request(text, allow_optional=True))
+        trend = "before leaving tell me what's trending across globe"
+        self.assertEqual(build_search_request(trend).query, "world news today")
+        self.assertEqual(build_search_request("nah do it already", history(trend)).query, "world news today")
+        self.assertIsNone(build_search_request("nah do it already", history("my secret is 12345678")))
+        for question in ("don't search, what is trending", "my private notes", "Please rewrite this news",
+                         "how is @sam", "token 3728294", "search our chat history"):
+            self.assertIsNone(plan_request(None, question, decision=Decision("lookup")).search_request)
+        self.assertIsNone(plan_request(None, "A story about news", decision=Decision("chat")).search_request)
+        request = plan_request(None, "Has the Bergen ferry resumed sailing?", decision=Decision("lookup")).search_request
+        self.assertFalse(request.optional)
+        self.assertIsNone(plan_request(None, "Look up the ferry", decision=Decision("chat")).search_request)
+        public = plan_request(None, "Context aside, Bergen ferry timetables",
+                              decision=Decision("lookup", "text", "Bergen ferry timetables")).search_request
+        self.assertEqual(public.query, "Bergen ferry timetables")
+
+    def test_followup_uses_player_and_never_routes_to_finance(self):
+        prior = "what's the transfer price of pau cubarsi"
+        for decision in (None, Decision("lookup"), Decision("followup")):
+            request = plan_request(None, "what's the market value of him tho?", prior_messages=history(prior),
+                                   decision=decision).search_request
+            self.assertEqual(request.understanding.player, "pau cubarsi")
+            self.assertEqual(request.intent, "sports")
+            self.assertTrue(all("cubarsi" in a.query for a in plan_research_angles(request)))
+            self.assertFalse({"market", "market_overview", "scoreboard"} & {a.kind for a in plan_research_angles(request)})
+        self.assertIsNone(build_search_request("what's the market value of him tho?"))
+        self.assertEqual(build_search_request("what's the price of TON", history(prior)).intent, "market")
+
+    async def test_public_references_are_read_and_filtered(self):
+        def handler(req):
+            if req.url.host == "en.wikipedia.org" and req.url.path == "/wiki/Prime_Minister_of_India":
+                return article("A. Example is the current prime minister of India.", "Prime Minister of India")
+            if req.url.host == "en.wikipedia.org" and req.url.path == "/wiki/Deaths_in_December_2026":
+                return article("Example Name, an actor, died on December 4, 2026. "
+                               "Another actor died on November 4, 2026.", "Deaths in December 2026")
+            return httpx.Response(404)
+        client = self.client(handler)
+        for question, wanted in (("who's the prime minster of india", "Example is the current"),
+                                 ("which actor died in December 2026", "December 4, 2026")):
+            lookup, raw, evidence = await self.answer(client, build_search_request(question))
+            self.assertIsNone(raw)
+            self.assertEqual(lookup.outcome.results[0].coverage, "passage")
+            self.assertIn(wanted, evidence)
+            self.assertNotIn("November", evidence)
+
+    async def test_estimate_must_be_for_named_player(self):
+        from services.crawler import CrawledPage
+        client = self.client(lambda r: httpx.Response(404))
+        request = build_search_request("transfer price of Pau Cubarsi")
+        base = SearchResult("Football", "https://example.org/football", "Profile")
+        for body in ("Pau Cubarsí played on Sunday. Another player is worth €20m.",
+                     "Pau Cubarsí and his teammates are worth a combined €80 million.",
+                     "Playing next to Pau Cubarsí is the ultimate goal."):
+            self.assertIsNone(client._merge_crawled_page(base, CrawledPage(base.url, text=body), request))
+        page = CrawledPage(base.url, text="Pau Cubarsí has a market value of €20 million.")
+        self.assertIn("€20 million", client._merge_crawled_page(base, page, request).content)
+
+    async def test_news_citation_is_clickable_in_plain_fallback_without_duplicate_footer(self):
+        url = "https://news.google.com/rss/articles/" + "a" * 235
+        result = SearchResult("News", url, "Story", source="google_news_rss")
+        resolved = resolve_search_citations("News [1]", SearchOutcome("ok", (result,), "world news today"))
+        self.assertEqual(resolved.count(url), 1)
+        msg = SimpleNamespace(message_id=1, reply_text=AsyncMock())
+        await reply_plain_answer(msg, format_answer(resolved))
+        self.assertNotIn("https:", msg.reply_text.await_args.args[0])
+        self.assertEqual(msg.reply_text.await_args.kwargs["entities"][0].url, url)
+
     def client(self, handler, **options):
         self.urls = []
         async def read(request):

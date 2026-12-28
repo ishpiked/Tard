@@ -312,6 +312,12 @@ def plan_research_angles(
     ))
 
     info = getattr(request, "understanding", None)
+    if info and info.relation:
+        for idx, variant in enumerate(info.variants):
+            add(f"pages_{idx}", variant, "rasp" if include_rasp else "mwmbl")
+            add(f"reports_{idx}", variant, "bing_news", recent=True)
+        add("coverage", info.variants[0], "yahoo_news", recent=True)
+        return tuple(angles[:max_angles])
     if info and info.metric:
         for idx, variant in enumerate(info.variants):
             add(f"statistics_{idx}", variant, "rasp" if include_rasp else "mwmbl")
@@ -670,6 +676,22 @@ def plan_linked_angles(
                 add(ResearchAngle("linked_schedule", f"{schedule} official calendar", "rasp"))
             add(ResearchAngle("linked_fixtures", f"{schedule} next opponent", "bing_news", recent=True))
         return tuple(angles[:max_angles]), ()
+
+    info = getattr(request, "understanding", None)
+    if info and info.relation:
+        for idx, variant in enumerate(info.variants):
+            add(ResearchAngle(f"linked_coverage_{idx}", variant, "yahoo_news", recent=True))
+        return tuple(angles[:max_angles]), ()
+
+    if len(existing_hits) < 2 and entity and intent in {"general", "technical", "news", "product"}:
+        # Recover from irrelevant results with the screened subject and a
+        # different source type, including when no paid search service is set.
+        variants = getattr(info, "variants", ()) or plan_related_queries(request)
+        add(ResearchAngle("linked_subject", entity, "mwmbl"))
+        if variants:
+            add(ResearchAngle("linked_source", variants[0], "rasp" if include_rasp else "mwmbl"))
+        if intent != "technical":
+            add(ResearchAngle("linked_reporting", entity, "bing_news", recent=True))
 
     for gap in plan_gap_angles(request, existing_hits, include_reddit=include_reddit):
         add(gap)

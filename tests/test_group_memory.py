@@ -963,7 +963,7 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.chat.user_message", AsyncMock(return_value={
                 "role": "user", "content": text,
             })),
-            patch("handlers.chat.build_search_request", return_value=None),
+            patch("services.search.build_search_request", return_value=None),
             patch("handlers.chat.generate_answer", side_effect=model) as generate,
             patch("handlers.chat.send_answer", AsyncMock()),
         ):
@@ -1105,7 +1105,7 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.chat._keep_typing", AsyncMock()) as typing,
             patch("handlers.chat.generate_answer", AsyncMock(return_value="Answer.")) as model,
             patch("handlers.chat.send_answer", AsyncMock(return_value=[151])) as send,
-            patch("handlers.chat.build_search_request", return_value=None) as search,
+            patch("services.search.build_search_request", return_value=None) as search,
         ):
             for update in updates:
                 await ingest_group_message(update, context)
@@ -1196,7 +1196,7 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.chat.generate_answer", side_effect=model),
             patch("handlers.chat.send_answer", return_value=[16]),
             patch("handlers.chat._keep_typing", AsyncMock()),
-            patch("handlers.chat.build_search_request", return_value=None),
+            patch("services.search.build_search_request", return_value=None),
         ):
             await chat_handler(ask, context)
             messages, retrieved = calls[0]
@@ -1328,7 +1328,7 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
             patch("services.budget.MAX_INPUT_CHARS", 15500),
             patch("handlers.chat._keep_typing", AsyncMock()),
             patch("handlers.chat.send_answer", AsyncMock()),
-            patch("handlers.chat.build_search_request", return_value=None),
+            patch("services.search.build_search_request", return_value=None),
             patch("handlers.chat.generate_answer", return_value="Answer") as model,
         ):
             await chat_handler(ask, context)

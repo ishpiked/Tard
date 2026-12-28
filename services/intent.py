@@ -27,7 +27,9 @@ _CELEBRATION = re.compile(
     r"(?:i |we )?finally (?:did it|made it|beat|cleared|finished|shipped|ranked up))\b", re.I,
 )
 _LISTEN = re.compile(
-    r"^(?:i (?:just )?(?:got|have|heard|received) (?:some |really )?(?:bad|awful|terrible) news|"
+    r"^(?:(?:i|we)(?:'ve| have)? (?:just )?(?:got|have|heard|received) (?:a |some |really )?(?:(?:bad|awful|terrible) )?news|"
+    r"(?:i|we) (?:have|want|need) to (?:share|tell you) (?:the |some )?news|"
+    r"(?:what|why|how).{0,35}\byou (?:just )?(?:said|told me|claimed)\b.{0,80}\b(?:news|search|live feed)\b|"
     r"i (?:just )?(?:need|want) to vent|can i vent|just listen|"
     r"i(?:'m| am) (?:really |so )?(?:overwhelmed|exhausted|heartbroken|lonely)|"
     r"i (?:don't|do not) want advice|bas suno|(?:i|we) (?:just )?(?:got rejected|"

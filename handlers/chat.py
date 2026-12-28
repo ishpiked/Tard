@@ -32,7 +32,7 @@ from services.conversation import (
     scope_key,
     speaker_key,
 )
-from services.images import ImageUnavailable, attach_image, explicit_lookup, pending_image, request_image
+from services.images import ImageUnavailable, pending_image, request_image
 from services.group_memory import (
     GROUP_MEMORY_TOOL,
     recall_request,
@@ -47,7 +47,7 @@ from services.messaging import (
     unregister_rich_draft,
 )
 from services.model import generate_answer, log_generation_error
-from services.media import MediaError, attachment, media_slot, prepare
+from services.media import MediaError, attachment, media_slot, route_turn
 from services.profile import (
     PROFILE_PHOTO_TOOL,
     execute_profile_photo_tool,
@@ -56,7 +56,7 @@ from services.profile import (
 )
 from services.planner import plan_request
 from services.rich import presentation_guidance
-from services.search import WEB_SEARCH_TOOL, WebLookup, build_search_request
+from services.search import WEB_SEARCH_TOOL, WebLookup
 from services.slang import add_slang_hint
 from services.speech import deliver_voice, spoken_answer, voice_request
 from services.user import add_group_discussion, group_history, history_request, user_message
@@ -221,7 +221,7 @@ async def chat(
             seen = set()
             previous = pending_image(update, context, scope, current_text)
             if not current_text.strip():
-                if not attachment(message) and (update.effective_chat.type == ChatType.PRIVATE or not request_image(message)):
+                if not attachment(message) and not request_image(message):
                     return
                 # An image sent as a direct reply to the bot is already addressed.
                 current_text = "(The latest message only mentions the bot.)"
@@ -233,8 +233,11 @@ async def chat(
                 history_version = conversation_version(context, update)
                 request = latest_request_text(current_text, getattr(context.bot, "username", None))
                 intent_text = "" if request == "(The latest message only mentions the bot.)" else request
-                prepared = await prepare(
+                prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
+                scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
+                decision, prepared = await route_turn(
                     message, intent_text, context.bot, context.application.bot_data.get("model_client"),
+                    images=media, prior_messages=scoped,
                     crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                 )
                 if prepared:
@@ -253,7 +256,7 @@ async def chat(
                     current_text = intent_text = prepared.request
                     media = None
                 clean_request, wants_voice = voice_request(
-                    intent_text, incoming_voice=bool(getattr(message, "voice", None)),
+                    intent_text, incoming_voice=bool(getattr(message, "voice", None)), decision=decision,
                 )
                 if wants_voice:
                     current_text = intent_text = clean_request
@@ -269,11 +272,6 @@ async def chat(
                     current_text,
                     include_discussion=False,
                 )
-                if media:
-                    message_context = await attach_image(message_context, context.bot, media)
-                prior = history
-                if group:
-                    prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen)
                 prior_messages = history_messages(prior)
                 messages = [
                     {
@@ -351,7 +349,8 @@ async def chat(
 
                 video = None if prepared or recall else video_lookup(message, intent_text, on_search_event, bot=context.bot)
                 search_request = None
-                if not recall and not prepared and not video and not photo_needed:
+                searchable = not prepared or (search_client is not None and prepared.can_search())
+                if not recall and searchable and not video and not photo_needed:
                     research_context = None
                     parent = getattr(message, "reply_to_message", None)
                     if parent is not None:
@@ -363,22 +362,16 @@ async def chat(
                                 message_id=getattr(parent, "message_id", None),
                             )
                     plan = plan_request(
-                        message,
+                        None if prepared and prepared.spoken else message,
                         current_text,
                         bot_username=getattr(context.bot, "username", None),
-                        prior_messages=lookup_history(prior, update, context),
-                        allow_optional=search_client is not None and not media,
-                        has_media=bool(media),
+                        prior_messages=scoped, decision=decision,
+                        allow_optional=search_client is not None and not prepared,
+                        has_media=bool(prepared and prepared.image),
                         research_context=research_context,
                     )
                     if not plan.offline:
                         search_request = plan.search_request
-                    if search_request is None and not plan.offline and (not media or explicit_lookup(intent_text)):
-                        # Preserve compatibility when tests patch handlers.chat.build_search_request directly.
-                        search_request = build_search_request(
-                            intent_text, lookup_history(prior, update, context),
-                            allow_optional=search_client is not None and not media,
-                        )
                 lookup = video or WebLookup(search_client, search_request, on_search_event)
                 if search_request is not None:
                     messages[0]["content"] = (
@@ -389,6 +382,12 @@ async def chat(
                             update.effective_chat.type,
                             search_intent=getattr(search_request, "intent", None),
                         )
+                    )
+
+                if wants_voice:
+                    messages[0]["content"] += (
+                        "\nFor a spoken reply, use a few short natural sentences, no formatting or stage "
+                        "directions. Keep necessary citations, code or tables intact for text delivery."
                     )
 
                 async def on_text_delta(text):
@@ -643,6 +642,15 @@ async def chat(
                 return
 
             if history_version == conversation_version(context, update):
+                # Save only an executed public query for a retry. Media turns
+                # have already returned, and supplied links stay request scoped.
+                public_query = ""
+                if (search_request and outcome is not None and not getattr(search_request, "urls", ())
+                        and not getattr(message, "quote", None)
+                        and getattr(search_request, "intent", "") != "research_followup"):
+                    query = getattr(search_request, "query", "")
+                    if len(query) <= 140:
+                        public_query = query
                 record_turn(
                     history,
                     history_request(update, context, current_text),
@@ -650,6 +658,7 @@ async def chat(
                     speaker=speaker_key(update),
                     message_id=getattr(message, "message_id", None),
                     answer_ids=answer_ids,
+                    lookup_query=public_query,
                     at=_received_monotonic,
                 )
 

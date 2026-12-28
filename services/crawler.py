@@ -2414,12 +2414,7 @@ class WebCrawler:
         async with self._robots_locks[hash(origin) % len(self._robots_locks)]:
             rules = self._robots.get(origin)
             if rules is None:
-                try:
-                    rules = await asyncio.wait_for(self._read_policy(origin), min(3, timeout))
-                except httpx.TimeoutException:
-                    raise
-                except httpx.RequestError:
-                    raise
+                rules = await asyncio.wait_for(self._read_policy(origin), min(3, timeout))
                 self._robots.set(origin, rules, ttl_seconds=30 if rules is False else 900)
         return rules if isinstance(rules, bool) else rules.can_fetch(url, "TardBot")
 

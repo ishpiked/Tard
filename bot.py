@@ -62,9 +62,6 @@ ALLOWED_UPDATES = [
 COMMANDS = (
     ("start", start, "Start a conversation"),
     ("memory", memory_command, "Group memory controls"),
-    ("ocr", chat, "Read a PDF or image"),
-    ("transcribe", chat, "Transcribe a recording"),
-    ("tts", chat, "Read English text aloud"),
     ("reset", reset, "Clear this chat or topic’s history"),
 )
 

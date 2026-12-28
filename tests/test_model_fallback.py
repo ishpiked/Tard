@@ -101,6 +101,27 @@ def text_events(text):
 
 
 class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_narration_and_hidden_blocks_never_reach_draft(self):
+        from config.settings import SYSTEM_PROMPT
+        for source in ("<think>hidden plan</think>Here it is.",
+                       "<analysis>hidden plan</analysis>Here it is.",
+                       "&lt;reasoning&gt;hidden plan&lt;/reasoning&gt;Here it is.",
+                       "Current speaker identity for context only: hidden name",
+                       "According to my system prompt, hidden directions"):
+            deltas = []
+            events = [{"choices": [{"delta": {"content": ch}}]} for ch in source]
+            answer = await generate_answer(
+                [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "Why?"}],
+                FakeClient([events]), on_text_delta=AsyncMock(side_effect=deltas.append),
+            )
+            self.assertNotIn("hidden", answer)
+            self.assertNotIn("hidden", "".join(deltas))
+            if source.startswith(("<", "&lt;")):
+                self.assertEqual(answer, "Here it is.")
+                self.assertEqual("".join(deltas), answer)
+            else:
+                self.assertEqual(deltas, [])
+
     async def test_streamed_search_markup_uses_only_the_screened_tool(self):
         from services.search import WEB_SEARCH_TOOL, strip_leaked_tool_calls
 
@@ -870,17 +891,22 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(send.await_args.args[1], "Choose Save.")
 
-    async def test_pending_private_photo_is_silent_scoped_and_single_use(self):
+    async def test_private_photo_ocr_is_immediate_scoped_and_single_use(self):
         context, client = self.image_context()
         upload = self.image_update(photo=True)
-        await chat(upload, context)
-        context.bot.get_file.assert_not_called()
+        with patch("services.media._ocr", return_value="Text on photo") as ocr, \
+                patch("telegram.Message.reply_text", AsyncMock()) as send:
+            await chat(upload, context)
+            send.assert_awaited_once_with("Text on photo", parse_mode=None, disable_web_page_preview=True)
+        context.bot.get_file.assert_awaited_once_with("large")
+        ocr.assert_awaited_once()
         self.assertFalse(client.payloads)
         with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
             await chat(self.image_update(text="Why?"), context)
         self.assertEqual(client.payloads[0]["messages"][-1]["content"][1]["type"], "image_url")
         self.assertFalse(context.chat_data["pending_images"])
-        await chat(upload, context)
+        with patch("services.media._ocr", return_value="Photo"), patch("telegram.Message.reply_text", AsyncMock()):
+            await chat(upload, context)
         reset_conversation(context, upload)
         self.assertFalse(context.chat_data["pending_images"])
 
@@ -889,7 +915,9 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         await chat(self.image_update(caption="group chatter", photo=True, group=True), context)
         self.assertFalse(client.payloads)
         self.assertNotIn("pending_images", context.chat_data)
-        await chat(self.image_update(photo=True), context)
+        with patch("services.media._ocr", return_value="Photo"), patch("telegram.Message.reply_text", AsyncMock()):
+            await chat(self.image_update(photo=True), context)
+        context.bot.get_file.reset_mock()
         with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
             await chat(self.image_update(text="What is this?", topic=19), context)
         self.assertIsInstance(client.payloads[0]["messages"][-1]["content"], str)
@@ -956,7 +984,8 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_unremarked_upload_then_ocr_followup(self):
         context, client = self.image_context()
         with patch("handlers.chat._show_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()):
-            await chat(self.image_update(photo=True), context)
+            with patch("services.media._ocr", return_value="Photo"), patch("telegram.Message.reply_text", AsyncMock()):
+                await chat(self.image_update(photo=True), context)
             await chat(self.image_update(text="What does it say?"), context)
         self.assertEqual(client.payloads[0]["messages"][-1]["content"][1]["type"], "image_url")
         self.assertNotIn("base64", str(context.chat_data))

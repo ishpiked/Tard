@@ -156,9 +156,18 @@ To enable Rasp for web discovery and article retrieval, set `RASP_BASE_URL`
 and `RASP_API_KEY` together. With both blank, public providers and the
 direct reader can still run. Tard sends the Rasp API key in
 the `X-API-Key` header, never in the URL, and does not follow redirects.
-Explicit lookup requests and clear requests for changing public facts trigger
-search before generation. For other standalone factual questions the model can
-request one lookup with `search_web`. The bot supplies the screened query.
+Tard asks the configured chat provider to classify the latest request before
+answering. This step has a 3.5 second budget. It can see the current words,
+the attachment type and a screened prior public question from the same
+conversation. It receives no file payload, profile, group transcript or
+assistant reply. A photo or recording being analyzed supplies evidence only.
+Simple greetings, links and long messages skip classification. If it fails,
+local routing and the existing optional search tool remain available.
+
+Sharing news keeps the conversation going. Asking for world trends requests
+a current briefing, and “try again” can repeat a screened public lookup.
+The classifier can select a verbatim part of the question. Tard supplies the
+screened query for both automatic lookups and the optional `search_web` tool.
 The model cannot supply arbitrary text, URLs, or chat history to that tool.
 An explicit request to stay offline disables both paths.
 
@@ -177,6 +186,11 @@ desired format to select sources. Comparisons reserve space for both sides.
 The reader checks the opened text against the subject and distinguishes
 snippets, excerpts and structured records. It collapses syndicated copies,
 groups sibling hostnames and flags matching numerical passages for review.
+When initial results miss the subject, the next searches use other terms
+and providers. For current officeholders, dated obituaries and player
+valuations Tard checks passages on opened pages. A player estimate alone
+cannot establish an agreed transfer fee. Public sources can disagree,
+restrict access or provide incomplete coverage.
 
 For player totals, the bot checks the competition and season before reading
 scoring tables. It can answer directly when two sources agree on leaders
@@ -264,9 +278,6 @@ Stop the bot with `Ctrl+C`.
 | `/memory`, `/memory status` | Shows Telegram visibility, recent message count and age, collection and saved history settings. |
 | `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
 | `/memory clear` | Group admins erase saved group messages and in-memory group context. |
-| `/ocr` | Extract text from a PDF or image. |
-| `/transcribe` | Return the words in a recording or video. |
-| `/tts` | Generate an English voice note from text. |
 | Private chat | Text messages are sent to the model. |
 | Group or supergroup | The bot responds to a mention (bot username or `@tard`) or a reply to one of its text or rich messages. |
 | Guest Mode | The bot answers the guest query; enable Guest Mode in BotFather first. |
@@ -398,7 +409,7 @@ describes it only on request. A selected quote remains the focus.
 If both the current message and parent include an image, the current
 attachment takes priority.
 
-A private photo without a caption gets no automatic response. For up to
+A private photo without a caption returns the text Tard can read. For up to
 two minutes, the next contextual question in that topic can use its
 Telegram file reference. An unrelated next message or /reset clears it.
 Groups and guest updates have no pending uploads.
@@ -408,27 +419,27 @@ the decoded image, applies camera rotation, removes metadata and scales the
 longer side to at most 1,600 pixels. It rejects images over 24 million pixels
 and tries smaller Telegram photo sizes if the first copy fails. Only the
 prepared image goes to the model provider. Image bytes are excluded from
-conversation history. Captions and generated answers can remain in the
-usual bounded history. Automatic search triggers are suppressed for image
+conversation history along with extracted text and media replies.
+Automatic searches are suppressed for image
 requests. Explicit web searches use the typed request only.
 
 ## Documents, voice and video
 
 Use a caption or reply to the file with your request. In a group, address the
-bot, for example with `/ocr@YourBotUsername fast`. Telegram uploads are limited
+bot, for example with “@tard read the text layer only”. Telegram uploads are limited
 to 20 MB here. Images use the smaller limit described above.
 
-* Ask a question with a PDF or send it without a caption for a summary.
-  `/ocr auto` uses `munito/ocr-auto` to choose how to read each page.
-  `/ocr fast` uses `munito/ocr-fast` for PDF text layers only and flags blank
-  pages. `/ocr markdown` uses `lightonai/lightonocr-3-4b` for PDFs and images.
-  The default for image OCR is Markdown. Ordinary photo questions use vision.
-  Add a question after a mode to ask about the extracted content.
-* Send a Telegram voice note to ask a question by voice. For a transcript,
-  reply with `/transcribe`. Audio files without a caption return text.
-  `/transcribe turbo` starts with `whisper-large-v3-turbo`. Use
-  `/transcribe full` to try `whisper-large-v3` first. On an empty transcript
-  or temporary failure the bot can try the other model.
+* Send a PDF or image for automatic text extraction. Ask a question in
+  the caption to get an answer instead. PDFs use `munito/ocr-auto` by
+  default. “Read the text layer only” selects `munito/ocr-fast` and marks
+  pages without text. Images and PDF requests for Markdown use
+  `lightonai/lightonocr-3-4b`. Photo questions also use the image itself.
+  If the OCR service fails on an image, Tard tries vision.
+* Send a Telegram voice note to ask a question by voice. Reply to it with
+  “transcribe this” to get the words. Forwarded voice notes and audio files
+  without a caption return text. Tard starts with `whisper-large-v3-turbo`.
+  “Transcribe in full” tries `whisper-large-v3` first. On an empty
+  transcript or temporary failure the bot can try the other model.
 * Send a video, a video file, or one public HTTPS link ending in MP4, MOV,
   MKV, WebM or AVI. The reader checks content type, redirects, size and
   actual streams. Uploads and links are limited to 20 MB, ten minutes and
@@ -448,10 +459,11 @@ to 20 MB here. Images use the smaller limit described above.
   If native video is unavailable, the bot sends up to four timestamped
   frames to a configured, compatible image model and labels the result.
   Brief events and movement between frames may be missed.
-* Use `/tts [cheerful] Welcome home!`, reply with `/tts`, or say
-  “read this aloud” to have Tard read text. “Reply in voice and tell me
-  a short story” requests a spoken answer. `VOICE_REPLY_MODE=explicit`
-  keeps voice questions in text by default. Set it to `voice_notes` to
+* Say “Read this aloud: Welcome home!” or reply to text with “read this
+  aloud”. “Reply in voice and tell me a short story” requests a spoken
+  answer. The default `VOICE_REPLY_MODE=auto` also allows short spoken
+  demonstrations such as pronunciation or acting a line. Use `explicit`
+  for speech only on request. Set it to `voice_notes` to
   prefer speech for short, suitable replies to incoming voice notes.
   Explicit text instructions take priority. Long or structured answers,
   errors and Guest Mode use text.
@@ -463,7 +475,9 @@ to 20 MB here. Images use the smaller limit described above.
 Uploads go to the provider handling the requested feature. Groq receives
 recordings for transcription, including video files for dialogue requests,
 and text for speech synthesis. The chat model can receive extracted text or
-video frames for questions. These media turns do not initiate web searches.
+video frames for questions. A spoken question in an original voice note
+can trigger the same public searches as a typed question. The text in a
+document, image, forwarded recording or video cannot initiate a search.
 Media processing uses memory only. The bot does not store the extracted text,
 generated audio, or answers from these turns in conversation history. The
 normal group policy still applies to Telegram captions and media placeholders.
@@ -558,6 +572,8 @@ services/understanding.py Screened query interpretation and follow ups
 services/scoring.py    Football statistics and completed match checks
 services/research.py   Multi source discovery and linked pages
 services/crawler.py    Public page reader and structured providers
+services/routing.py    Conversation, research and media intent selection
+services/facts.py      Passage checks for fact specific lookups
 services/search.py     Bounded search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
 services/youtube.py    YouTube captions and subtitle uploads

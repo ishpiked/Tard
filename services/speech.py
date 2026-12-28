@@ -34,27 +34,38 @@ _FAILURE = re.compile(r"\b(?:couldn['’]?t (?:verify|read|run|find|access|check
                       r"search failed|unavailable right now|no response received)\b", re.I)
 
 
-def reading_request(text):
+def reading_request(text, decision=None):
     """Return None for conversation or the literal text to read (possibly a reply)."""
+    if _TEXT.search(text) or re.search(r"\x60|(?m:^\s*>)", text):
+        return None
     match = _READ.fullmatch(text.strip())
     if match:
         return match[1].strip().strip('"“”')
     quoted = re.fullmatch(r'(?:please )?(?:read|say) ["“](.+)["”] (?:out loud|aloud)[.!?]*', text, re.I | re.S)
-    return quoted[1] if quoted else None
+    if quoted:
+        return quoted[1]
+    if getattr(decision, "intent", "") == "read" and decision.focus in text:
+        return decision.focus
+    return None
 
 
-def voice_request(text, *, incoming_voice=False):
+def voice_request(text, *, incoming_voice=False, decision=None):
     if _TEXT.search(text) or re.search(
-            r"\b(?:explain how to|how (?:can|do) I|what is a|how to|can't|cannot|don't|do not)"
+            r"\b(?:explain how to|how (?:can|do) I|what(?: is|['’]s) (?:a|an)|how to|can't|cannot|don't|do not)"
             r"\s+(?:\w+ ){0,4}(?:audio|voice)\b", text, re.I):
         return text, False
     if re.search(r"\x60|(?m:^\s*>)", text):
         return text, False
-    match = _REQUEST.search(text)
+    delivery = getattr(decision, "delivery", "")
+    if (delivery == "text" and getattr(decision, "intent", "") == "chat"
+            and not (incoming_voice and VOICE_REPLY_MODE == "voice_notes")):
+        return text, False
+    match = _REQUEST.search(re.sub(r'["“][^"”\n]*["”]', lambda m: " " * len(m[0]), text))
     if match:
         rest = (text[:match.start()] + " " + text[match.end():]).strip(" ,:.?!")
         return ("Reply briefly." if rest.lower() in {"", "please", "can you", "could you"} else rest), True
-    return text, bool(incoming_voice and VOICE_REPLY_MODE == "voice_notes")
+    return text, bool(delivery == "voice" or (delivery == "perform" and VOICE_REPLY_MODE == "auto")
+                      or (incoming_voice and VOICE_REPLY_MODE == "voice_notes"))
 
 
 def spoken_answer(request, answer, *, failed=False, literal=False):
@@ -118,7 +129,7 @@ async def transcribe(clients, data, extension, *, full=False):
 def _chunks(text):
     # A bracketed direction belongs to the word that follows it.
     if not text or len(text) > 1000:
-        raise SpeechError("Use /tts with up to 1000 characters, or reply to a text message with /tts.")
+        raise SpeechError("Please send up to 1,000 characters to read aloud.")
     chunk = ""
     for part in re.findall(r"(?:\[[^\]\n]+\]\s*)*\S+", text):
         if len(part) > 200:

@@ -75,7 +75,7 @@ def pending_image(update, context, key, request):
     previous = pending.pop(key, None)
     if previous:
         previous[1].cancel()
-    if current and not request.strip():
+    if current and not request.strip() and not getattr(message, "has_protected_content", False):
         timer = asyncio.get_running_loop().call_later(_PENDING_SECONDS, pending.pop, key, None)
         pending[key] = (current, timer)
     elif (previous and not current and not getattr(message, "reply_to_message", None)

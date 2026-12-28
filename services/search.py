@@ -23,8 +23,9 @@ from config.settings import (
     SEARCH_RESEARCH_ENABLED,
     SEARCH_RESEARCH_MAX_ANGLES,
 )
+from services.facts import fold as _fold, reference_url, supporting_passage
 from services.budget import check_input_budget, remaining_input_chars
-from services.understanding import QueryProfile, contextual_query, football_stat, needs_context, profile, publisher, source_type
+from services.understanding import QueryProfile, contextual_query, fact_focus, football_stat, needs_context, profile, publisher, source_type
 from services.scoring import Sheet, latest_matches, same_match, sheets, supported_answer
 from services.crawler import (
     DocumentResult,
@@ -120,9 +121,10 @@ _NEWS_CATEGORY = re.compile(
     re.IGNORECASE,
 )
 _WORLD_NEWS = re.compile(
-    r"^(?:tell me )?(?:what(?:'s| is) (?:good|happening|going on|trending|new)|what happened) "
+    r"^(?:before (?:leaving|i go|we go)[, ]+)?(?:tell me )?(?:what(?:'s| is) (?:good|happening|going on|trending|new)|what happened) "
     r"(?:(?:across|around|in) (?:the )?(?:globe|world)(?: today| right now)?|today|right now)[?!.]*$", re.I,
 )
+_RETRY = re.compile(r"^(?:(?:nah|no|please|just|come on)[, ]+)*(?:do it(?: already)?|try again|run it again|go ahead)\W*$", re.I)
 _DETAIL_SEEKING = re.compile(r"\b(?:explain|details?|detailed|in depth|analysis|why|how)\b", re.I)
 _RESEARCH = re.compile(
     r"\b(?:research|investigate|fact[ -]?check|deep dive|verify|compare|disputed|"
@@ -212,7 +214,8 @@ class SearchRequest:
 
     @property
     def subject(self):
-        if self.understanding and (self.understanding.metric or len(self.understanding.entities) > 1):
+        if self.understanding and (self.understanding.metric or self.understanding.relation == "valuation"
+                                   or len(self.understanding.entities) > 1):
             return self.query
         return self.followup_subject or self.entity
 
@@ -339,8 +342,11 @@ def _latest_prior_request(prior_messages, depth=0):
         body = match[1].strip() if match else content.strip()
         if acknowledgement(body):
             continue
+        if _WORLD_NEWS.fullmatch(request_body(body)):
+            return "world news today"
         body = re.sub(r"^(?:no[, ]+)?i meant\s+", "", request_body(body), flags=re.I)
         body = re.sub(r"^(?:show|give|tell) me (?:about )?", "", body, flags=re.I)
+        body = re.sub(r"^(?:get|send|fetch) me (?:some )?", "", body, flags=re.I)
         if (len(body) > 140 or "\n" in body or skip_lookup(body) or _PRIVATE.search(body)
                 or re.search(r"[@:/\\]|(?:\d[ -]?){8}|\b(?:i|my|mine|we|our|me|password|token|secret)\b", body, re.I)):
             return None
@@ -387,6 +393,17 @@ def _subject_from_prior(text):
         subject,
     )
     return subject.strip(" \t\r\n.,!?;:")
+
+
+def prior_lookup(prior_messages):
+    """Reconstruct a public subject without broadening ordinary conversation."""
+    prior = _latest_prior_request(prior_messages)
+    if not prior or _RETRY.fullmatch(prior):
+        return None
+    request = build_search_request(prior)
+    if request is None and prior_messages and prior_messages[-1].get("previous_search"):
+        request = _make_request(prior)
+    return request if request and not request.urls else None
 
 
 _LEAGUE_CODE_LABELS = {
@@ -455,7 +472,7 @@ def _followup_query(text, prior_messages):
     return _make_request(query)
 
 
-def build_search_request(text, prior_messages=None, *, allow_optional=False):
+def build_search_request(text, prior_messages=None, *, allow_optional=False, decision=None):
     """Route only the speaker's request. Never let a model supply search terms."""
     if not isinstance(text, str) or not text.strip():
         return None
@@ -491,10 +508,36 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
             )
     if not masked.strip() or skip_lookup(body) or _PRIVATE.search(body):
         return None
+    purpose = getattr(decision, "intent", "")
+    if purpose in {"chat", "analyze", "extract", "read"}:
+        return None
+    if purpose == "retry" or _RETRY.fullmatch(body):
+        return prior_lookup(prior_messages)
+    if purpose == "headlines" and body == masked:
+        return _make_request("world news today", research=True)
+    if purpose == "followup" and masked == body and len(body) <= 160 and not re.search(
+            r"[\n:/]|\b(?:i|me|you|earlier|said|wrote)\b", body, re.I):
+        base = prior_lookup(prior_messages)
+        if base and base.entity:
+            resolved = contextual_query(body, base.query)
+            if resolved == body:
+                resolved = re.sub(r"\b(?:his|he|she|him|her|their|they|them|it|its|that)\b", base.entity, body,
+                                  count=1, flags=re.I)
+            if resolved == body:
+                resolved = f"{base.entity} {body}"
+            return _make_request(resolved)
+    semantic = purpose in {"lookup", "research"}
+    if (semantic and decision.focus and decision.focus in masked and len(decision.focus) <= 220
+            and not re.search(r"\b(?:him|his|their|they|her|them|its|it)\b", masked, re.I)):
+        body = masked = decision.focus
     if masked == body:
         resolved = contextual_query(body, _latest_prior_request(prior_messages))
         if resolved != body:
             body = masked = resolved
+        if fact_focus(body)[0]:
+            return _make_request(body)
+        if re.search(r"\b(?:market value|transfer (?:price|fee))\b.*\b(?:him|them|her)\b", body, re.I):
+            return None
         if football_stat(body) or (detect_sports_league(body) and re.search(r"\b(?:position|rank|place)\b", body, re.I)):
             return _make_request(body)
         if re.fullmatch(r"(?:compare|contrast) (?:their|them|these|both)(?: performance)?\W*", body, re.I):
@@ -565,14 +608,14 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
                 and (_SPORTS_SCORE_QUERY.search(masked) or wants_fixture(masked)))
             or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
-        direct_req = _make_request(body)
+        direct_req = _make_request(body, research=purpose == "research")
         if direct_req is not None:
             return direct_req
         if prior_messages and _SPORTS_SCORE_QUERY.search(masked):
             return _followup_query(body, prior_messages)
         return None
     if (
-        allow_optional
+        (allow_optional or semantic)
         and len(body) <= 240
         and any(term.isalpha() for term in _query_terms(body))
         and body == masked
@@ -580,7 +623,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
         and not _CONTEXTUAL_PRONOUN.search(body)
         and not _BARE_GREETING.match(body)
         and not _PURE_MATH.match(body)
-        and (_FACT_QUESTION.search(body) or _OPTIONAL_PUBLIC_CUE.search(body))
+        and (semantic or _FACT_QUESTION.search(body) or _OPTIONAL_PUBLIC_CUE.search(body))
         and not re.search(
             r"\b(?!(?:this|that)\s+(?:season|year|month|week|weekend|round|matchday|quarter|"
             r"summer|winter|spring|fall|morning|afternoon|evening|night)\b)"
@@ -589,7 +632,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False):
             re.I,
         )
     ):
-        return _make_request(body, optional=True)
+        return _make_request(body, research=purpose == "research", optional=not semantic)
     return None
 
 
@@ -604,7 +647,12 @@ def _make_request(query, *, research=False, optional=False):
     intent = _intent_kind(query)
     multiple = research or bool(_RESEARCH.search(query)) or (news and not entity)
     league = detect_sports_league(query)
-    if re.search(r"\bcompare (?:the )?(?:news )?coverage\b", query, re.I):
+    focus, subject = fact_focus(query)
+    if focus:
+        intent = "sports" if focus == "valuation" else "general"
+        entity, multiple, news = subject, True, False
+        fallback_query = None
+    elif re.search(r"\bcompare (?:the )?(?:news )?coverage\b", query, re.I):
         intent, news, multiple = "news", True, True
         entity = re.sub(r"^compare (?:the )?(?:news )?coverage (?:of |on )?(?:the )?", "", query, flags=re.I)
         entity = re.split(r" (?:from|by|across) ", entity, flags=re.I)[0]
@@ -639,7 +687,7 @@ def _make_request(query, *, research=False, optional=False):
     if fallback_query == query or len(fallback_query or "") > 500:
         fallback_query = None
     understanding = profile(query, entity, intent, multiple)
-    if understanding.metric:
+    if understanding.metric or focus:
         fallback_query = understanding.variants[0]
     return SearchRequest(
         query=query,
@@ -664,7 +712,7 @@ _WORD = re.compile(r"[^\W_]+(?:\.\d+)*")
 def _query_terms(query):
     query = re.sub(r"\blaliga\b", "La Liga", query, flags=re.I)
     return {
-        term for term in _WORD.findall(query.lower())
+        term for term in _WORD.findall(_fold(query))
         if (len(term) > 1 or term.isdigit() or not term.isascii()) and term not in _STOP_WORDS
     }
 
@@ -778,7 +826,7 @@ def _entity_from_query(query):
             return "Formula 1"
         teams = terms - {term for term in terms if _SPORTS_SUBJECT.fullmatch(term)}
         terms = teams or terms
-    return " ".join(word for word in _WORD.findall(query) if word.lower() in terms)
+    return " ".join(word for word in _WORD.findall(query) if _fold(word) in terms)
 
 
 def _ask_terms(query):
@@ -936,6 +984,8 @@ _LIVE_SOURCE_BOOSTS = {
 
 
 def _matches_subject(request, terms, matched, content):
+    if request.understanding and request.understanding.relation == "obituaries":
+        return bool(re.search(r"\b(?:death|died|obituar|passed away|dies|dead|in memoriam)", content, re.I))
     if not terms:
         return request.categories == "news"
     if not matched:
@@ -951,7 +1001,7 @@ def _matches_subject(request, terms, matched, content):
     # Preserve named subjects and model numbers while allowing paraphrases
     # of the rest of a longer question.
     words = _WORD.findall(request.entity or request.query)
-    anchors = {word.lower() for word in words if word[:1].isupper() or word[:1].isdigit()} & terms
+    anchors = {_fold(word) for word in words if word[:1].isupper() or word[:1].isdigit()} & terms
     if request.intent == "market":
         # Allow matching either the full crypto name ("Toncoin") or ticker ("TON").
         market = detect_market_query(request.query)
@@ -975,7 +1025,7 @@ def _matches_subject(request, terms, matched, content):
     if not anchors and len(matched) < min(2, len(terms)):
         return False
     if not anchors and len(matched) < len(terms):
-        first = next((word.lower() for word in words if word.lower() in terms), "")
+        first = next((_fold(word) for word in words if _fold(word) in terms), "")
         if (len(terms) <= 3 and first not in matched) or len(matched) * 2 < len(terms):
             return False
     # A matching technical title can be paired with a snippet about a different
@@ -1135,12 +1185,19 @@ def _final_evidence(results, request, limit):
             and any(r.source in _LIVE_STRUCTURED_SOURCES for r in results))
     standings = (request.intent == "sports" and re.search(r"\b(?:standings?|table)\b", request.query, re.I)
                  and any(r.source == "espn_standings" for r in results))
+    articles = sum(r.crawled and r.source != "google_news_rss" for r in results) if request.categories == "news" else 0
     ranked = []
     for result in results:
         if result.source in {"mwmbl", "package_docs"} and not result.crawled:
             continue
         text = f"{result.title} {result.content}"
         info = request.understanding
+        if info and info.relation and result.coverage != "passage":
+            continue
+        if articles and result.source == "google_news_rss":
+            continue
+        if articles >= 3 and not request.entity and not result.crawled:
+            continue
         if _other_comparison(info, result.title):
             continue
         if info and info.domain == "academic" and re.search(r"\b(?:papers?|original research|preprints?)\b", request.query, re.I):
@@ -1400,7 +1457,7 @@ def _espn_topic_for_query(query):
 def _query_route(request):
     params = {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0}
     query = request.query
-    if record_teams(query) or (request.understanding and request.understanding.metric):
+    if record_teams(query) or (request.understanding and (request.understanding.metric or request.understanding.relation == "valuation")):
         return "search", params
     if _WEATHER_QUERY.search(query):
         location = _extract_weather_location(query)
@@ -1422,7 +1479,7 @@ def _query_route(request):
 
 
 def _web_query(request):
-    if request.understanding and request.understanding.metric:
+    if request.understanding and (request.understanding.metric or request.understanding.relation):
         return request.understanding.variants[0]
     if record_teams(request.query) and request.fallback_query:
         return request.fallback_query
@@ -1957,6 +2014,13 @@ class SearchClient:
         # targeted linked follow-up queries + gap fills whenever time permits.
         sufficient = (not request.requires_multiple and any(
             h.source in {"espn_schedule", "espn_standings"} for h in all_hits))
+        # A large batch of off-topic snippets is still a failed search.
+        # Expand from surviving matches only, never from rejected titles.
+        valid = self._hits_to_results(all_hits, request)
+        relevant_urls = {_canonical_url(result.url) for result in valid}
+        relevant_hits = [hit for hit in all_hits if _canonical_url(hit.url) in relevant_urls]
+        if request.understanding and request.understanding.relation:
+            sufficient = len(_domains(valid)) >= 3
         if _deadline_remaining(deadline) >= 2.8 and not sufficient and not (
                 request.understanding and request.understanding.metric):
             # Allow Wave 2 Rasp queries only when Rasp was healthy in Wave 1.
@@ -1968,7 +2032,7 @@ class SearchClient:
             )
             wave2_angles, related_topics = plan_linked_angles(
                 request,
-                all_hits,
+                relevant_hits,
                 seen_angles=seen_angles,
                 include_rasp=allow_wave2_rasp,
                 include_reddit=include_reddit,
@@ -2002,10 +2066,14 @@ class SearchClient:
                 succeeded.extend(ok2)
                 angles_run += count2
 
-        if not all_hits:
-            return None
-
-        results = self._hits_to_results(all_hits, request)
+        results = self._hits_to_results(all_hits, request) if wave2_used else valid
+        # A predictable reference title is a lead only. It gets the same
+        # network safeguards and page budget as discovered publisher URLs.
+        reference = reference_url(request.understanding)
+        if reference and self.enable_direct_crawl:
+            results = _merge_results((SearchResult(
+                request.understanding.topic, reference, "", score=40, source="reference",
+            ),), results)
         # Keep the requested time window strict (no silent widening of day/week filters).
         # Older undated or out-of-window articles never establish recency.
         if not results:
@@ -2032,6 +2100,9 @@ class SearchClient:
         if not reranked:
             return None
         results = tuple(reranked)
+        if request.categories == "news":
+            # Reserve the first slots for articles that can actually be opened.
+            results = tuple(sorted(results, key=lambda r: not self._can_read_page(r)))
 
         # Prefer cross-domain + community diversity in final dossier.
         select_limit = max(self.max_crawl_pages, 8)
@@ -2096,6 +2167,13 @@ class SearchClient:
             terms = _query_terms(request.entity)
             if terms and not _matches_subject(request, terms, terms & _query_terms(text), text):
                 return None
+        if request.understanding and request.understanding.relation:
+            passage = supporting_passage(request.understanding, page)
+            if not passage:
+                return None
+            return replace(result, url=page.canonical_url or page.url or result.url,
+                           title=page.title or result.title, content=passage, published_at=published,
+                           chunks=(SearchChunk(passage),), crawled=True, coverage="passage")
         result = replace(result, title=page.title or result.title)
         max_chunks = 3 if (request.requires_multiple or self.enable_direct_crawl) else 2
         if page.sections:
@@ -2158,7 +2236,8 @@ class SearchClient:
         opponent = _next_opponent_terms(results, request)
         links = select_linked_pages(
             pages, set(known_urls) | {r.url for r in first} | {p.url for p in pages.values()},
-            request.query, request.entity, (*related_topics, *sorted(opponent)), limit=min(remaining, 4),
+            request.query, request.entity, (*related_topics, *sorted(opponent)),
+            limit=min(4, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
         )
         if links:
             await self._emit(on_event, SearchProgress(
@@ -2814,6 +2893,7 @@ class SearchClient:
             inflight = self._inflight.get(cache_key)
             if inflight is not None and not inflight.done():
                 return await asyncio.shield(inflight)
+
             async def load():
                 try:
                     outcome = await self._search_public(request, deadline, on_event, started)
@@ -3113,7 +3193,7 @@ class WebLookup:
             logger.warning("Web lookup failed (%s).", type(error).__name__)
             self.outcome = SearchOutcome("inaccessible" if self.request.urls else "internal", (), self.request.query)
         if self.outcome is None or (self.outcome.status == "ok" and not self.outcome.results):
-            self.outcome = SearchOutcome("empty", (), self.request.query)
+            self.outcome = SearchOutcome("inaccessible" if self.request.urls else "empty", (), self.request.query)
 
     async def prefetch(self, messages):
         if not self.request or self.optional:
@@ -3313,6 +3393,12 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
         if info.metric:
             lines.append("Read player totals for the requested season. Do not substitute team standings. "
                          "If totals disagree, attribute each figure and state the discrepancy.")
+        if info.relation == "valuation":
+            lines.append("Keep an estimated market value, a release clause, a reported asking price and an actual "
+                         "transfer fee distinct. Name the player, source and date. Never imply an estimate is a fee.")
+        elif info.relation == "obituaries":
+            lines.append("Use only named people whose occupation and date of death match. Include exact dates "
+                         "and present examples as examples. Avoid speculation about anyone's death.")
     lines.append("Check each number against the same entity, units and time period. Cite its record inline. "
                  "Repeated site IDs do not corroborate a claim. Snippets are leads. Attribute disputed claims "
                  "and distinguish reporting from analysis. For research, explain the evidence and limits in depth.")
@@ -3476,7 +3562,11 @@ _TELEGRAM_SEARCH_CALL = (
     r"|(?:<|&lt;)/tg-search\s*(?:>|&gt;)"
 )
 _CODE_OR_TOOL = re.compile(
-    r"(```[\s\S]*?```|`[^`\n]*`|" + _TELEGRAM_SEARCH_CALL + r")", re.IGNORECASE,
+    r"(```[\s\S]*?```|`[^`\n]*`|"
+    r"(?:<|&lt;)(?:think|thinking|analysis|reasoning)(?:>|&gt;)[\s\S]*?"
+    r"(?:(?:<|&lt;)/(?:think|thinking|analysis|reasoning)(?:>|&gt;)|\Z)"
+    r"|<\|channel\|>analysis[\s\S]*?(?:<\|channel\|>final(?:<\|message\|>)?|\Z)|"
+    + _TELEGRAM_SEARCH_CALL + r")", re.IGNORECASE,
 )
 _LEAKED_TOOL_CALL = re.compile(
     r"<(?:tool_call|function_call|tool_use)\b[^>]*>[\s\S]*?</(?:tool_call|function_call|tool_use)>"
@@ -3505,7 +3595,7 @@ def has_leaked_search_tool_call(text):
         return False
     for i, part in enumerate(_CODE_OR_TOOL.split(text)):
         if i % 2:
-            if not part.startswith("`"):
+            if re.match(r"(?:<|&lt;)/?tg-search\b", part, re.I):
                 return True
         elif _LEAKED_SEARCH_CALL.search(part):
             return True
@@ -3616,6 +3706,11 @@ def resolve_search_citations(answer, outcome):
                 cited_ids.append(sid)
                 if len(cited_ids) == 2:
                     break
+    if cited_ids:
+        # News roundups already carry clickable citations beside each headline.
+        # A second copy of every link is particularly costly on plain clients.
+        if any(r.source.endswith("_rss") for r in outcome.results):
+            cited_ids = [cid for cid in cited_ids if sources[cid]["url"] not in out]
     if cited_ids:
         # Render compact footer only if valid citations were actually used in the answer.
         out = out + "\n\n:::footer\nSources: " + " · ".join(

@@ -1,5 +1,3 @@
-import re
-
 from telegram import Update
 from telegram.constants import ChatType
 from telegram.ext import ContextTypes, filters
@@ -45,10 +43,6 @@ async def is_addressed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current = _parent_text(message).strip()
     if not current:
         return False
-    addressed = re.match(r"^/(?:ocr|transcribe|tts)@(\w+)(?:\s|$)", current, re.I)
-    if addressed:
-        return addressed[1].casefold() == (getattr(context.bot, "username", None) or "").casefold()
-
     return contains_bot_trigger(current, getattr(context.bot, "username", None))
 
 

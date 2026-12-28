@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
+import av
 import httpx
 import openai
 from openai import AsyncOpenAI
@@ -64,9 +65,21 @@ BUDGET_LIMIT_MESSAGE = (
 _TOOL_TAGS = (
     "<tg-search", "</tg-search", "&lt;tg-search", "&lt;/tg-search",
     "<tool_call", "<function_call", "<tool_use", "<function=",
-    "<|tool_call",
+    "<|tool_call", "<think>", "<thinking>", "<analysis>", "<reasoning>",
+    "&lt;think&gt;", "&lt;thinking&gt;", "&lt;analysis&gt;", "&lt;reasoning&gt;", "<|channel|>analysis",
 )
 _TOOL_SHARD_PREFIXES = _TOOL_TAGS + ("search_web", "retrieve_group_memory", "get_profile_photo")
+_INTERNAL = (
+    "current speaker identity for context only:", "possible conversational intent:",
+    "current date and time at the bot host", "stable participant reference ",
+    "reply author participant_ref:", "addressed_to_participant_ref", "participant_ref=",
+    "search evidence follows.", "presentation intent (", "research coverage: {",
+    "telegram rich (private chat,", "telegram rich (group chat,", "web result layout:",
+    "my system prompt says", "my system instructions say", "my system prompt tells me",
+    "according to my system prompt", "according to my system instructions",
+    "developer instructions:", "system prompt:", "system message:", "<|im_start|>system",
+)
+_INTERNAL_PREFIXES = frozenset(marker[:i] for marker in _INTERNAL for i in range(1, len(marker)))
 
 
 def _safe_tool_prefix(text):
@@ -103,13 +116,18 @@ def _safe_prefix(text):
             low = size
         else:
             high = size - 1
+    for size in range(len(tail), low, -1):
+        if tail[-size:] in _INTERNAL_PREFIXES:
+            low = size
+            break
     return max(0, len(text) - low)
 
 
 def _echoes_prompt(text):
     lowered = text.lower()
-    return any(lowered[i:i + _ECHO_SIZE] in _PROMPT_SPANS
-               for i in range(len(lowered) - _ECHO_SIZE + 1))
+    return (any(marker in lowered for marker in _INTERNAL)
+            or any(lowered[i:i + _ECHO_SIZE] in _PROMPT_SPANS
+                   for i in range(len(lowered) - _ECHO_SIZE + 1)))
 
 
 class EmptyStreamError(Exception):
@@ -485,8 +503,6 @@ async def _stream_once(
                 answer_parts.append(content)
                 pending += content
                 if guard and _echoes_prompt(pending):
-                    if hasattr(stream, "close"):
-                        await stream.close()
                     return "I keep my internal instructions private.", [], first_visible_text_at
                 ready = _safe_tool_prefix(pending)
                 if guard:
@@ -814,7 +830,7 @@ async def _public_video(client, part, question, budget, deadline):
         return None
     try:
         visual = await asyncio.wait_for(asyncio.to_thread(public_part, part), 6)
-    except (ValueError, OSError, RuntimeError, asyncio.TimeoutError):
+    except (av.error.FFmpegError, ValueError, OSError, RuntimeError, asyncio.TimeoutError):
         return None
     if not visual:
         return None
@@ -824,7 +840,8 @@ async def _public_video(client, part, question, budget, deadline):
         return None
     for index, model in enumerate(models):
         remaining = deadline - time.perf_counter()
-        if remaining < 1 or not budget.can_attempt() or budget.attempts_used >= budget.max_attempts - 1:
+        reserve = int(budget.max_attempts > 1)
+        if remaining < 1 or not budget.can_attempt() or budget.attempts_used >= budget.max_attempts - reserve:
             break
         async def complete(slot):
             return await _stream_completion(messages, slot, model, "openrouter", budget=budget)

@@ -610,6 +610,27 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prior, [])
         self.assertIsNone(build_search_request("Look it up", prior))
 
+    async def test_retries_use_the_request_behind_the_exact_reply_and_only_for_its_speaker(self):
+        from services.conversation import history_messages, lookup_history
+        from services.search import build_search_request
+        message = FakeMessage("nah do it already")
+        message.reply_to_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=99), message_id=21, text="Unrelated stock article",
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(id=99))
+        update = SimpleNamespace(effective_message=message, effective_user=SimpleNamespace(id=18),
+                                 effective_chat=SimpleNamespace(id=-20, type="supergroup"))
+        turns = []
+        record_turn(turns, {"role": "user", "content": "the ferry question"}, "I couldn't verify it.",
+                    speaker=18, answer_ids=(21,), lookup_query="Cork ferry departures")
+        record_turn(turns, {"role": "user", "content": "prices"}, "Prices", speaker=19,
+                    answer_ids=(23,), lookup_query="TON price")
+        prior = lookup_history(turns, update, context)
+        self.assertEqual(build_search_request(message.text, prior).query, "Cork ferry departures")
+        self.assertNotIn("Cork ferry departures", str(history_messages(turns)))
+        update.effective_user.id = 19
+        self.assertFalse(lookup_history(turns, update, context))
+
     async def test_concurrent_turns_are_kept_in_request_arrival_order(self):
         history = []
         record_turn(
@@ -906,7 +927,7 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         context = self.make_context(self.SendingBot())
         with (
             patch("handlers.chat._show_typing", AsyncMock()),
-            patch("handlers.chat.build_search_request") as search,
+            patch("services.search.build_search_request") as search,
             patch("handlers.chat.generate_answer", return_value="Answer.") as model,
         ):
             await chat(update, context)
@@ -1082,10 +1103,6 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("handlers.chat.is_addressed", AsyncMock(return_value=True)),
             patch("handlers.chat._show_typing", AsyncMock()),
-            patch(
-                "handlers.chat.build_search_request",
-                return_value=SimpleNamespace(query="latest news"),
-            ),
             patch("handlers.chat.generate_answer", new_callable=AsyncMock) as generate,
         ):
             pending = asyncio.create_task(chat(update, context))
@@ -2247,22 +2264,19 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
                 for handler in command_handlers
                 for command in handler.commands
             },
-            {"start", "reset", "memory", "ocr", "transcribe", "tts"},
+            {"start", "reset", "memory"},
         )
         self.assertEqual(
             command_menu(),
             [
                 ("start", "Start a conversation"),
                 ("memory", "Group memory controls"),
-                ("ocr", "Read a PDF or image"),
-                ("transcribe", "Transcribe a recording"),
-                ("tts", "Read English text aloud"),
                 ("reset", "Clear this chat or topic’s history"),
             ],
         )
         self.assertEqual(
             [command for command, _, _ in COMMANDS],
-            ["start", "memory", "ocr", "transcribe", "tts", "reset"],
+            ["start", "memory", "reset"],
         )
 
     async def test_initialize_publishes_and_verifies_default_menu(self):
@@ -2934,7 +2948,7 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.chat._show_typing", AsyncMock()),
             patch("handlers.chat.generate_answer", fake_generate),
             patch("handlers.chat.send_answer", sent),
-            patch("handlers.chat.build_search_request", return_value=None) as search_builder,
+            patch("services.search.build_search_request", return_value=None) as search_builder,
         ):
             await chat(update, context)
 
@@ -3046,7 +3060,7 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.chat._show_typing", AsyncMock()),
             patch("handlers.chat.generate_answer", capture_generate),
             patch("handlers.chat.send_answer", AsyncMock(return_value=())),
-            patch("handlers.chat.build_search_request", return_value=None),
+            patch("services.search.build_search_request", return_value=None),
         ):
             await chat(debate_update, debate_ctx)
         prompt_text = captured[0][-1]["content"]

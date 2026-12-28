@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -721,7 +721,7 @@ async def reply_plain_answer(
     *,
     native_mentions=None,
 ):
-    if native_mentions:
+    if native_mentions or "<a " in text:
         text, mention_spans = _plain_text_and_mentions(text, native_mentions)
     else:
         text = plain_text(text)
@@ -786,15 +786,28 @@ def _native_mention_anchor(user_id, name):
 def _plain_text_and_mentions(text, native_mentions):
     marked = text
     markers = []
-    for index, (_token, details) in enumerate((native_mentions or {}).items()):
+    nonce = secrets.token_hex(8)
+
+    def citation(match):
+        url = unescape(match[1])
+        if not _RichHTMLValidator._safe_http_url(url) or len(url) > 2048:
+            return match[0]
+        start = f"\ue000{nonce}{len(markers)}BEGIN\ue001"
+        end = f"\ue000{nonce}{len(markers)}END\ue001"
+        markers.append((start, end, None, url))
+        return start + match[2] + end
+
+    # Keep numeric citations clickable even when Telegram rejects rich HTML.
+    marked = re.sub(r'<a href="([^"]+)">(\d{1,3})</a>', citation, marked)
+    for details in (native_mentions or {}).values():
         user_id, name = details
         if not user_id:
             continue
         anchor = _native_mention_anchor(user_id, name)
         if anchor not in marked:
             continue
-        start = f"\ue000TARDMENTION{index}BEGIN\ue001"
-        end = f"\ue000TARDMENTION{index}END\ue001"
+        start = f"\ue000{nonce}{len(markers)}BEGIN\ue001"
+        end = f"\ue000{nonce}{len(markers)}END\ue001"
         marked = marked.replace(anchor, start + escape(str(name), quote=True) + end, 1)
         markers.append((start, end, int(user_id), str(name)))
 
@@ -803,7 +816,7 @@ def _plain_text_and_mentions(text, native_mentions):
     spans = []
     cursor = 0
     output_length = 0
-    for start, end, user_id, name in markers:
+    for start, end, user_id, name in sorted(markers, key=lambda item: marked.find(item[0])):
         marker_start = marked.find(start, cursor)
         marker_end = marked.find(end, marker_start + len(start)) if marker_start >= 0 else -1
         if marker_start < 0 or marker_end < 0:
@@ -826,11 +839,14 @@ def _mention_entities(text, spans, chunk_start, chunk_end):
     for start, end, user_id, name in spans:
         if not chunk_start <= start < end <= chunk_end:
             continue
+        offset = len(text[chunk_start:start].encode("utf-16-le")) // 2
+        length = len(text[start:end].encode("utf-16-le")) // 2
+        if user_id is None:
+            entities.append(MessageEntity(type="text_link", offset=offset, length=length, url=name))
+            continue
         first_name, _, last_name = name.partition(" ")
         if not first_name:
             first_name = "Member"
-        offset = len(text[chunk_start:start].encode("utf-16-le")) // 2
-        length = len(text[start:end].encode("utf-16-le")) // 2
         entities.append(MessageEntity(
             type="text_mention",
             offset=offset,
