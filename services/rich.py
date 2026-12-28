@@ -204,69 +204,61 @@ CAPABILITY_REGISTRY = {
 }
 
 
-_CODE_INTENT = re.compile(r"\b(?:code|program|script|function|api|install|command|terminal|bug)\b", re.I)
-_COMPARE_INTENT = re.compile(r"\b(?:compare|comparison|versus|vs\.?|difference|benchmark|options?)\b", re.I)
-_MATH_INTENT = re.compile(r"\b(?:equation|calculate|derivative|integral|formula|math|solve)\b|[=^_{}\\]", re.I)
-_DETAIL_INTENT = re.compile(r"\b(?:explain|steps|guide|troubleshoot|research|report|detailed|why)\b", re.I)
+_CODE_INTENT = re.compile(r"\b(?:code|program|script|function|api|install|command|terminal|bug|debug|traceback|exception|sql|regex)\b", re.I)
+_COMPARE_INTENT = re.compile(r"\b(?:compare|comparison|versus|vs|differences?|benchmark|options?|pros and cons|which is better)\b", re.I)
+_MATH_INTENT = re.compile(r"\b(?:equation|calculate|derivative|integral|formula|math|solve)\b|\d\s*[\^*/=]\s*\d", re.I)
+_PROCEDURE = re.compile(r"\b(?:steps?|step by step|walk me through|set up|troubleshoot|how (?:can|do) i|how to)\b", re.I)
+_PLAIN = re.compile(r"\b(?:plain text|no (?:formatting|markdown)|without (?:formatting|markdown)|one (?:sentence|line))\b", re.I)
+_LITERAL = re.compile(r"\b(?:(?:only|just|raw|valid) (?:the )?(?:json|csv|code|sql|yaml)|(?:json|csv|code|sql|yaml) only)\b", re.I)
 
 
 def presentation_guidance(text: str, chat_type: str = "private", *, search_intent: str | None = None) -> str:
-    """Return a small Telegram-specific rendering guide for this request."""
-    body = (text or "").strip()
+    """Supplement the shared format rules with just the relevant layout hints."""
+    room = {"private": "private chat", "guest": "guest chat"}.get(chat_type, "group chat")
+    guide = f"Telegram rich ({room}, 32k chars/500 blocks/16 depth). "
+    if chat_type == "guest":
+        guide += "Fit one reply. Only this update is available. Answer in text. "
+    # Do not choose a layout from a pasted article, URL or program.
+    body = re.split(r"\n\s*\n|~~~|\x60{3}|https?://", text or "", maxsplit=1, flags=re.I)[0][:600]
+    if _LITERAL.search(body):
+        return guide + "Return only the requested artifact. Preserve syntax and whitespace. No commentary or headings."
+    if _PLAIN.search(body):
+        return guide + "Respect the requested brevity and plain wording. Skip decorative formatting and tables."
+
     details = []
     if _CODE_INTENT.search(body):
         details.append(
-            "For code, preserve exact literals and indentation. Use inline code for identifiers "
-            "and fenced blocks with a language only for multiline code. Use :::warning for gotchas."
+            "For code, preserve exact literals and indentation. Give a usable snippet and, "
+            "if relevant, one check for the expected result. Keep prose outside fences."
+        )
+    elif _MATH_INTENT.search(body):
+        details.append(
+            "Give the result with units. Show the key calculation in raw LaTeX if useful. "
+            "Use ~sub~ or ^sup^ for short chemical or unit notation."
         )
     if _COMPARE_INTENT.search(body) or search_intent == "comparison":
         details.append(
-            "For a useful comparison, state the recommendation first and use a compact native "
-            "Markdown table only when rows share the same criteria. Wrap styled comparison tables "
-            "in :::table bordered striped compact Caption ... ::: when a caption helps."
+            "Use a compact native Markdown table for genuinely comparable rows. "
+            "State the deciding difference first. Use prose for a single contrast."
         )
-    if _MATH_INTENT.search(body):
-        details.append(
-            "For real mathematics, use inline $...$ or display $$...$$ LaTeX, and ~sub~ or ^sup^ "
-            "for concise chemical or unit notation. Keep formulas raw inside delimiters; do not "
-            "invent numeric timestamps or coordinates."
-        )
-    if _DETAIL_INTENT.search(body):
-        details.append(
-            "For a longer explanation, use semantic headings, ordered steps, :::note or :::tip "
-            "callouts for key takeaways, and :::details blocks for secondary depth. Keep the direct "
-            "answer visible first."
-        )
-    if search_intent == "market":
-        details.append(
-            "For one price give a concise quote with the observation time. "
-            "Only use a table for a requested breakdown or comparison."
-        )
-    elif search_intent == "sports":
-        details.append(
-            "Sports layout: for standings use a clean native Markdown table (Pos, Team, GP/W/D/L/GD/Pts) "
-            "with all supplied teams. For one fixture give opponent, competition, date and time in prose."
-        )
+    elif _PROCEDURE.search(body):
+        details.append("Number actions in execution order. Put prerequisites first and the verification last.")
+    elif re.search(r"\b(?:guide|report|deep dive|in depth|detailed)\b", body, re.I):
+        details.append("Lead with the conclusion. Group supporting points under descriptive headings. "
+                       "Keep secondary examples inside :::details.")
     if search_intent:
-        details.append(
-            "Web result layout: lead with the answer, use **bold** headline bullets for roundups, "
-            "compact tables (<=4 cols, inline cells only) for comparisons/specs/scores/forecasts, "
-            "and :::details for optional depth. A simple fact needs only a sentence and citation. "
-            "Skip extra tables, footers and warnings for a single answer."
-        )
-    room = "private chat" if chat_type == "private" else "group chat"
-    guide = (
-        f"Telegram rich ({room}, 32k chars/500 blocks/16 depth): keep simple chat plain. "
-        "Inline: **bold**, ++underline++, ~~strike~~, ==mark==, ~sub~, ^sup^, ||spoiler||, `code`, $math$. "
-        "Blocks: # headings, lists/- [x] tasks, Term+: Def, > quote, :::quote Author, :::expandable, "
-        ":::aside Author (centered pull quote), :::note/:::tip/:::warning (callout), "
-        ":::details [open] Title, :::table bordered striped compact Caption (or Table: Caption), "
-        "fenced code, $$math$$, :::footer. No raw HTML, URLs, buttons, media, emoji, italics, "
-        "or invented emoji IDs/timestamps."
-    )
-    if details:
-        guide += " " + " ".join(details)
-    return guide
+        layout = {
+            "market": "For one price give the quote, currency and observation time.",
+            "sports": "For standings use a table with position, team, games and points. "
+                      "For one fixture give opponent, competition, date and time in prose.",
+            "news": "For a roundup group related reports by story and cite each item. "
+                    "Keep a single update brief. Reserve :::warning for material conflicts "
+                    "and :::footer for a useful coverage date. Close each block with :::.",
+            "weather": "Give location, forecast period and units. Use rows only for several periods or places.",
+            "url": "Answer the specific question about the page. Summarize only when requested or given a bare link.",
+        }.get(search_intent, "A single fact needs only a sentence and a citation.")
+        details.append("Web result layout: " + layout + " Keep source markers next to their claims.")
+    return guide + (" ".join(details) if details else "Use the simplest format that fits. Keep casual chat plain.")
 
 
 def is_rtl_text(text: str) -> bool:

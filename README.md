@@ -158,12 +158,14 @@ the `X-API-Key` header, never in the URL, and does not follow redirects.
 For ambiguous turns Tard asks the configured chat provider to classify the
 request and choose text or audio independently. This step has a 3.5 second
 budget. It can see the current words, whether this is a group, the attachment
-type and a screened prior public question from the same
-conversation. It receives no file payload, profile, group transcript or
+type, whether the user replied or selected a quote, and a screened prior
+public question from the same conversation. It receives no file payload,
+profile, group transcript or
 assistant reply. A photo or recording being analyzed supplies evidence only.
-Simple greetings, arithmetic, clear personal announcements, literal readings
-and direct file extraction requests skip the extra model call. Links and
-long messages also bypass classification. If classification fails, local
+Simple greetings, arithmetic, clear personal announcements, straightforward
+rewrites, coding requests, literal readings and direct file extraction requests
+can skip the extra model call. Links and long messages also bypass
+classification. If classification fails, local
 routing and the optional search tool remain available. Regular chats show
 typing while Tard decides how to respond and processes attachments.
 Questions about a group's own decisions or earlier messages stay local to
@@ -172,6 +174,13 @@ topic even if the question doesn't use a standard recall phrase.
 
 Sharing news keeps the conversation going. Asking for world trends requests
 a current briefing, and “try again” can repeat a screened public lookup.
+“Put those prices in a table” reformats the earlier answer. “Find current
+phone prices in a table” asks for new evidence. A follow up like “and tomorrow?”
+can reuse the location from the same speaker's previous weather request.
+When a reply selects part of a message, unrelated links outside the selection
+stay closed. A request to summarize the bot's last answer does not reopen
+its citations. Ask to summarize the linked article to read the source.
+
 The classifier can select a verbatim part of the question. Tard supplies the
 screened query for both automatic lookups and the optional `search_web` tool.
 The model cannot supply arbitrary text, URLs, or chat history to that tool.
@@ -297,7 +306,7 @@ Stop the bot with `Ctrl+C`.
 
 | Command or context | Behavior |
 | --- | --- |
-| `/start` | Generates a brief welcome response. |
+| `/start` | Generates a brief private welcome. Group welcomes are off by default. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
 | `/memory`, `/memory status` | Shows Telegram visibility, recent message count and age, collection and saved history settings. |
 | `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
@@ -319,7 +328,8 @@ Guest Mode has no access to general chat history. It
 uses only context Telegram supplies with the guest update, such as a reply or
 quote.
 
-Group arrival events use `my_chat_member` updates. New people are detected
+Automatic group welcomes and group start replies are off by default.
+When enabled, group arrival events use `my_chat_member` updates. New people are detected
 from Telegram's new-member service messages and membership transitions. The
 service message path works when Tard is not an administrator; Telegram only
 delivers `chat_member` status updates when the bot is an administrator and
@@ -327,6 +337,72 @@ that update type is enabled. Duplicate join signals are suppressed. Recent
 discussion is supplied to arrival replies only while group memory is enabled.
 The last few arrival replies from that topic are kept briefly to reduce
 repetition, and event replies are paced per group to keep bursts manageable.
+
+## Optional log channel
+
+1. Create a private Telegram channel for the operators who need these notices.
+2. Add the bot as an administrator with permission to post messages.
+3. Set `LOG_CHANNEL_ID` in the environment or `.env` to the channel's numeric
+   ID, including its minus sign. Restart the bot. Leave it blank to disable logging.
+
+The bot checks that the destination is a channel before posting. It sends a
+rich message for each of these events only.
+
+| Event | Trigger |
+| --- | --- |
+| First start | The user's first observed private `/start`, including a deep link start |
+| Bot blocked | The user blocks the bot in private chat |
+| Bot added to group | The bot joins a group or supergroup |
+| Bot removed from group | Someone removes or bans the bot from a group or supergroup |
+
+Each post includes the name, user ID, optional username and Telegram event
+time. Group posts also show the group title and ID. The actor is the account
+Telegram reports, which can be an anonymous admin identity. The channel
+receives no conversation text, start parameters, profiles, ordinary member
+events, promotions or unblock notices.
+
+First starts are tracked from the time logging is enabled. Earlier starts
+cannot be reconstructed. The `bot_starts` table stores only the bot and user
+IDs in the SQLite file at `GROUP_MEMORY_DB_PATH`. It is separate from group
+history and survives `/reset` and `/memory clear`. Use persistent storage for
+this file across redeploys. Losing the file resets first start detection.
+The bot reserves each first start before sending to avoid duplicates after
+a timeout. A failed post can therefore be missed. Delivery failures produce
+a console warning without personal data and leave normal replies independent.
+
+## Private administration
+
+Set `OWNER_ID` to the owner's positive numeric Telegram user ID and restart.
+Leave it empty to disable administration and its contact and usage tables.
+Only the configured owner can open the unlisted panel in a private chat.
+Buttons expire after ten minutes. Opening a new panel invalidates the old one.
+
+* **Access** accepts a positive user ID or negative group ID in a reply to the
+  panel. Bans prevent bot use and broadcasts. They do not change Telegram
+  membership. Unbanning restores access.
+* **Rate limits** adjusts per user, chat and global request counts for the
+  configured rolling window. Changes preserve recent usage and are saved
+  immediately. The welcome switch controls group arrivals and group start
+  replies independently of the log channel.
+* **Broadcast** targets known active private chats, groups or both. Reply
+  to the panel with up to 3,000 characters of text. The preview escapes
+  markup and preserves line breaks. Check the audience and confirm to send.
+  New contacts are excluded after preview. Inactive and banned recipients
+  are checked again before sending. Stop cancels remaining deliveries.
+  The bot paces sends and never retries an ambiguous timeout.
+* **Statistics** count private contacts and groups seen since activation,
+  accepted text requests including captions, successful text responses,
+  videos, transcripts, generated voice notes and song matches. Administrative
+  traffic and broadcasts do not count as AI responses. Usage is grouped by
+  provider and mode. The reports column shows the number of responses with
+  usage over calls tracked. Speech can use several API calls per note.
+  Missing token counts are excluded. These numbers are not an invoice.
+
+The SQLite file at `GROUP_MEMORY_DB_PATH` stores bot settings, bans, observed
+chat IDs, current usernames when available, reachability and aggregate counters.
+Counts and contacts flush every 15 seconds and on clean shutdown. Use persistent
+storage and one polling instance. Older subscribers cannot be reconstructed.
+Broadcast drafts expire in memory. Protect this file and the private log channel.
 
 ## Conversation and privacy
 
@@ -353,6 +429,11 @@ Tard keeps recent eligible messages in process memory. Each group has one
 capacity limit across its topics. Ordinary replies share their group's context.
 Named forum topics stay separate from each other and from General. Telegram
 still receives the original thread ID for delivery.
+
+Questions such as “what did @alice decide?” use usernames attached to messages
+in the shared topic. Longer recall requires enabled group memory. Private chat
+contacts, unrelated groups and other topics are never a public directory.
+Consider message dates because Telegram handles can change hands.
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
@@ -469,6 +550,16 @@ to 20 MB here. Images use the smaller limit described above.
   actual streams. Uploads and links are limited to 20 MB, ten minutes and
   4K pixel count. Native video is limited to two minutes. For dialogue,
   ask about speech in an MP4 or WebM clip to include a Groq transcript.
+* Caption a video or recording with “what's this song?” or reply with
+  “name the track”. [ShazamIO](https://github.com/shazamio/ShazamIO)
+  runs automatically after installing the requirements. No recognition
+  key, trial, or paid fallback is used. The bot computes a fingerprint
+  locally from up to 12 seconds and sends that fingerprint to Shazam.
+  The recording, video and Telegram details stay out of this lookup.
+  For longer clips it tries a second window only if the first has no match.
+  Successful matches are cached by a digest in memory for five minutes.
+  This unofficial service can change or limit requests. If the music starts
+  later in the clip, trim to the section you want to identify.
 * For a public clip with no personal data, faces, voices or confidential
   material, use a caption such as `public video: What changes at the end?`.
   If configured, OpenRouter receives only the current question, a generic
@@ -493,6 +584,10 @@ to 20 MB here. Images use the smaller limit described above.
   prefer speech for short, suitable replies to incoming voice notes.
   Explicit text instructions take priority. Long or structured answers,
   errors and Guest Mode use text.
+* “Record a VN for me” asks for a script. Send the text within two minutes
+  in the same chat or topic, or say “cancel”. In groups keep addressing
+  the bot. “Say this: Welcome home” and “gimme a voice note saying this”
+  as a reply read the supplied words directly. A selected quote takes priority.
 * All synthesis uses Daniel on [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus).
   Readings are limited to 1,000 characters. Tard joins chunks of up to
   200 characters into a single Ogg Opus voice note. If synthesis or a send
@@ -509,6 +604,14 @@ generated audio, or answers from these turns in conversation history. The
 normal group policy still applies to Telegram captions and media placeholders.
 Long extractions are sent as a text file in regular chats. Guest replies
 are bounded. Long documents may be excerpted for model questions.
+
+## Reading restricted pages
+
+For a supplied link, Tard labels a publisher's public description as a preview
+when it detects a subscription gate. It does not fetch subscriber text or use
+the supplied URL as a public search query. Access denials stop the read.
+For public topic research the crawler spreads requests across publishers
+and looks for accessible sources within the existing time and page budget.
 
 ## YouTube captions
 
@@ -577,6 +680,7 @@ shared for the application's lifetime and closed during shutdown.
 ```text
 bot.py                 Application setup and polling
 config/settings.py     Environment loading, endpoint, model, and prompt
+handlers/channel.py    Private starts and bot membership changes
 handlers/chat.py       Regular chat messages
 handlers/guest.py      Guest Mode messages
 handlers/memory.py     Group memory controls and ingestion
@@ -584,6 +688,7 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
+services/channel.py    First start tracking and rich channel notifications
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history

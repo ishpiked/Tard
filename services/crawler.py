@@ -13,7 +13,7 @@ import time
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -31,6 +31,7 @@ _ACCEPT_HEADER = (
     "text/markdown;q=0.8,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.2"
 )
 _MAX_PAGE_BYTES = 1_500_000
+_DOCUMENT_CHARS = 28_000
 _MAX_REDIRECTS = 7
 _MAX_CONCURRENT_CRAWLS = 8
 _MAX_PER_HOST_CONCURRENT = 2
@@ -691,6 +692,7 @@ class CrawledPage:
     canonical_url: str = ""
     meta_refresh: str = ""
     source_adapter: str = ""
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -1146,6 +1148,33 @@ def _extract_next_data(raw_blocks: list[str] | str) -> dict:
     return out
 
 
+def _document_text(text):
+    """Keep the actual conclusion when a document exceeds the direct reader's limit."""
+    if len(text) <= _DOCUMENT_CHARS:
+        return text, False
+    gap = "\n\n[…]\n\n"
+    size = (_DOCUMENT_CHARS - 2 * len(gap)) // 3
+    middle = (len(text) - size) // 2
+    return gap.join((text[:size], text[middle:middle + size], text[-size:])), True
+
+
+def _passages(text, size):
+    """Prefer whole sentences and rows when splitting a long section."""
+    start = 0
+    while start + size < len(text):
+        end = start + size
+        lower = start + size // 2
+        for delimiter in ("\n", ". ", " "):
+            split = text.rfind(delimiter, lower, end)
+            if split >= 0:
+                end = split + 1
+                break
+        yield text[start:end].strip()
+        start = end
+    if start < len(text):
+        yield text[start:].strip()
+
+
 class _StructuredHTMLParser(HTMLParser):
     """Lightweight readability-inspired parser preserving headings, lists, tables, code, and links."""
 
@@ -1157,6 +1186,7 @@ class _StructuredHTMLParser(HTMLParser):
         self.canonical_url = ""
         self.meta_refresh = ""
         self.json_ld: list[str] = []
+        self.subscriber_gate = False
         self.next_data: list[str] = []
         self.time_candidates: list[str] = []
         self.sections: list[PageSection] = []
@@ -1189,11 +1219,11 @@ class _StructuredHTMLParser(HTMLParser):
         self._all_sections: list[tuple[bool, PageSection]] = []
 
     def _is_boilerplate_attr(self, tag: str, attrs_dict: dict[str, str]) -> bool:
+        if attrs_dict.get("aria-hidden") == "true" or "hidden" in attrs_dict:
+            return True
         if self.relaxed:
             return tag in _RELAXED_SKIP_TAGS
         if tag in _BOILERPLATE_TAGS:
-            return True
-        if attrs_dict.get("aria-hidden") == "true" or attrs_dict.get("hidden") is not None:
             return True
         role = (attrs_dict.get("role") or "").lower()
         if role in {"navigation", "banner", "contentinfo", "complementary", "dialog", "search"}:
@@ -1227,7 +1257,7 @@ class _StructuredHTMLParser(HTMLParser):
             return
         self._all_sections.append((
             self._in_main_depth > 0,
-            PageSection(self._current_heading, text[:2400]),
+            PageSection(self._current_heading, text),
         ))
 
     def _flush_table(self):
@@ -1502,6 +1532,8 @@ class _StructuredHTMLParser(HTMLParser):
         if self._in_title:
             self.title += data
             return
+        if not self.subscriber_gate and "script" not in self._skip_stack and _SUBSCRIBER_GATE.search(data):
+            self.subscriber_gate = True
         if self._skip_depth > 0:
             return
         if self._current_link_href:
@@ -1592,6 +1624,14 @@ def _normalize_extracted_links(
     return tuple(out)
 
 
+_SUBSCRIBER_GATE = re.compile(
+    r"\b(?:subscribe|sign in|log in|register|become a member) (?:now )?to "
+    r"(?:continue reading|(?:keep|finish) reading|(?:unlock|read|access|view) (?:the |this )?(?:full |entire )?(?:article|story|post|report))\b"
+    r"|\b(?:this (?:article|story|post) is (?:only )?(?:for|available to) (?:paid )?subscribers|"
+    r"you['’]ve reached your (?:free )?article limit)\b", re.I,
+)
+
+
 def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> CrawledPage:
     parser = _StructuredHTMLParser(relaxed=relaxed)
     try:
@@ -1600,6 +1640,24 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
     except Exception:
         pass
     parser.finish()
+
+    # Never fill in subscriber text from articleBody, application state or
+    # hidden markup. Only the publisher's public preview is usable here.
+    if (parser.subscriber_gate
+            or any(re.search(r'"isAccessibleForFree"\s*:\s*"?false\b', block, re.I)
+            for block in parser.json_ld)
+            or parser.meta.get("isaccessibleforfree", "").lower() == "false"
+            or _SUBSCRIBER_GATE.search(_clean_ws(" ".join(s.text for s in parser.sections)))
+            or _SUBSCRIBER_GATE.search(parser.title)):
+        title = (parser.meta.get("og:title") or _clean_ws(parser.title))[:240]
+        preview = _clean_ws(parser.meta.get("citation_abstract") or parser.meta.get("dc.description")
+                            or parser.meta.get("og:description") or parser.meta.get("description") or
+                            parser.meta.get("twitter:description") or "")[:600]
+        if not preview or _SUBSCRIBER_GATE.search(preview):
+            return CrawledPage(url, title=title, blocked=True)
+        return CrawledPage(url, title=title, description=preview, text=preview,
+                           word_count=len(preview.split()), source_adapter="preview",
+                           sections=(PageSection("Public preview", preview),))
 
     ld = _extract_json_ld(parser.json_ld)
     next_info = (
@@ -1611,11 +1669,16 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         ld["title"]
         or parser.meta.get("og:title")
         or parser.meta.get("twitter:title")
+        or parser.meta.get("citation_title")
+        or parser.meta.get("dc.title")
         or next_info["title"]
         or _clean_ws(parser.title)
     )[:240]
     description = (
         ld["description"]
+        or parser.meta.get("citation_abstract")
+        or parser.meta.get("dc.description")
+        or parser.meta.get("dcterms.abstract")
         or parser.meta.get("og:description")
         or parser.meta.get("description")
         or parser.meta.get("twitter:description")
@@ -1654,7 +1717,8 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         or _parse_date(parser.meta.get("last-modified"))
     )
     site_name = (ld["site_name"] or parser.meta.get("og:site_name") or "")[:100]
-    author = (ld["author"] or parser.meta.get("author") or "")[:120]
+    author = (ld["author"] or parser.meta.get("author") or parser.meta.get("citation_author")
+              or parser.meta.get("dc.creator") or "")[:120]
 
     sections = list(parser.sections)
     if ld["faqs"]:
@@ -1667,25 +1731,25 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         sections.append(PageSection(title, next_info["body"][:2400]))
 
     combined_parts = []
-    seen_prefixes = set()
+    seen_paragraphs = set()
     if description:
         combined_parts.append(description)
-        seen_prefixes.add(re.sub(r"\W+", " ", description.lower()).strip()[:60])
+        seen_paragraphs.add(description.casefold())
     for sec in sections:
         if sec.heading and f"## {sec.heading}" not in combined_parts:
             combined_parts.append(f"## {sec.heading}")
-        norm_sec = re.sub(r"\W+", " ", sec.text.lower()).strip()[:60]
-        if norm_sec and norm_sec in seen_prefixes:
+        norm_sec = sec.text.casefold()
+        if norm_sec and norm_sec in seen_paragraphs:
             continue
         if norm_sec:
-            seen_prefixes.add(norm_sec)
+            seen_paragraphs.add(norm_sec)
         combined_parts.append(sec.text)
     if ld["body"] and sum(len(p) for p in combined_parts) < 500:
         combined_parts.append(ld["body"][:4000])
     elif next_info["body"] and sum(len(p) for p in combined_parts) < 500:
         combined_parts.append(next_info["body"][:4000])
 
-    full_text = "\n\n".join(combined_parts)[:11000]
+    full_text, truncated = _document_text("\n\n".join(combined_parts))
     word_count = len(full_text.split())
 
     facts = list(ld["facts"][:6])
@@ -1758,6 +1822,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         canonical_url=canonical,
         meta_refresh=meta_refresh,
         source_adapter=adapter,
+        truncated=truncated,
     )
 
 
@@ -1790,8 +1855,8 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
             else:
                 title, desc, pub = "", "", None
                 body = json.dumps(data[:20], ensure_ascii=False, indent=2)[:4000]
-            text = (f"{desc}\n{body}" if desc else str(body)).strip()[:8000]
-            sections = (PageSection(title, text[:2400]),) if text else ()
+            text, truncated = _document_text((f"{desc}\n{body}" if desc else str(body)).strip())
+            sections = (PageSection(title, text),) if text else ()
             wc = len(re.findall(r"\S+", text))
             return CrawledPage(
                 url=url,
@@ -1800,6 +1865,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 published_at=pub,
                 text=text,
                 source_adapter="json",
+                truncated=truncated,
                 sections=sections,
                 facts=_extract_facts_from_text(text),
                 word_count=wc,
@@ -1863,7 +1929,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                                        sections=(PageSection("", text),), source_adapter="xml")
 
     if ("markdown" in ctype or url.lower().endswith((".md", ".rst"))) and not re.search(r"<\s*html\b", sample, re.I):
-        text = re.sub(r"\n{3,}", "\n\n", raw_text.strip())[:9000]
+        text, truncated = _document_text(re.sub(r"\n{3,}", "\n\n", raw_text.strip()))
         sections = []
         cur_heading = ""
         first_heading = ""
@@ -1874,7 +1940,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 if buf:
                     body = "\n".join(buf).strip()
                     if body:
-                        sections.append(PageSection(cur_heading, body[:2400]))
+                        sections.append(PageSection(cur_heading, body))
                     buf.clear()
                 cur_heading = h.group(1)[:160]
                 if not first_heading:
@@ -1884,31 +1950,35 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
         if buf:
             body = "\n".join(buf).strip()
             if body:
-                sections.append(PageSection(cur_heading, body[:2400]))
+                sections.append(PageSection(cur_heading, body))
         wc = len(text.split())
         return CrawledPage(
             url=url,
             title=first_heading,
             text=text,
-            sections=tuple(sections) or (PageSection("", text[:2400]),),
+            sections=tuple(sections) or (PageSection("", text),),
+            truncated=truncated,
             facts=_extract_facts_from_text(text),
             word_count=wc,
             quality_score=min(3.0, wc / 150.0),
         )
 
     if "html" not in ctype and not re.search(r"<\s*(?:html|head|body|article|div|p)\b", sample, re.I):
-        text = re.sub(r"\n{3,}", "\n\n", raw_text.strip())[:8000]
+        text, truncated = _document_text(re.sub(r"\n{3,}", "\n\n", raw_text.strip()))
         wc = len(text.split())
         return CrawledPage(
             url=url,
             text=text,
-            sections=(PageSection("", text[:2400]),) if text else (),
+            sections=(PageSection("", text),) if text else (),
+            truncated=truncated,
             facts=_extract_facts_from_text(text),
             word_count=wc,
             quality_score=min(2.5, wc / 180.0),
         )
 
     page = _build_html_page(raw_text, url, relaxed=False)
+    if page.source_adapter == "preview":
+        return page
     # If strict boilerplate stripping left almost nothing (e.g. ASP.NET <form> wrapper
     # or unusual layout class names), retry in relaxed mode and keep the richer page.
     if not page.blocked and page.word_count < 80 and not page.tables and not page.faqs and len(raw_text) > 1500:
@@ -2116,7 +2186,7 @@ def bm25_select_sections(
 
     Returns tuples of (heading, text, score).
     """
-    if not sections:
+    if not sections or max_chunks < 1 or max_chars_per_chunk < 1:
         return ()
     query_tokens = _tokenize(query)
     entity_tokens = set(_tokenize(entity))
@@ -2127,6 +2197,12 @@ def bm25_select_sections(
             for s in sections[:max_chunks]
         )
 
+    # Rank the words that actually fit in each excerpt. Scoring the entire
+    # section and then returning its prefix loses matches near the end.
+    sections = tuple(
+        sec if len(sec.text) <= max_chars_per_chunk else replace(sec, text=piece)
+        for sec in sections for piece in _passages(sec.text, max_chars_per_chunk) if piece
+    )
     docs = []
     df = Counter()
     for sec in sections:
@@ -2177,8 +2253,6 @@ def bm25_select_sections(
     seen_token_sets = []
     for sec, score in scored:
         text = sec.text.strip()
-        if len(text) > max_chars_per_chunk:
-            text = text[:max_chars_per_chunk].rsplit(" ", 1)[0].rstrip() + "..."
         tok_set = set(_tokenize(text))
         if tok_set and any(
             len(tok_set & prev) / max(1, len(tok_set | prev)) >= 0.78
@@ -2492,12 +2566,14 @@ class WebCrawler:
                         return bytes(data), mime.split("/")[1]
         raise ValueError("redirect")
 
-    async def _read_bounded_bytes(self, response: httpx.Response) -> bytes:
+    async def _read_bounded_bytes(self, response: httpx.Response, *, state=None) -> bytes:
         chunks = []
         total = 0
         async for chunk in response.aiter_bytes(chunk_size=16384):
             total += len(chunk)
             if total > self.max_bytes:
+                if state is not None:
+                    state["truncated"] = True
                 remaining = self.max_bytes - (total - len(chunk))
                 if remaining > 0:
                     chunks.append(chunk[:remaining])
@@ -2833,12 +2909,16 @@ class WebCrawler:
             state["status"] = "timeout"
         except (ValueError, UnicodeError, httpx.HTTPError):
             state["status"] = "transient_error"
-        status = ("partial" if state.get("truncated") else "full") if page else state.get("status", "inaccessible")
+        if page and state.get("truncated"):
+            page = replace(page, truncated=True)
+        preview = page and page.source_adapter == "preview"
+        status = ("partial" if preview or page.truncated else "full") if page else state.get("status", "inaccessible")
         logger.info("Page read (status=%s, elapsed_ms=%.1f, extraction_ms=%.1f).",
                     status, (loop.time() - started) * 1000, state.get("extraction_ms", 0.0))
         return page, state.get("pdf") or DocumentResult(
             requested_url=url, final_url=page.url if page else url, status=status,
-            coverage=status if page else "none", reader="crawler", truncated=bool(state.get("truncated")),
+            coverage="preview" if preview else status if page else "none",
+            reader="preview" if preview else "crawler", truncated=bool(page and page.truncated),
             failure_reason="" if page else status,
         )
 
@@ -2908,7 +2988,7 @@ class WebCrawler:
                                     continue
                                 if response.status_code >= 400:
                                     code = response.status_code
-                                    if code in (401, 403, 407, 451):
+                                    if code in (401, 402, 403, 407, 451):
                                         state["status"] = "restricted"
                                         return None
                                     if code in (408, 429, 500, 502, 503, 504) and not retried_transient:
@@ -2924,13 +3004,15 @@ class WebCrawler:
                                     state["status"] = "not_found" if code in (404, 410) else "transient_error"
                                     break
                                 ctype = (response.headers.get("content-type") or "").lower()
-                                raw_bytes = await self._read_bounded_bytes(response)
-                                state["truncated"] = len(raw_bytes) >= self.max_bytes
+                                state["truncated"] = response.status_code == 206
+                                raw_bytes = await self._read_bounded_bytes(response, state=state)
                                 if not raw_bytes:
                                     state["status"] = "empty_content"
                                     break
                                 if "application/pdf" in ctype or raw_bytes.lstrip().startswith(b"%PDF-"):
                                     pdf_doc = await asyncio.to_thread(extract_pdf_document, raw_bytes, current_url)
+                                    if pdf_doc.body and state["truncated"]:
+                                        pdf_doc = replace(pdf_doc, status="partial", coverage="partial", truncated=True)
                                     state["pdf"] = pdf_doc
                                     if pdf_doc.body:
                                         pdf_page = CrawledPage(
@@ -2941,6 +3023,7 @@ class WebCrawler:
                                             word_count=len(pdf_doc.body.split()),
                                             quality_score=min(3.0, len(pdf_doc.body.split()) / 150.0),
                                             source_adapter="pdf",
+                                            truncated=pdf_doc.truncated,
                                         )
                                         return pdf_page
                                     return None
@@ -2975,12 +3058,14 @@ class WebCrawler:
                                 if page.blocked:
                                     state["status"] = "restricted"
                                     return None
+                                if page.source_adapter == "preview":
+                                    return page
                                 if (page.word_count < 40 and not page.tables and not page.faqs
                                         and not (page.text and page.source_adapter in {"json", "xml", "jsonld"})):
                                     best_thin = page
                                     state["status"] = "extraction_failed"
                                     break
-                                if cache:
+                                if cache and not state["truncated"]:
                                     self._cache.set(url, page)
                                 return page
                 except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError):
@@ -3003,6 +3088,7 @@ class WebCrawler:
             # Recover thin documents through a structured adapter, never bypass access denials.
             api_page = await self._fetch_via_official_api(url, deadline)
             if api_page is not None:
+                state.pop("truncated", None)
                 if cache:
                     self._cache.set(url, api_page)
                 return api_page
@@ -3017,14 +3103,25 @@ class WebCrawler:
                     rendered_html = await self.js_renderer(current_url, deadline)
                     if isinstance(rendered_html, str) and rendered_html.strip():
                         js_page = await asyncio.to_thread(extract_page_content, rendered_html, current_url, "text/html")
+                        if js_page.blocked:
+                            state["status"] = "restricted"
+                            return None
+                        if js_page.source_adapter == "preview":
+                            return js_page
                         if not js_page.blocked and (js_page.word_count >= 15 or js_page.tables or js_page.faqs):
+                            state.pop("truncated", None)
                             if cache:
                                 self._cache.set(url, js_page)
                             return js_page
                 except Exception as error:
                     logger.debug("Optional JS renderer skipped (%s).", type(error).__name__)
+            if (best_thin is not None and not best_thin.sections and best_thin.title
+                    and len(best_thin.description) >= 45 and not best_thin.tables and not best_thin.faqs):
+                return CrawledPage(best_thin.url, title=best_thin.title, source_adapter="preview",
+                                   text=best_thin.description, description=best_thin.description,
+                                   word_count=len(best_thin.description.split()))
             if best_thin is not None and best_thin.word_count >= 15:
-                if cache:
+                if cache and not state.get("truncated"):
                     self._cache.set(url, best_thin)
                 return best_thin
             return None
@@ -3092,6 +3189,10 @@ class WebCrawler:
                         logger.warning("Page task failed (%s).", type(error).__name__)
                         if failures is not None:
                             failures[url] = "extraction_failed"
+                        continue
+                    if isinstance(res, CrawledPage) and res.source_adapter == "preview":
+                        if failures is not None:
+                            failures[url] = "restricted"
                         continue
                     if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs
                             or (res.text and res.source_adapter in {"json", "xml", "jsonld"})):

@@ -16,7 +16,6 @@ from services.crawler import (
     fetch_arxiv_fallback,
     fetch_bbc_rss_fallback,
     fetch_github_fallback,
-    fetch_google_news_rss_fallback,
     fetch_hn_fallback,
     fetch_package_fallback,
     fetch_stackexchange_fallback,
@@ -154,6 +153,32 @@ class CrawlerExtractionTests(unittest.TestCase):
 
 
 class CrawlerNetworkAndFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paywall_uses_only_public_preview_and_never_retries_denials(self):
+        calls = []
+        def respond(request):
+            calls.append(request.url.path)
+            if request.url.path == "/denied":
+                return httpx.Response(402)
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                '<title>Story</title><meta property="og:description" content="Public summary.">'
+                '<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false,'
+                '"articleBody":"Hidden story."}</script><p>Hidden story.</p>'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            crawler = WebCrawler(http_client=http, verify_dns=False)
+            client = SearchClient(http_client=http, crawler=crawler, enable_direct_crawl=True)
+            request = SearchRequest("summarize", intent="url", urls=("https://example.org/story",))
+            outcome = await client.search(request)
+            self.assertTrue(outcome.partial)
+            self.assertEqual(outcome.results[0].coverage, "preview")
+            evidence = format_search_evidence(outcome, request=request)
+            self.assertIn("Public summary.", evidence)
+            self.assertNotIn("Hidden story", evidence)
+            self.assertIn("public description", evidence)
+            page, report = await crawler.read_page("https://example.org/denied")
+            self.assertIsNone(page)
+            self.assertEqual(report.status, "restricted")
+            self.assertEqual(calls, ["/robots.txt", "/story", "/denied"])
+
     async def test_crawler_fetches_caches_and_validates_redirects(self):
         calls = []
 

@@ -133,6 +133,15 @@ class RequestBudgets:
         self._chat = RollingWindowBudget(chat_limit, window_seconds)
         self._global = RollingWindowBudget(global_limit, window_seconds)
 
+    @property
+    def limits(self):
+        return {"user": self._user.limit, "chat": self._chat.limit, "global": self._global.limit}
+
+    def set_limit(self, scope, limit):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Invalid request limit.")
+        {"user": self._user, "chat": self._chat, "global": self._global}[scope].limit = limit
+
     def allow(self, *, user_id=None, chat_id=None, now=None):
         if now is None:
             now = time.monotonic()

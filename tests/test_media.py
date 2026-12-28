@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import random
 import unittest
 import wave
 from datetime import datetime, timezone
@@ -18,14 +19,16 @@ from telegram.error import TimedOut
 from handlers.chat import chat
 from handlers.guest import _generate_guest
 from services.addressing import ContextMedia
-from services.budget import check_input_budget
+from services.budget import RequestBudgets, check_input_budget
+from services.control import Control
 from services.media import MediaError, prepare
 from services.model import ModelClients, create_client, generate_answer
 from config.settings import OPENROUTER_VIDEO_MODELS
 from services.crawler import WebCrawler
 from services.routing import Decision, decide
+from services.songs import SongError, Songs, song_request
 from services.search import SearchOutcome, SearchResult
-from services.speech import ORPHEUS, WHISPER, _chunks, speak, spoken_answer, voice_request
+from services.speech import ORPHEUS, WHISPER, _chunks, recording_turn, speak, spoken_answer, voice_request
 
 
 def _wav():
@@ -74,6 +77,178 @@ def _choice(intent, delivery="text", focus=""):
 
 
 class MediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_recording_state_is_scoped_and_expires(self):
+        data, msg = {}, _message()
+        def turn(text, speaker=12, topic=1, **kwargs):
+            return recording_turn(data, (10, topic), speaker, msg, text, **kwargs)
+        self.assertEqual(turn("record a vn for me")[0], "direct")
+        self.assertIsNone(turn("other", topic=2))
+        self.assertIsNone(turn("other", speaker=13))
+        self.assertEqual(turn("Good morning"), ("reading", "Good morning"))
+        self.assertIsNone(turn("next sentence"))
+        turn("record a vn for me")
+        self.assertIsNone(turn("what is a neutron?"))
+        self.assertIsNone(turn("next sentence"))
+        with patch("services.speech.time.monotonic", return_value=500):
+            turn("record a vn for me")
+            last = {"at": 475, "speaker": 12, "assistant": {"content": "The last answer."}}
+            self.assertEqual(turn("turn your last answer into a vn", previous=last), ("reading", "The last answer."))
+            turn("record a vn for me")
+        with patch("services.speech.time.monotonic", return_value=621):
+            self.assertIsNone(turn("next sentence"))
+
+    async def test_stream_counts_final_usage_once_and_handles_unsupported_options(self):
+        usage = Control(None, 99, 1, RequestBudgets())
+        def handle(req):
+            body = json.loads(req.content)
+            if "stream_options" in body and len(self.calls) > 1:
+                return httpx.Response(422, json={"error": {"message": "unsupported stream_options"}})
+            chunk = {"id": "x", "model": "test", "created": 1, "object": "chat.completion.chunk",
+                     "choices": [], "usage": {"prompt_tokens": 27, "completion_tokens": 8, "total_tokens": 35}}
+            response = _stream("Just fine.")
+            if len(self.calls) == 1:
+                data = response.text.replace("data: [DONE]", "data: " + json.dumps(chunk) + "\n\ndata: [DONE]")
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=data)
+            return response
+        clients = self.clients(handle, "munito", backup=False)
+        clients.usage = usage
+        for _ in range(2):
+            self.assertEqual(await generate_answer([{"role": "user", "content": "Hi"}], clients), "Just fine.")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(list(usage.usage.values()), [(2, 1, 27, 8, 35)])
+
+    async def test_voice_scripts_bypass_chat_and_preserve_replies(self):
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        script = "GTS was the race class, not a trim. The street car is just the SX turbo."
+        first = _message(text="record a vn for me")
+        update, context = self.conversation(first, clients)
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.generate_answer", AsyncMock()) as generate,
+              patch("services.media.decide", AsyncMock()) as classify):
+            await chat(update, context)
+            self.assertIn("words", first.reply_text.await_args.args[0])
+            for msg in (_message(text=script),
+                        _message(text="say this: " + script),
+                        _message(text="record a VN saying " + script),
+                        _message(text="nga i told ya to record a voice note", reply_to_message=_message(text=script)),
+                        _message(text="gimme a voice note saying this", reply_to_message=_message(text=script)),
+                        _message(text="send this as a vn", reply_to_message=_message(text="other"),
+                                 quote=NS(text=script))):
+                update.message = update.effective_message = msg
+                await chat(update, context)
+                msg.reply_voice.assert_awaited_once()
+                self.assertEqual(json.loads(self.calls[-1].content)["input"], script)
+            generate.assert_not_awaited()
+            classify.assert_not_awaited()
+        self.assertEqual(len(self.calls), 6)
+        with self.assertRaises(MediaError):
+            await prepare(_message(reply_to_message=_message(text=script, has_protected_content=True)),
+                          "gimme a voice note saying this", None, clients)
+
+    async def test_music_recognition_sends_only_a_fingerprint_and_caches_match(self):
+        out = io.BytesIO()
+        with av.open(out, "w", format="mp4") as target:
+            video = target.add_stream("mpeg4", rate=1)
+            video.width = video.height = 64
+            stream = target.add_stream("aac", rate=16000)
+            stream.layout = "mono"
+            for i in range(11):
+                frame = av.VideoFrame.from_image(Image.new("RGB", (64, 64), (i, 0, 0)))
+                for packet in video.encode(frame):
+                    target.mux(packet)
+            for packet in video.encode():
+                target.mux(packet)
+            for i in range(175):
+                frame = av.AudioFrame(format="s16", layout="mono", samples=1024)
+                frame.sample_rate = 16000
+                frame.planes[0].update(b"\x00\x08\x00\xf8" * 512)
+                for packet in stream.encode(frame):
+                    target.mux(packet)
+            for packet in stream.encode():
+                target.mux(packet)
+        data = out.getvalue()
+        def identify(req):
+            self.calls.append(req)
+            self.assertEqual(req.url.host, "amp.shazam.com")
+            self.assertEqual(req.method, "POST")
+            self.assertNotIn("authorization", req.headers)
+            body = json.loads(req.content)
+            self.assertTrue(body["signature"]["uri"].startswith("data:audio/vnd.shazam.sig;base64,"))
+            self.assertNotIn("file", body)
+            self.assertNotIn("api_token", body)
+            self.assertLess(len(req.content), 64000)
+            return httpx.Response(200, json={"matches": [{"id": "abc"}], "track": {
+                "title": "A & B", "subtitle": "<artist>"}})
+        control = Control(None, 99, 1, RequestBudgets())
+        songs = Songs(control)
+        await songs.http.aclose()
+        songs.http = httpx.AsyncClient(transport=httpx.MockTransport(identify))
+        self.addAsyncCleanup(songs.close)
+        bot = _bot(data)
+        clip = _message(video=self.file)
+        for message, text in ((clip, "what's this song"), (_message(reply_to_message=clip), "song name?")):
+            result = await prepare(message, text, bot, None, songs=songs)
+            self.assertEqual(result.formatted, "<p><b>A &amp; B</b><br>&lt;artist&gt;</p>")
+            self.assertIsNone(result.video)
+        with self.assertRaisesRegex(MediaError, "no audio"):
+            await prepare(clip, "name the track", _bot(_video()), None, songs=songs)
+        with self.assertRaisesRegex(MediaError, "protected"):
+            await prepare(_message(video=self.file, has_protected_content=True), "song name?", bot, None, songs=songs)
+        with self.assertRaisesRegex(MediaError, "temporarily unavailable"):
+            await prepare(clip, "what song is this?", bot, None)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(control.usage["Shazam", "song", "identify"], (1, 0, 0, 0, 0))
+        self.assertEqual(control.totals["songs matched"], 2)
+        message = _message(video=self.file, caption="what's this song?")
+        update, context = self.conversation(message, None)
+        context.bot = bot
+        context.application.bot_data["songs"] = songs
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.send_answer", AsyncMock()) as send,
+              patch("handlers.guest.answer_guest_query", AsyncMock()) as guest,
+              patch("services.media.decide", AsyncMock()) as decide_intent):
+            await chat(update, context)
+            send.assert_awaited_once_with(message, result.formatted, bot)
+            update.guest_message = message
+            await _generate_guest(update, context, message.caption, None, None)
+            guest.assert_awaited_once_with(update, context, result.formatted)
+            decide_intent.assert_not_awaited()
+        self.assertEqual(len(self.calls), 1)
+        for text in ("what song would fit this", "don't identify the song", "transcribe the lyrics",
+                     "what's this song about?", "explain the video"):
+            self.assertFalse(song_request(text), text)
+
+    async def test_recognition_second_window_only_after_miss_and_rate_limit(self):
+        out = io.BytesIO()
+        with wave.open(out, "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", ""))
+            f.writeframes(random.Random(13).randbytes(24 * 16000 * 2))
+        data = out.getvalue()
+        responses = iter([
+            httpx.Response(200, json={"matches": []}),
+            httpx.Response(200, json={"matches": [{}], "track": {"title": "Match", "subtitle": "Artist"}}),
+            httpx.Response(200, json={"unexpected": True}),
+            httpx.Response(429, headers={"Retry-After": "10"}),
+        ])
+        def identify(req):
+            self.calls.append(json.loads(req.content)["signature"]["uri"])
+            return next(responses)
+        songs = Songs()
+        await songs.http.aclose()
+        songs.http = httpx.AsyncClient(transport=httpx.MockTransport(identify))
+        self.addAsyncCleanup(songs.close)
+        self.assertIn("Match", await songs.identify(data, "wav"))
+        self.assertIn("Match", await songs.identify(data, "wav"))
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(*self.calls)
+        data = data[:-2] + b"\x00\x00"
+        with self.assertRaisesRegex(SongError, "unavailable"):
+            await songs.identify(data, "wav")
+        for _ in range(2):
+            with self.assertRaisesRegex(SongError, "busy"):
+                await songs.identify(data, "wav")
+        self.assertEqual(len(self.calls), 4)
+
     def conversation(self, message, clients):
         update = NS(effective_message=message, message=message, guest_message=None,
                     effective_chat=NS(type="private", id=10), effective_user=NS(id=7, username=None, full_name="Sam"))

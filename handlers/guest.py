@@ -48,6 +48,7 @@ from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.media import MediaError, attachment, media_slot, route_turn
+from services.control import count, count_input
 from services.search import WEB_SEARCH_TOOL, WebLookup
 from services.slang import add_slang_hint
 from services.user import user_message
@@ -567,6 +568,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
 
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
+    count_input(context, guest)
     media = request_image(guest)
     typed = latest_request_text(guest_request_text(guest), getattr(context.bot, "username", None))
     intent_text = "" if typed == "(The latest message only mentions the bot.)" else typed
@@ -578,6 +580,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     try:
         decision, prepared = await route_turn(
             guest, intent_text, context.bot, context.application.bot_data.get("model_client"), guest=True, images=media,
+            songs=context.application.bot_data.get("songs"),
             crawler=getattr(search_client, "crawler", None),
         )
     except MediaError as error:
@@ -589,6 +592,14 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         return
     # A timed out delivery may already have been accepted by Telegram. Keep
     # this outside generation error handling so it never sends a second answer.
+    if prepared and prepared.formatted:
+        if edit_stream is not None:
+            await edit_stream.finish(prepared.formatted)
+            await edit_task
+        else:
+            await answer_guest_query(update, context, prepared.formatted)
+        count(context, "text out")
+        return
     if prepared and prepared.direct:
         plain = _bounded_plain(prepared.direct)
         if edit_stream is not None:
@@ -596,6 +607,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await edit_task
         else:
             await answer_guest_query(update, context, plain, plain=True)
+        count(context, "text out")
         return
     try:
         if prepared:
@@ -622,8 +634,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             {
                 "role": "system",
                 "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
-                    request_text,
-                    "private",
+                    intent_text,
+                    "guest",
                     search_intent=getattr(search_request, "intent", None) if search_request is not None else None,
                 ),
             },
@@ -681,6 +693,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await edit_task
         else:
             await answer_guest_query(update, context, answer)
+        count(context, "text out")
     except Exception as error:
         logger.error(
             "Telegram guest answer delivery failed "

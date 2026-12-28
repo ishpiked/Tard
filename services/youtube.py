@@ -16,7 +16,7 @@ from telegram.error import TelegramError
 
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.conversation import rich_message
-from services.intent import lookup_declined
+from services.intent import local_task, lookup_declined
 from services.search import SearchProgress
 
 
@@ -166,13 +166,17 @@ async def _uploaded_captions(bot, document):
 
 def video_lookup(message, request, on_event=None, *, bot=None):
     """Only an explicit current task can use a link supplied in a reply."""
+    if local_task(request) or getattr(message, "has_protected_content", False):
+        return None
     text = _URL.sub(" ", request).strip()
-    target = (getattr(message, "quote", None) or getattr(message, "reply_to_message", None)
-              or getattr(message, "external_reply", None))
+    parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+    target = getattr(message, "quote", None) or parent
     use_target = _CAPTIONS.search(text) or _SUMMARY.search(text) or _ABOUT_VIDEO.search(text)
     links = list(_links(message))
     document = subtitle_file(message)
-    if not links and use_target:
+    if (not links and use_target and not getattr(parent, "has_protected_content", False)
+            and (target is not parent or not getattr(getattr(parent, "from_user", None), "is_bot", False)
+                 or _CAPTIONS.search(text) or re.search(r"\b(?:youtube|video|clip|shorts?)\b", text, re.I))):
         document = document or subtitle_file(target)
         links = list(_links(target))
     if document and bot is not None:

@@ -52,6 +52,7 @@ def _clear_in_memory_context(context, chat_id):
             pending_images.pop(key, None)
             pending[1].cancel()
     data.pop("group_event_replies", None)
+    data.pop("recordings", None)
     data.pop("group_activity_at", None)
 
 

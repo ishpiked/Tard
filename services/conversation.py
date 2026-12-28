@@ -236,19 +236,29 @@ def strip_bot_triggers(text, bot_username=None, aliases=BOT_ALIASES):
         re.IGNORECASE,
     )
     cleaned_lines = []
+    fence = None
     for line in text.splitlines():
-        if not line.strip():
-            if cleaned_lines and cleaned_lines[-1] != "":
-                cleaned_lines.append("")
+        # Preserve the literal body, including blank lines and indentation.
+        if fence:
+            cleaned_lines.append(line)
+            if line.strip() == fence:
+                fence = None
             continue
-        updated = pattern.sub("", line)
-        updated = re.sub(r"^[ \t]*[,:;]+[ \t]*", "", updated)
-        updated = re.sub(r"[ \t]+([,.;:!?])", r"\1", updated)
-        updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
-        if updated:
-            cleaned_lines.append(updated)
-    while cleaned_lines and cleaned_lines[-1] == "":
-        cleaned_lines.pop()
+        if pattern.search(line):
+            parts = re.split(r"(\x60[^\x60]*\x60)", line)
+            for i in range(0, len(parts), 2):
+                if pattern.search(parts[i]):
+                    prose = pattern.sub("", parts[i])
+                    prose = re.sub(r"[ \t]+([,.;:!?])", r"\1", prose)
+                    parts[i] = re.sub(r"[ \t]{2,}", " ", prose)
+            updated = "".join(parts)
+            if updated != line:
+                line = re.sub(r"^[ \t]*[,:;]+[ \t]*", "", updated).strip()
+                if not line:
+                    continue
+        if opening := re.match(r"^\s*(\x60{3,}|~{3,})", line):
+            fence = opening[1]
+        cleaned_lines.append(line)
     return "\n".join(cleaned_lines).strip()
 
 
@@ -473,6 +483,10 @@ def reset_conversation(context, update):
     versions = context.chat_data.setdefault("conversation_versions", {})
     versions[key] = versions.get(key, 0) + 1
     histories.pop(key, None)
+    pending_scripts = context.chat_data.get("recordings", {})
+    for recording in tuple(pending_scripts):
+        if recording[0] == key:
+            del pending_scripts[recording]
     clear_discussion(context.chat_data, key)
     if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
         message_id = getattr(update.effective_message, "message_id", None)

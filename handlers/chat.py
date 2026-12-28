@@ -47,7 +47,8 @@ from services.messaging import (
     unregister_rich_draft,
 )
 from services.model import generate_answer, log_generation_error
-from services.media import MediaError, attachment, media_slot, route_turn
+from services.media import MediaError, Prepared, attachment, media_slot, route_turn
+from services.control import count, count_input
 from services.profile import (
     PROFILE_PHOTO_TOOL,
     execute_profile_photo_tool,
@@ -58,7 +59,7 @@ from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup
 from services.slang import add_slang_hint
-from services.speech import deliver_voice, direct_voice, spoken_answer, voice_request, voice_sources
+from services.speech import deliver_voice, direct_voice, recording_turn, spoken_answer, voice_request, voice_sources
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -197,6 +198,9 @@ async def chat(
 
     own_claim = None if _queued else claim
     try:
+        control = context.application.bot_data.get("control")
+        if control and control.blocked(update):
+            return
         current_text = (update.effective_message.text or update.effective_message.caption
                         or message_text(update.effective_message))
         if not current_text.strip() and subtitle_file(update.effective_message):
@@ -212,6 +216,7 @@ async def chat(
         ):
             await update.effective_message.reply_text(BUDGET_EXCEEDED_MESSAGE)
             return
+        count_input(context, update.effective_message)
         lock = conversation_lock(context, update, per_user=True)
         async with lock, media_slot(context, update.effective_message):
             message = update.effective_message
@@ -239,20 +244,36 @@ async def chat(
                 intent_text = "" if request == "(The latest message only mentions the bot.)" else request
                 prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
                 scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
-                decision, prepared = await route_turn(
-                    message, intent_text, context.bot, context.application.bot_data.get("model_client"),
-                    images=media, prior_messages=scoped, group=group,
-                    crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
+                recording = recording_turn(
+                    context.chat_data, scope, speaker_key(update), message,
+                    intent_text, has_media=bool(media or attachment(message)),
+                    previous=prior[-1] if prior and not group else None,
                 )
+                if recording:
+                    decision, prepared = None, Prepared(**{recording[0]: recording[1]})
+                else:
+                    decision, prepared = await route_turn(
+                        message, intent_text, context.bot, context.application.bot_data.get("model_client"),
+                        images=media, prior_messages=scoped, group=group,
+                        songs=context.application.bot_data.get("songs"),
+                        crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
+                    )
                 if prepared:
+                    if prepared.formatted:
+                        await send_answer(message, prepared.formatted, context.bot)
+                        count(context, "text out")
+                        return
                     if prepared.reading:
                         spoken = spoken_answer(intent_text, prepared.reading, literal=True)
                         if spoken and await deliver_voice(message, context.application.bot_data.get("model_client"), spoken) is not None:
                             return
-                        prepared.direct = "I couldn't send a voice note. Here's the text.\n\n" + prepared.reading
+                        prepared.direct = ("Please split the text into parts of up to 1,000 characters."
+                                           if len(prepared.reading) > 1000 else
+                                           "I couldn't send a voice note. Here's the text.\n\n" + prepared.reading)
                     if prepared.direct:
                         if len(prepared.direct.encode("utf-16-le")) <= 8000:
                             await message.reply_text(prepared.direct, parse_mode=None, disable_web_page_preview=True)
+                            count(context, "text out")
                         else:
                             await message.reply_document(document=prepared.direct.encode("utf-8"),
                                                          filename="extraction.md", write_timeout=20)
@@ -573,6 +594,7 @@ async def chat(
                 if delivered is None:
                     notice = "I couldn't send that as audio.\n\n" if wants_voice and direct_voice(intent_text) else ""
                     delivered = await send_answer(update.message, notice + answer, context.bot)
+                    count(context, "text out")
                 answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()
                 logger.info(
                     "Telegram answer delivery (duration_ms=%.1f).",

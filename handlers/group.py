@@ -11,7 +11,9 @@ from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
 from services.budget import InputBudgetExceeded
+from services.control import count
 from services.conversation import history_cutoff, topic_id
+from services.events import is_member
 from services.formatting import format_answer
 from services.intent import GROUP_ARRIVAL, MEMBER_ARRIVAL
 from services.group_memory import store_assistant_reply
@@ -30,11 +32,11 @@ def _is_group(chat):
     return getattr(chat, "type", None) in (ChatType.GROUP, ChatType.SUPERGROUP)
 
 
-def _is_member(member):
-    status = getattr(member, "status", None)
-    if status == "restricted":
-        return bool(getattr(member, "is_member", False))
-    return status in {"member", "administrator", "creator"}
+def _welcomes(data, chat_id=None):
+    control = data.get("control")
+    if control:
+        return control.welcomes and chat_id not in control.bans
+    return data.get("group_welcomes", True)
 
 
 def _identity(user):
@@ -129,6 +131,8 @@ async def _submit(context, payload, event_key, *, dedup_key=None):
 
 async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    if not _welcomes(bot_data):
+        return
     dedupe = bot_data.get("update_dedupe")
     update_id = getattr(update, "update_id", None)
     claim = dedupe.claim(("group_bot_added", update_id)) if dedupe is not None and update_id is not None else None
@@ -138,8 +142,7 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
         change = update.my_chat_member
         if change is None or not _is_group(change.chat):
             return
-        if (_is_member(change.old_chat_member)
-                or not _is_member(change.new_chat_member)):
+        if is_member(change.old_chat_member) or not is_member(change.new_chat_member):
             return
 
         bot_user = getattr(change.new_chat_member, "user", None)
@@ -180,6 +183,8 @@ async def bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    if not _welcomes(bot_data):
+        return
     dedupe = bot_data.get("update_dedupe")
     update_id = getattr(update, "update_id", None)
     claim = dedupe.claim(("group_member_status", update_id)) if dedupe is not None and update_id is not None else None
@@ -189,8 +194,7 @@ async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TY
         change = update.chat_member
         if change is None or not _is_group(change.chat):
             return
-        if (_is_member(change.old_chat_member)
-                or not _is_member(change.new_chat_member)):
+        if is_member(change.old_chat_member) or not is_member(change.new_chat_member):
             return
 
         member = _identity(getattr(change.new_chat_member, "user", None))
@@ -243,6 +247,8 @@ async def member_status_changed(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_data = getattr(getattr(context, "application", None), "bot_data", {}) or {}
+    if not _welcomes(bot_data):
+        return
     dedupe = bot_data.get("update_dedupe")
     update_id = getattr(update, "update_id", None)
     claim = dedupe.claim(("group_new_members", update_id)) if dedupe is not None and update_id is not None else None
@@ -317,6 +323,8 @@ async def generate_group_event_response(events, context):
     if not events:
         return
     event = events[0]
+    if not _welcomes(context.application.bot_data, event["chat_id"]):
+        return
     intent = event["intent"]
     members_by_id = {}
     for item in events:
@@ -452,6 +460,8 @@ async def generate_group_event_response(events, context):
         )
 
     try:
+        if not _welcomes(context.application.bot_data, event["chat_id"]):
+            return
         delivered = await send_answer(
             source_message,
             answer,
@@ -459,6 +469,7 @@ async def generate_group_event_response(events, context):
             reply_to_original=event.get("source_message") is not None,
             native_mentions=(native_mentions if intent == MEMBER_ARRIVAL else None),
         )
+        count(context, "text out")
         if epoch != _discussion_epoch(context):
             return
         remembered = _remember_event_reply(

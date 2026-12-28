@@ -11,6 +11,13 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 
+def is_member(member):
+    status = getattr(member, "status", None)
+    if status == "restricted":
+        return bool(getattr(member, "is_member", False))
+    return status in {"member", "administrator", "creator"}
+
+
 @dataclass
 class _QueuedEvent:
     key: tuple

@@ -3,13 +3,14 @@ import asyncio
 import io
 import re
 import logging
+import time
 from itertools import chain
 
 import av
 import openai
 
 from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
-from services.intent import acknowledgement
+from services.intent import acknowledgement, local_task, mask_quotes
 from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,27 @@ _READ = re.compile(
     r"(?:\s+please)?[?.!:,\s]*(.*)$", re.I | re.S,
 )
 _NOTE = r"(?:v\.?n\.?|voice\s*note|(?:voice|audio) (?:reply|message|note))"
+_PREFIX = r"(?:(?:please|pls|plz|hey|yo|bro|can (?:you|u)|could you|would you)[,\s]+)*"
+_RECORD = rf"(?:send|give|gimme|drop|make|record)(?: me)? (?:an? |one |your )?{_NOTE}(?: for me)?"
+_TARGET = r"(?:it|this|that|the above|your (?:last |previous )?(?:answer|reply|message))"
+_SCRIPT = re.compile(
+    rf"^{_PREFIX}(?:(?:say|speak|read) (?:this|that|it)\s*[:：]\s*|"
+    rf"{_RECORD}(?:\s*[:：]\s*|\s+(?:saying|that says|reading|of)\s*[:：]?\s+))(.+)$", re.I | re.S,
+)
+_REFERENCE = re.compile(
+    rf"^{_PREFIX}(?:(?:send|record|make|read|give|say|speak)(?: me)? {_TARGET} "
+    rf"(?:as|in|into|via) (?:an? )?(?:{_NOTE}|audio|voice)|"
+    rf"(?:turn|convert) {_TARGET} (?:in)?to (?:an? )?{_NOTE}|"
+    rf"(?:[\w']+[, ]+){{0,3}}i (?:already )?(?:(?:told|asked) (?:you|ya|u) to |said[, ]+){_RECORD}|"
+    rf"(?:read|say|speak) (?:it|this|that) (?:in|with) your voice|"
+    rf"(?:this|it|that|the above) (?:as|in) (?:an? )?{_NOTE}|"
+    rf"{_RECORD} (?:for|with) {_TARGET})(?: please| pls| bro)?[.!?]*$", re.I,
+)
+_WAIT = re.compile(rf"^{_PREFIX}(?:record(?: me)? (?:an? )?{_NOTE}(?: for me)?|"
+                   rf"{_RECORD} for me)(?: please| pls)?[.!?]*$", re.I)
 _DIRECT = re.compile(
     rf"(?:(?:please|pls|plz|hey|yo|bro|can you|could you|would you)[,\s]+)*"
-    rf"(?:(?:send|give|drop|make|record)(?: me)? (?:an? |one |your )?{_NOTE}|"
+    rf"(?:{_RECORD}|"
     rf"(?:reply|respond|answer)(?: to me)? (?:in|with|by|as|via) (?:an? )?(?:{_NOTE}|voice|audio)|"
     rf"(?:(?:a |one )?{_NOTE} (?:please|pls|plz))|voice\s*note|"
     rf"(?:say|tell me) (?:something|anything) (?:in|as) (?:an? )?{_NOTE}|"
@@ -35,7 +54,7 @@ _DIRECT = re.compile(
 _REQUEST = re.compile(
     r"\b(?:(?:reply|answer|respond|say (?:it|this))\s+(?:to me\s+)?(?:in|with|by|as|via)\s+"
     rf"(?:an? |your )?(?:{_NOTE}|voice|audio)|"
-    rf"(?:send|give|make|drop|record)(?: me)? (?:a |an )?{_NOTE}|"
+    rf"{_RECORD}|(?:in|as|via) (?:an? )?{_NOTE}(?=(?: please| pls| bro)?[!?., ]*$)|"
     r"(?:i (?:prefer|want)|please use) (?:a |an )?(?:voice|audio)(?: replies| reply)?|"
     r"(?:voice|audio) reply(?: please)?)\b", re.I,
 )
@@ -48,18 +67,69 @@ _FAILURE = re.compile(r"\b(?:couldn['’]?t (?:verify|read|run|find|access|check
                       r"search failed|unavailable right now|no response received)\b", re.I)
 
 
+def _text_only(text):
+    return bool(_TEXT.search(text) or local_task(text) or re.search(
+        r"\x60|(?m:^\s*>)|"
+        r"\b(?:explain how to|how (?:can|do|did|should) (?:I|we|you)|what(?: is|['’]s) (?:a|an)|how to|"
+        r"can't|cannot|don't|do not)\s+(?:\w+ ){0,5}(?:audio|voice|vn|aloud|out loud)\b", text, re.I,
+    ))
+
+
 def reading_request(text, decision=None):
     """Return None for conversation or the literal text to read (possibly a reply)."""
-    if _TEXT.search(text) or re.search(r"\x60|(?m:^\s*>)", text):
+    match = _SCRIPT.fullmatch(text.strip())
+    if match:
+        script = match[1].strip()
+        if re.fullmatch(r"(?:this|it|that|the above|your (?:last )?(?:reply|answer))[.!?]*", script, re.I):
+            return ""
+        return script.strip('"“”')
+    if _text_only(text):
         return None
+    if _REFERENCE.fullmatch(text.strip()) or _WAIT.fullmatch(text.strip()):
+        return ""
     match = _READ.fullmatch(text.strip())
     if match:
         return match[1].strip().strip('"“”')
     quoted = re.fullmatch(r'(?:please )?(?:read|say) ["“](.+)["”] (?:out loud|aloud)[.!?]*', text, re.I | re.S)
     if quoted:
         return quoted[1]
-    if getattr(decision, "intent", "") == "read" and decision.focus in text:
+    if (getattr(decision, "intent", "") == "read" and decision.delivery == "voice"
+            and decision.focus in text and not re.search(
+                r"\b(?:said|asked|means?|example|whether|if|what does)\b", mask_quotes(text), re.I)):
         return decision.focus
+    return None
+
+
+def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None):
+    """A pending recording consumes only the next eligible turn from this speaker."""
+    now = time.monotonic()
+    pending = data.setdefault("recordings", {})
+    for key, deadline in tuple(pending.items()):
+        if deadline < now:
+            del pending[key]
+    key = (scope, speaker)
+    waiting = pending.pop(key, None)
+    if (not speaker or has_media or not text or getattr(message, "forward_origin", None)
+            or getattr(message, "has_protected_content", False) or getattr(message, "edit_date", None)):
+        return None
+    reading = reading_request(text)
+    if (not getattr(message, "reply_to_message", None) and not getattr(message, "external_reply", None)
+            and not getattr(message, "quote", None) and reading == ""):
+        if (previous and previous.get("speaker") == speaker and previous.get("at") is not None
+                and 0 <= now - previous["at"] < 120 and not _WAIT.fullmatch(text.strip())
+                and re.search(r"\b(?:that|it|your (?:last |previous )?(?:reply|answer|message)|"
+                              r"i (?:already )?(?:told|asked))\b", text, re.I)):
+            return ("reading", previous["assistant"]["content"])
+        if len(pending) >= 128:
+            pending.pop(next(iter(pending)))
+        pending[key] = now + 120
+        return ("direct", "Send me the words you want me to record. You can also reply to a message with “read this aloud”.")
+    if waiting and reading is None:
+        if re.fullmatch(r"(?:cancel|stop|never ?mind|nvm|forget it)[.!]?", text, re.I):
+            return ("direct", "Recording cancelled.")
+        if not (text.endswith("?") or text.startswith("/") or _text_only(text) or _REQUEST.search(text)
+                or re.match(r"(?i)^(?:search|look up|what|who|when|where|why|how|can you|tell me|instead)\b", text)):
+            return ("reading", text)
     return None
 
 
@@ -69,16 +139,12 @@ def direct_voice(text):
 
 
 def voice_request(text, *, incoming_voice=False, decision=None):
-    if direct_voice(text):
+    if direct_voice(text) or reading_request(text) is not None:
         return text, True
-    if _TEXT.search(text) or re.search(
-            r"\b(?:explain how to|how (?:can|do|did|should) (?:I|we|you)|what(?: is|['’]s) (?:a|an)|how to|can't|cannot|don't|do not)"
-            r"\s+(?:\w+ ){0,5}(?:audio|voice|vn)\b", text, re.I):
-        return text, False
-    if re.search(r"\x60|(?m:^\s*>)", text):
+    if _text_only(text):
         return text, False
     delivery = getattr(decision, "delivery", "")
-    masked = re.sub(r'''["“][^"”\n]*["”]|(?<!\w)['‘][^'’\n]*['’](?!\w)''', lambda m: " " * len(m[0]), text)
+    masked = mask_quotes(text)
     match = _REQUEST.search(masked)
     if not match and masked != text and _REQUEST.search(text):
         return text, False
@@ -87,6 +153,8 @@ def voice_request(text, *, incoming_voice=False, decision=None):
         return text, False
     if (delivery == "text" and getattr(decision, "intent", "") == "chat"
             and not (incoming_voice and VOICE_REPLY_MODE == "voice_notes")
+            and not (match and re.fullmatch(r"(?: please| pls| bro)?[!?., ]*", masked[match.end():], re.I)
+                     and re.search(r"^(?:tell|explain|answer|say|give|why|who|what|when|where)\b", masked, re.I))
             and not (match and re.fullmatch(r"(?:(?:please|can you|could you|hey|yo|pls)[,\s]+)*",
                                             masked[:match.start()], re.I))):
         return text, False
@@ -99,7 +167,7 @@ def voice_request(text, *, incoming_voice=False, decision=None):
 
 
 def spoken_answer(request, answer, *, failed=False, literal=False):
-    if failed or not answer or answer == BUDGET_LIMIT_MESSAGE or _FAILURE.search(answer):
+    if failed or not answer or (not literal and (answer == BUDGET_LIMIT_MESSAGE or _FAILURE.search(answer))):
         return ""
     text = answer.strip()
     if not literal and (len(text) > 580 or len(text.splitlines()) > 4
@@ -168,8 +236,12 @@ async def transcribe(clients, data, extension, *, full=False):
             )
         try:
             result = await clients.request("groq", model, recognize, 30)
+            if getattr(clients, "usage", None):
+                clients.usage.api("groq", model, "transcribe", getattr(result, "usage", None))
             text = getattr(result, "text", None)
             if isinstance(text, str) and text.strip():
+                if getattr(clients, "usage", None):
+                    clients.usage.totals["transcripts"] += 1
                 return text.strip()
         except (openai.APIError, asyncio.TimeoutError, ProviderUnavailable) as exc:
             if getattr(exc, "status_code", None) in (400, 401, 402, 403, 413, 415, 422):
@@ -234,4 +306,9 @@ async def speak(clients, text):
             )
             return response.content
         clips.append(await clients.request("groq", ORPHEUS, synthesize, 20))
-    return await asyncio.to_thread(_opus, clips)
+        if getattr(clients, "usage", None):
+            clients.usage.api("groq", ORPHEUS, "speech")
+    voice = await asyncio.to_thread(_opus, clips)
+    if getattr(clients, "usage", None):
+        clients.usage.totals["voice notes"] += 1
+    return voice

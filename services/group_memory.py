@@ -596,6 +596,15 @@ class GroupMemoryStore:
         if by_ref:
             where.append("participant_ref(m.chat_id, m.sender_id, m.sender_chat_id)=?")
             params.append(speaker)
+        elif speaker.startswith("@"):
+            # Resolve the latest exact handle in this topic. Display names are
+            # neither unique nor proof that an account owns a handle.
+            where.append(
+                "(COALESCE(m.sender_id,0), COALESCE(m.sender_chat_id,0)) IN ("
+                "SELECT COALESCE(m.sender_id,0), COALESCE(m.sender_chat_id,0) FROM group_messages m "
+                f"WHERE {base} AND lower(m.username)=? ORDER BY m.timestamp DESC, m.id DESC LIMIT 1)"
+            )
+            params.extend((*base_params, speaker[1:].casefold()))
         elif speaker:
             exact = speaker.lstrip("@").casefold()
             where.append("(lower(m.display_name)=? OR lower(m.username)=?)")
@@ -806,10 +815,20 @@ _RECALL = re.compile(
 )
 
 
+_HANDLE = re.compile(r"(?<![\w./])@[a-zA-Z0-9_]{3,32}\b")
+
+
 def recall_request(text, chat_id, user_id, sender_chat_id=None):
     """Recognize local recall before considering any outbound search."""
     match = _RECALL.search(text)
     if not match:
+        handle = _HANDLE.search(text)
+        if (handle and not re.search(r"https?://|\x60|(?m:^\s*>)", text, re.I)
+                and not re.search(r"\b(?:tell|ask|explain to|show|teach|thank|greet|send to)\s*$",
+                                  text[:handle.start()], re.I)):
+            terms = [word for word in _WORDS.findall(text[handle.end():].casefold())
+                     if word not in _FILLER and word not in {"here", "group", "chat", "please"}]
+            return {"mode": "search", "speaker": handle[0].lower(), "query": " ".join(terms[:8]), "limit": 6}
         return None
     target = (match["speaker"] or "").lower()
     speaker = ""
@@ -1023,11 +1042,15 @@ def recent_discussion(data, scope, before_id, *, exclude=(), request="", speaker
     query = set(sorted(_terms(request), key=lambda word: (-len(word), word))[:12])
     scores = _rank_discussion(rows, query, speaker, parent_id)
     recall = _RECALL.search(request)
-    if recall and recall["speaker"]:
-        target = recall["speaker"].casefold()
+    handle = _HANDLE.search(request)
+    target = (recall["speaker"] if recall and recall["speaker"] else handle[0] if handle else "").casefold()
+    if target:
+        ref = speaker if target == "i" else next(
+            (row["participant_ref"] for row in reversed(rows)
+             if target.startswith("@") and (row.get("username") or "").casefold() == target[1:]), None,
+        )
         for row in rows:
-            if ((target == "i" and row["participant_ref"] == speaker)
-                    or (target.startswith("@") and (row.get("username") or "").casefold() == target[1:])):
+            if ref and row["participant_ref"] == ref:
                 scores[row["message_id"]] += 32
     selected = {}
     for row in sorted(rows, key=lambda row: (scores[row["message_id"]], row["message_id"]), reverse=True):

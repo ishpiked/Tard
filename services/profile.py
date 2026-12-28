@@ -7,7 +7,7 @@ from telegram.error import TelegramError
 
 from config.settings import MAX_PROFILE_PHOTO_BYTES
 from services.images import ImageUnavailable, image_part, photo_sizes
-from services.intent import conversation_cue
+from services.intent import conversation_cue, mask_quotes
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +63,12 @@ PROFILE_PHOTO_TOOL = {
 
 
 def profile_photo_requested(text):
-    if not isinstance(text, str) or conversation_cue(text) == "editing" or re.search(
-        r"\b(?:how (?:can|do) i (?:change|set|remove|hide)|(?:don't|do not|never) (?:access|use|read|check|look))\b",
+    if not isinstance(text, str) or conversation_cue(text) == "editing":
+        return False
+    text = mask_quotes(text)
+    if re.search(
+        r"\b(?:how (?:to|(?:can|do) i) (?:change|set|remove|hide|upload|edit)|"
+        r"(?:don['’]?t|do not|never|without) (?:access|us(?:e|ing)|read|check|look|open|fetch|rat(?:e|ing)|review|analy[sz])\w*)\b",
         text, re.I,
     ):
         return False
@@ -89,11 +93,12 @@ async def relevant_bio(update, context, request):
     if (update.guest_message is not None or getattr(chat, "type", None) != "private"
             or user is None or chat.id != user.id or not hasattr(context.bot, "get_chat")):
         return None
+    request = mask_quotes(request)
     if not re.search(
         r"\b(?:my (?:telegram )?(?:bio|profile(?! (?:photo|picture|image|avatar))|interests|background)|about me|"
         r"based on (?:me|what you know)|personalize (?:it|this)|tailor (?:it|this) to me)\b",
         request, re.I,
-    ) or re.search(r"\b(?:don't|do not|ignore|without|never)\b", request, re.I):
+    ) or re.search(r"\b(?:don['’]?t|do not|ignore|without|never)\b", request, re.I):
         return None
     try:
         details = await asyncio.wait_for(context.bot.get_chat(chat_id=chat.id), 1.5)

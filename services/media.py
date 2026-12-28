@@ -15,10 +15,12 @@ from services.budget import remaining_input_chars
 from services.conversation import message_text, selected_quote
 from services.images import ImageUnavailable, explicit_lookup, image_file, image_part, request_image
 from services.footage import inspect_video, NATIVE_SECONDS
+from services.intent import local_task
 from services.planner import is_offline_request
 from services.routing import Decision, decide
 from services.model import ProviderUnavailable
 from services.speech import SpeechError, reading_request, transcribe
+from services.songs import SongError, song_request
 
 logger = logging.getLogger(__name__)
 _LIMIT = 20 * 1024 * 1024
@@ -48,6 +50,7 @@ class Prepared:
     request: str = ""
     evidence: str = ""
     direct: str = ""
+    formatted: str = ""
     reading: str = ""
     image: dict | None = None
     spoken: bool = False
@@ -159,6 +162,8 @@ async def _ocr(clients, encoded, filename, mode):
                 await asyncio.sleep(2)
     if result.get("status") not in {None, "completed"}:
         raise MediaError("I couldn't read that document. Try a smaller PDF or a clear image.")
+    if getattr(clients, "usage", None):
+        clients.usage.api("munito", model, "ocr", result.get("usage"))
     pages = result.get("pages")
     if not isinstance(pages, list) or not pages:
         raise MediaError("The document service returned no pages.")
@@ -177,7 +182,8 @@ async def _ocr(clients, encoded, filename, mode):
 
 def _video_link(text):
     links = re.findall(r"https?://[^\s<>\x60]+", text or "", re.I)
-    if len(links) != 1 or re.search(r"(?m)^\s*>|\x60|~~~", text) or is_offline_request(text):
+    if (len(links) != 1 or re.search(r"(?m)^\s*>|\x60|~~~", text)
+            or is_offline_request(text) or local_task(text)):
         return ""
     url = links[0].rstrip(".,!?)\"'")
     try:
@@ -189,19 +195,22 @@ def _video_link(text):
     return ""
 
 
-async def route_turn(message, text, bot, clients, *, prior_messages=None, images=None, guest=False, group=False, crawler=None):
+async def route_turn(message, text, bot, clients, *, prior_messages=None, images=None, guest=False, group=False,
+                     crawler=None, songs=None):
     """Only the speaker's own voice note can become a new request."""
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     item = attachment(message) or attachment(parent)
+    reply = "selection" if getattr(message, "quote", None) else "message" if parent else ""
     media = "image" if images else item[0] if item else ""
     protected = getattr(message, "has_protected_content", False)
-    if protected or reading_request(text) is not None:
+    if protected or reading_request(text) is not None or (item and song_request(text)):
         decision = Decision()
     elif media and _EXTRACT.fullmatch(text.strip()):
         decision = Decision("extract", "text")
     else:
-        decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group)
-    prepared = await prepare(message, text, bot, clients, guest=guest, crawler=crawler, decision=decision, images=images)
+        decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group, reply=reply)
+    prepared = await prepare(message, text, bot, clients, guest=guest, crawler=crawler, decision=decision,
+                             images=images, songs=songs)
     if prepared and prepared.spoken:
         if getattr(message, "forward_origin", None) or getattr(message, "is_automatic_forward", False):
             return Decision(), Prepared(direct=prepared.request)
@@ -209,7 +218,7 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
         if literal is not None:
             decision = Decision("read", "voice", literal)
         else:
-            decision = await decide(clients, prepared.request, prior_messages=prior_messages, group=group)
+            decision = await decide(clients, prepared.request, prior_messages=prior_messages, group=group, reply=reply)
         if not guest:
             literal = reading_request(prepared.request, decision)
             if literal is not None:
@@ -221,10 +230,10 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
     return decision, prepared
 
 
-async def prepare(message, text, bot, clients, *, guest=False, crawler=None, decision=None, images=None):
+async def prepare(message, text, bot, clients, *, guest=False, crawler=None, decision=None, images=None, songs=None):
     try:
-        return await asyncio.wait_for(_prepare(message, text, bot, clients, guest, crawler, decision, images), 80)
-    except (ImageUnavailable, SpeechError) as error:
+        return await asyncio.wait_for(_prepare(message, text, bot, clients, guest, crawler, decision, images, songs), 80)
+    except (ImageUnavailable, SpeechError, SongError) as error:
         raise MediaError(str(error)) from None
     except MediaError:
         raise
@@ -233,15 +242,16 @@ async def prepare(message, text, bot, clients, *, guest=False, crawler=None, dec
         raise MediaError("I couldn't process that media right now. Please try again.") from None
 
 
-async def _prepare(message, text, bot, clients, guest, crawler, decision, images):
+async def _prepare(message, text, bot, clients, guest, crawler, decision, images, songs):
     args = text.strip()
     intent = getattr(decision, "intent", "")
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     target = message
     reading = reading_request(text, decision)
     link = _video_link(args) if not attachment(message) and not image_file(message) else ""
+    identify = song_request(args.replace(link, "").strip()) if link or attachment(message) or attachment(parent) else False
     if not link and not attachment(message) and not image_file(message) and parent and (
-        not args or _REFERENCE.search(args) or intent in {"analyze", "extract", "read"} or image_file(parent)
+        identify or not args or _REFERENCE.search(args) or intent in {"analyze", "extract", "read"} or image_file(parent)
     ):
         target = parent
     item = ("video", None) if link else attachment(target)
@@ -254,8 +264,8 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
             raise MediaError("I can't read protected content aloud.")
         if reading and not re.fullmatch(r"\[[^\]]+\]", reading):
             return Prepared(reading=reading)
-        if not item:
-            quoted = selected_quote(message) or message_text(parent)
+        quoted = selected_quote(message) or message_text(parent)
+        if not item or selected_quote(message) or (target is parent and quoted and not _EXTRACT.fullmatch(args)):
             if not quoted:
                 raise MediaError("Send me the text to read aloud or reply to it.")
             return Prepared(reading=(reading + " " + quoted).strip())
@@ -267,6 +277,9 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
     kind, file = item
     if getattr(target, "has_protected_content", False) or getattr(message, "has_protected_content", False):
         raise MediaError("I can't process protected media.")
+    identify = identify and kind in {"voice", "video", "audio"} and reading is None
+    if identify and songs is None:
+        raise MediaError("Song recognition is temporarily unavailable. Please try again later.")
     if link:
         args = args.replace(link, "").strip(" ,")
         direct = direct or bool(_EXTRACT.fullmatch(args))
@@ -316,6 +329,13 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
         if kind == "video" and not ext:
             mime = (getattr(file, "mime_type", "") or "").partition(";")[0].lower()
             ext = next((name for name, subtype in _VIDEO.items() if mime == "video/" + subtype), "")
+    if identify:
+        ext = ext or {"audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav",
+                      "audio/ogg": "ogg"}.get(getattr(file, "mime_type", None), "")
+        ext = ext or {"voice": "ogg", "video": "mp4"}.get(kind)
+        if kind == "video":
+            await asyncio.wait_for(asyncio.to_thread(inspect_video, data, _VIDEO.get(ext)), 6)
+        return Prepared(formatted=await songs.identify(data, ext))
     if kind == "video" and not direct and reading is None:
         mime = _VIDEO.get(ext or "mp4")
         if not mime:

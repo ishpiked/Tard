@@ -27,6 +27,7 @@ from services.group_memory import (
     message_record,
     participant_ref,
     recent_discussion,
+    recall_request,
     retrieve_group_memory_tool,
     store_assistant_reply,
 )
@@ -58,6 +59,21 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
             "ingested_at": now,
             **extra,
         }
+
+    async def test_handle_recall_uses_real_author_and_topic(self):
+        await self.store.set_enabled(-100, True, 7)
+        for record in (self.record(1, 10, "A", "I play chess", username="former"),
+                       self.record(2, 10, "A", "Hello", username="alice"),
+                       self.record(3, 11, "alice", "Impostor"),
+                       self.record(4, 12, "B", "Other topic", topic=1, username="alice")):
+            await self.store.store_message(record)
+        for text in ("who is @ALICE?", "tell me about @alice", "what are @alice's hobbies?"):
+            args = recall_request(text, -100, 11)
+            self.assertEqual(args["speaker"], "@alice")
+            result = await self.store.retrieve(-100, 0, args)
+            self.assertEqual({r["text"] for r in result["messages"]}, {"I play chess", "Hello"})
+        self.assertIsNone(recall_request("tell @alice about python", -100, 11))
+        self.assertIsNone(recall_request("look at hi@example.com", -100, 11))
 
     async def test_memory_is_opt_in_and_isolated_by_group_and_topic(self):
         self.assertFalse(await self.store.is_enabled(-100))

@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from config.settings import SEARCH_MAX_DIRECT_URLS
-from services.conversation import latest_request_text, rich_message
-from services.intent import lookup_declined, request_body
+from services.conversation import latest_request_text, rich_message, selected_quote
+from services.intent import local_task, lookup_declined, lookup_start, mask_quotes, request_body
 
 
 _URL_CANDIDATE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -307,6 +307,10 @@ def _looks_like_followup_detail(question: str) -> bool:
     text = (question or "").strip()
     if not text:
         return False
+    # A named subject is a new query even if the user replied to a briefing.
+    if re.search(r"\b(?:updates? (?:on|about)|latest on|tell me (?:more|everything) about|"
+                 r"more details? (?:on|about))\s+(?!(?:it|this|that|them|the (?:first|second|third))\b)\w", text, re.I):
+        return False
     if _LOCAL_EDIT_CUE.search(text) and not re.search(r"\b(?:more\s+details?|latest|updates?|verify|sources?|who\s+was|what\s+actually\s+happened|what\s+happened\s+after|full\s+story|dig\s+deeper|aur\s+bata)\b", text, re.I):
         return False
     if _FOLLOWUP_DETAIL_CUE.search(text):
@@ -331,27 +335,18 @@ def _build_followup_plan(
     has_media: bool = False,
 ):
     from services.research_memory import build_followup_queries, select_sources_for_quote, split_followup_topics
-    from services.search import SearchRequest
+    from services.search import SearchRequest, _PRIVATE
 
-    quote_obj = getattr(message, "quote", None)
-    quote = ""
-    if quote_obj is not None:
-        quote = (getattr(quote_obj, "text", None) or "").strip()
-        if not quote:
-            api_kwargs = getattr(quote_obj, "api_kwargs", None) or {}
-            rich = getattr(quote_obj, "rich_texts", None) or api_kwargs.get("rich_texts")
-            if rich:
-                from services.conversation import _rich_text
-                quote = (_rich_text(rich, separator="") or "").strip()
-    quote = " ".join(quote.split())[:800]
+    quote = " ".join(selected_quote(message).split())[:800]
 
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     has_parent = parent is not None
     followup = _looks_like_followup_detail(question)
-    if not followup:
+    if (not followup or has_media or getattr(parent, "has_protected_content", False)
+            or _PRIVATE.search(question) or _PRIVATE.search(quote)):
         return None
-    # Need an anchor: selected quote, stored research context, or a reply to bot with text context.
-    if not (quote or research_context is not None or has_parent):
+    # A reply alone is not evidence of a previous public search.
+    if not quote and research_context is None:
         return None
 
     subject = quote or _research_subject(research_context) or question
@@ -434,7 +429,7 @@ def plan_request(
     from services.search import SearchRequest, build_search_request
 
     raw = request_text or ""
-    # Extract links from message entities/rich content BEFORE stripping mentions.
+    # Keep the original message for Telegram's UTF-16 link offsets.
     cleaned = latest_request_text(raw, bot_username)
     question = "" if cleaned == "(The latest message only mentions the bot.)" else cleaned
     # Addressing has already been checked. Keep a leading salutation out of public
@@ -444,8 +439,19 @@ def plan_request(
         "", question, flags=re.I,
     )
 
+    purpose = getattr(decision, "intent", "")
     # Check explicit offline / do-not-open / code-only BEFORE URL extraction or routing.
     if is_offline_request(question):
+        # A clear reversal can authorize a new, self-contained lookup. Do not
+        # reuse URLs, reply metadata or history from the declined part.
+        start = lookup_start(mask_quotes(question))
+        if (start and purpose != "recall" and lookup_declined(question[:start])
+                and not is_offline_request(question[start:]) and not _OFFLINE_DIRECT_REQUEST.search(question)
+                and not local_task(question) and not has_media and not getattr(message, "has_protected_content", False)):
+            request = build_search_request(question[start:])
+            if request and not request.urls:
+                return RequestPlan(operation="search", question=question, subject=request.subject,
+                                   search_request=request, has_media=has_media)
         return RequestPlan(
             operation="conversation",
             question=question,
@@ -453,13 +459,15 @@ def plan_request(
             has_media=has_media,
         )
 
-    urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
-    purpose = getattr(decision, "intent", "")
-    if purpose == "recall" or (not urls and purpose in {"chat", "analyze", "read", "extract"}):
+    if (purpose == "recall" or local_task(question) or getattr(message, "has_protected_content", False)
+            or re.search(r"(?m)^[ \t]*>|~~~|\x60", question)):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
+    urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
     is_reply_target = False
     subject = _research_subject(research_context)
-    if question and not urls and not has_media and not getattr(message, "quote", None):
+    local = purpose in {"chat", "analyze", "read", "extract"}
+    can_resolve = not (local or urls or has_media or getattr(message, "quote", None))
+    if question and can_resolve:
         from services.understanding import contextual_query, football_stat
         from services.search import _latest_prior_request
 
@@ -478,44 +486,39 @@ def plan_request(
             if request and not request.urls:
                 return RequestPlan(operation="search", question=question, subject=request.subject,
                                    is_reply_target=bool(subject), search_request=request)
-    if (question and not urls and not has_media and not getattr(message, "quote", None)
+    if (question and can_resolve
             and not _looks_like_followup_detail(question)
             and not re.search(r"\b(?:this|that|it|they|their|them|these|those|link|article|sources?)\b", question, re.I)):
         # A native reply often starts a new subject. Don't open citations or
         # reuse a prior entity when the latest request stands on its own.
-        standalone = build_search_request(question, decision=decision)
+        standalone = build_search_request(question, prior_messages, decision=decision)
         if standalone and standalone.entity and not standalone.optional:
             return RequestPlan(operation="search", question=question, subject=standalone.entity,
                                search_request=standalone)
-    if not urls and not has_media and not getattr(message, "quote", None) and subject:
+    if can_resolve and subject:
         # Use only the stored topic of this exact delivered reply. Its citations
         # aren't user-supplied links to open instead of searching a new question.
-        prior_messages = [{"role": "user", "content": subject}]
+        prior_messages = prior_messages or [{"role": "user", "content": subject}]
         if wants_fixture(question):
             req = build_search_request(question, prior_messages)
             if req and req.intent == "sports":
                 return RequestPlan(operation="search", question=question, subject=req.entity,
                                    is_reply_target=True, search_request=req)
 
-    if not urls and message is not None:
+    if not urls and message is not None and not has_media:
         parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
-        if parent is not None and (
-            not question.strip()
-            or _LINK_REFERENCE_CUE.search(question)
-            or bool(getattr(message, "quote", None))
-        ):
-            # Extract links only from selected quote or reply parent when user references it.
-            quote_obj = getattr(message, "quote", None)
-            if quote_obj is not None:
-                q_urls, q_skipped = extract_message_links(quote_obj, getattr(quote_obj, "text", "") or "", max_urls=max_urls)
-                if q_urls:
-                    urls, skipped = q_urls, q_skipped
-                    is_reply_target = True
-            if not urls:
-                p_urls, p_skipped = extract_message_links(parent, "", max_urls=max_urls)
-                if p_urls:
-                    urls, skipped = p_urls, p_skipped
-                    is_reply_target = True
+        quote = getattr(message, "quote", None)
+        # A selection narrows the target. Never fall through to an unrelated
+        # parent link, or treat a previous answer's citations as the request.
+        cited_answer = research_context is not None or getattr(getattr(parent, "from_user", None), "is_bot", False)
+        explicit_link = re.search(r"\b(?:links?|urls?|articles?|pages?|sites?|posts?|papers?)\b", question, re.I)
+        if (not getattr(parent, "has_protected_content", False)
+                and (not question or _LINK_REFERENCE_CUE.search(question))
+                and (quote or not cited_answer or explicit_link)):
+            target = quote or parent
+            if target is not None:
+                urls, skipped = extract_message_links(target, max_urls=max_urls)
+                is_reply_target = bool(urls)
 
     if urls:
         op = _url_operation(urls, question)
@@ -541,6 +544,8 @@ def plan_request(
             search_request=req,
         )
 
+    if local:
+        return RequestPlan(operation="conversation", question=question, has_media=has_media)
     followup_plan = _build_followup_plan(
         message,
         question,

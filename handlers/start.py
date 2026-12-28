@@ -8,6 +8,7 @@ from config.settings import SYSTEM_PROMPT
 from services.addressing import is_addressed
 from services.budget import BUDGET_EXCEEDED_MESSAGE, INPUT_TOO_LARGE_MESSAGE, InputBudgetExceeded
 from services.messaging import send_answer
+from services.control import count, count_input
 from services.model import generate_answer, log_generation_error
 from services.user import user_message
 
@@ -65,6 +66,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
 
     own_claim = None if _queued else claim
     try:
+        control = context.application.bot_data.get("control")
+        if control and control.blocked(update):
+            return
+        if (getattr(update.effective_chat, "type", None) in {"group", "supergroup"}
+                and not (control.welcomes if control else context.application.bot_data.get("group_welcomes", True))):
+            return
         budgets = context.application.bot_data.get("request_budgets")
         if budgets is not None and not budgets.allow(
             user_id=getattr(update.effective_user, "id", None),
@@ -74,6 +81,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
             return
 
         try:
+            count_input(context, update.message)
             _, message_context = await asyncio.gather(
                 context.bot.send_chat_action(
                     chat_id=update.effective_chat.id,
@@ -100,6 +108,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
                 return
 
             await send_answer(update.message, answer, context.bot)
+            count(context, "text out")
         except InputBudgetExceeded:
             await update.message.reply_text(INPUT_TOO_LARGE_MESSAGE)
         except Exception as error:

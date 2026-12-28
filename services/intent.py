@@ -14,12 +14,34 @@ _POLITE = re.compile(
 _EDIT = re.compile(
     r"^(?:just )?(?:rewrite|rephrase|summari[sz]e|translate|proofread|paraphrase|shorten|"
     r"format|simplify|polish|draft|word this|turn (?:this|that|it) into|"
+    r"(?:make|keep) (?:it|that|this|the answer) (?:concise|brief|casual|formal|clearer|simpler|friendlier)|"
     r"(?:put|make) (?:this|that|it|the (?:answer|reply)) (?:in|into|more|less|shorter|longer)|"
     r"(?:check|fix|correct|review) (?:my |the |this )?(?:grammar|spelling|code|draft|sentence|wording)|"
-    r"what (?:do|should|can) i (?:say|reply|text)|how (?:do|should) i (?:reply|respond)|"
     r"write (?:me )?(?:a |an )?(?:reply|message|poem|joke|story|caption|email))\b",
     re.I,
 )
+_COMPOSE = re.compile(
+    r"^(?:just )?(?:(?:write|build|create|implement|generate|debug|refactor|fix|review|show me)"
+    r"(?: me)?(?: (?:a|an|the|this|some|my|simple|short|sample|example|small|working|"
+    r"python|javascript|typescript|java|rust|sql|bash|go|c\+\+|shell)){0,5}"
+    r" (?:program|script|code|snippet|function|class|regex|query|test|command|app|bot)|"
+    r"(?:rewrite|rephrase|proofread|paraphrase|shorten|polish|reformat|draft|"
+    r"correct (?:this|the|my) (?:sentence|grammar|text))|"
+    r"(?:what (?:do|should|can) i (?:say|reply|text)|how (?:do|should) i (?:reply|respond))|"
+    r"translate (?:this|the following|this text|this sentence)(?=\s*:)|"
+    r"(?:put|turn|convert|make|present|show|give me) (?:(?:this|that|it|these|those)"
+    r"(?: (?:news|results?|prices?|scores?|points?|data))?|(?:the|your|my) (?:last |previous )?"
+    r"(?:answer|reply|message|results?|text|draft)) (?:as|in|into) (?:a |an )?"
+    r"(?:table|list|bullets?|bullet points?|paragraph|json|csv|markdown|plain text|email)"
+    r")\b", re.I,
+)
+_LOCAL_FOLLOWUP = re.compile(
+    r"(?:(?:a (?:little|bit) )?(?:shorter|longer|simpler|clearer|more concise|more formal)|"
+    r"(?:now |just )?(?:in |as )(?:a )?(?:table|bullet points?|bullets|one sentence|plain text)|"
+    r"(?:continue|go on|keep going|why|how so|explain that|say that again|are you sure|"
+    r"try a different (?:way|approach)|that didn't work|that doesn't work))(?: please)?[.!?]*", re.I,
+)
+_QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”|(?<!\w)[\x27‘][^\x27’\n]*[\x27’](?!\w)')
 _CELEBRATION = re.compile(
     r"^(?:(?:i|we) (?:just )?(?:got|have|heard|received) (?:some |really )?"
     r"(?:good|great|amazing) news|(?:i |we )?(?:just |finally )?(?:got (?:the job|promoted|accepted)|"
@@ -71,6 +93,20 @@ def request_body(text):
     return _POLITE.sub("", text.strip().replace("’", "'")).strip()
 
 
+def mask_quotes(text):
+    return _QUOTED.sub(lambda match: " " * len(match[0]), text)
+
+
+def unquote_query(text):
+    return text[1:-1] if _QUOTED.fullmatch(text) else text
+
+
+def local_task(text):
+    """High confidence requests to work on supplied text or code, even if it contains a link."""
+    body = request_body(text)
+    return bool(_COMPOSE.match(body) or _LOCAL_FOLLOWUP.fullmatch(body))
+
+
 def acknowledgement(text):
     return bool(text and _ACK.fullmatch(text.strip()))
 
@@ -93,7 +129,7 @@ def conversation_cue(text):
     if re.match(r"^summari[sz]e (?:the )?(?:today's|latest|current|recent|breaking|world) "
                 r"(?:[\w']+ ){0,4}(?:news|headlines|updates|research|studies)\b", body, re.I):
         return None
-    if _EDIT.match(body):
+    if _EDIT.match(body) or _COMPOSE.match(body):
         return "editing"
     if _LISTEN.match(body):
         return "listening"
@@ -111,7 +147,7 @@ def lookup_declined(text):
 
 
 def skip_lookup(text):
-    if lookup_declined(text):
+    if lookup_declined(text) or local_task(text):
         return True
     return conversation_cue(text) in {"editing", "listening", "acknowledgement", "celebration"}
 

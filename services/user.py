@@ -32,9 +32,11 @@ def _reference(chat, message, user):
 
 
 def history_request(update, context, text):
-    name, _ = _speaker(update)
+    name, username = _speaker(update)
     ref = _reference(update.effective_chat, update.effective_message, update.effective_user)
     if ref:
+        if username:
+            name += f" (@{username})"
         name += f" [participant_ref={ref}]"
     request = latest_request_text(text, getattr(context.bot, "username", None))
     parent = getattr(update.effective_message, "reply_to_message", None)

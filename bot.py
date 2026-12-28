@@ -20,17 +20,21 @@ from telegram.ext import (
 )
 from telegram import BotCommandScopeDefault, Update
 
-from config.settings import required_env
+from config.settings import LOG_CHANNEL_ID, OWNER_ID, required_env
+from handlers.channel import log_event
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.group import bot_added, member_status_changed, new_members
 from handlers.memory import ingest_group_message, memory_command
+from handlers.owner import Panel, guard
 from handlers.reset import reset
 from handlers.start import start
 from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
 from services.budget import RequestBudgets
+from services.channel import LogChannel
+from services.control import Control
 from services.dedupe import UpdateDedupe
 from services.model import create_client
 from services.queue import USER_REQUEST_INTERVAL_SECONDS, UserRequestQueue
@@ -39,6 +43,7 @@ from services.group_memory import GroupMemoryStore
 from services.messaging import stop_message_generation
 from services.search import create_search_client
 from services.slang import UrbanDictionary
+from services.songs import Songs
 from services.research_memory import ResearchMemoryStore
 
 logger = logging.getLogger(__name__)
@@ -55,6 +60,7 @@ ALLOWED_UPDATES = [
     "my_chat_member",
     "chat_member",
     "stopped_message_generation",
+    *(["callback_query"] if OWNER_ID else []),
 ]
 
 
@@ -161,11 +167,24 @@ async def _initialize(application):
         group_memory_store.available = False
         logger.warning("Group memory storage unavailable (%s).", type(error).__name__)
     application.bot_data["group_memory_store"] = group_memory_store
+    if LOG_CHANNEL_ID:
+        application.bot_data["log_channel"] = LogChannel(LOG_CHANNEL_ID, group_memory_store.path)
     if group_memory_store.available:
         application.bot_data["group_memory_maintenance_task"] = asyncio.create_task(
             _maintain_group_memory(group_memory_store)
         )
-    application.bot_data["model_client"] = create_client()
+    control = None
+    if OWNER_ID:
+        control = Control(group_memory_store.path, application.bot.id, OWNER_ID,
+                          application.bot_data["request_budgets"])
+        await control.start()
+        application.bot_data.update(control=control, panel=Panel(control))
+    application.bot_data["group_welcomes"] = False
+    client = create_client()
+    if control:
+        client.usage = control
+    application.bot_data["songs"] = Songs(control)
+    application.bot_data["model_client"] = client
     application.bot_data["search_client"] = create_search_client()
     application.bot_data["research_memory"] = ResearchMemoryStore()
     application.bot_data["slang"] = UrbanDictionary()
@@ -212,6 +231,9 @@ async def _initialize(application):
 
 
 async def _shutdown(application):
+    panel = application.bot_data.pop("panel", None)
+    if panel:
+        await panel.close()
     memory_task = application.bot_data.pop("group_memory_maintenance_task", None)
     if memory_task is not None:
         memory_task.cancel()
@@ -227,9 +249,12 @@ async def _shutdown(application):
     slang = application.bot_data.pop("slang", None)
     await asyncio.gather(*[
         provider.close()
-        for provider in (client, search_client, slang)
+        for provider in (client, search_client, slang, application.bot_data.pop("songs", None))
         if provider is not None
     ])
+    control = application.bot_data.pop("control", None)
+    if control:
+        await control.close()
 
 
 async def _maintain_group_memory(store):
@@ -245,6 +270,9 @@ async def _maintain_group_memory(store):
 
 
 async def _stop_request_queue(application):
+    panel = application.bot_data.get("panel")
+    if panel:
+        await panel.close()
     group_event_queue = application.bot_data.get("group_event_queue")
     if group_event_queue is not None:
         await group_event_queue.close()
@@ -264,6 +292,17 @@ def build_application(bot_token):
         .build()
     )
 
+    if OWNER_ID:
+        app.add_handler(TypeHandler(Update, guard), group=-4)
+    if LOG_CHANNEL_ID:
+        # Membership notices remain independent of group welcome settings.
+        app.add_handler(CommandHandler(
+            "start", log_event, filters=filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE,
+            block=False,
+        ), group=-5)
+        app.add_handler(ChatMemberHandler(
+            log_event, chat_member_types=ChatMemberHandler.MY_CHAT_MEMBER, block=False,
+        ), group=-5)
     app.add_handler(TypeHandler(Update, stop_message_generation), group=-2)
     app.add_handler(TypeHandler(Update, ingest_group_message), group=-1)
     app.add_handler(
