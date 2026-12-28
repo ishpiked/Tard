@@ -11,6 +11,27 @@ from services.queue import UserRequestQueue
 
 
 class UserRequestQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_pacing_counts_time_spent_on_the_previous_reply(self):
+        queue = UserRequestQueue()
+        now = 100.0
+        started = []
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        async def job():
+            started.append(now)
+            await advance(0.25 if len(started) == 1 else 2)
+
+        with (patch("services.queue.time", SimpleNamespace(monotonic=lambda: now)),
+              patch("services.queue.asyncio.sleep", advance)):
+            for _ in range(3):
+                await queue.submit(11, job)
+                await queue.wait_idle()
+            await queue.close()
+        self.assertEqual(started, [100, 101, 103])
+
     async def test_group_event_pacing_rechecks_an_early_wakeup(self):
         queue = UserRequestQueue(interval_seconds=5)
         started = []

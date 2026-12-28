@@ -455,7 +455,7 @@ def plan_request(
 
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
     purpose = getattr(decision, "intent", "")
-    if not urls and purpose in {"chat", "analyze", "read", "extract"}:
+    if purpose == "recall" or (not urls and purpose in {"chat", "analyze", "read", "extract"}):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
     is_reply_target = False
     subject = _research_subject(research_context)

@@ -1,10 +1,11 @@
 import asyncio
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import httpx
 
-from services.crawler import CrawledPage, FallbackHit, WebCrawler
+from services.crawler import CrawledPage, FallbackHit, WebCrawler, detect_sports_league
 from services.messaging import format_search_progress
 from services.planner import plan_request
 from services.reddit import RedditClient
@@ -108,6 +109,55 @@ class RedditClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_standings_cancel_slow_sources_after_validation(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        async def standings(*args):
+            await started.wait()
+            table = "| Pos | Team | GP | Pts |\n| --- | --- | --- | --- |\n| 1 | A | 2 | 6 |\n| 2 | B | 2 | 3 |"
+            return [FallbackHit("La Liga", detect_sports_league("La Liga")[3], table,
+                                "espn_standings", extra_tables=(table,))]
+
+        client = SearchClient(http_client=httpx.AsyncClient(), enable_research=True, enable_fallbacks=True,
+                              enable_direct_crawl=False, deadline_seconds=20)
+        self.addAsyncCleanup(client.close)
+        angles = (ResearchAngle("table", "La Liga", "standings"), ResearchAngle("news", "La Liga", "bing_news"))
+        with (patch("services.search.plan_research_angles", return_value=angles),
+              patch("services.research.fetch_sports_standings_fallback", standings),
+              patch("services.research.fetch_bing_news_rss_fallback", slow)):
+            result = await asyncio.wait_for(client.search(build_search_request("La Liga standings")), 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(result.results[0].source, "espn_standings")
+
+    async def test_daily_briefing_only_skips_expansion_with_diverse_dated_articles(self):
+        now = datetime.now(timezone.utc)
+        for domains, dated, expand in ((3, 8, False), (2, 8, True), (3, 7, True)):
+            with self.subTest(domains=domains, dated=dated):
+                hits = [FallbackHit(f"World news story {i}", f"https://paper{i % domains}.org/news/{i}",
+                                    f"Daily report number {i}", "publisher_rss", now if i < dated else None)
+                        for i in range(8)]
+                client = SearchClient(http_client=httpx.AsyncClient(), enable_research=True, enable_fallbacks=True,
+                                      enable_direct_crawl=True, max_crawl_pages=8, deadline_seconds=20)
+                self.addAsyncCleanup(client.close)
+                pages = {h.url: CrawledPage(h.url, title=h.title, text=h.content, published_at=h.published_at)
+                         for h in hits}
+                with (patch("services.search.run_swarm_wave_detailed", return_value=({"feed": hits}, ["feed"], 1)),
+                      patch("services.search.plan_linked_angles", return_value=((), ())) as linked,
+                      patch.object(client.crawler, "crawl_many", return_value=pages) as crawl):
+                    result = await client.search(build_search_request("world news today"))
+                self.assertEqual(linked.called, expand)
+                self.assertEqual(len(result.results), 8)
+                self.assertTrue(all(r.crawled for r in result.results))
+                self.assertEqual(crawl.await_count, 2)
+                self.assertLess(crawl.await_args.kwargs["deadline"], asyncio.get_running_loop().time() + 2)
+
     async def test_slow_discovery_keeps_completed_hits_and_cancels_pending_work(self):
         cancelled = asyncio.Event()
 

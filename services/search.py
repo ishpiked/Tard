@@ -23,7 +23,7 @@ from config.settings import (
     SEARCH_RESEARCH_ENABLED,
     SEARCH_RESEARCH_MAX_ANGLES,
 )
-from services.facts import fold as _fold, reference_url, supporting_passage
+from services.facts import fold as _fold, reference_url, supporting_passage, valuation_lead
 from services.budget import check_input_budget, remaining_input_chars
 from services.understanding import QueryProfile, contextual_query, fact_focus, football_stat, needs_context, profile, publisher, source_type
 from services.scoring import Sheet, latest_matches, same_match, sheets, supported_answer
@@ -55,7 +55,7 @@ from services.direct_urls import (
     discover_articles_from_page,
     rank_discovered_articles,
 )
-from services.intent import acknowledgement, lookup_start, request_body, skip_lookup
+from services.intent import acknowledgement, greeting_or_math, lookup_start, request_body, skip_lookup
 from services.planner import canonicalize_url, extract_public_urls, is_offline_request
 from services.reddit import create_reddit_client, is_reddit_url
 from services.research import (
@@ -63,6 +63,7 @@ from services.research import (
     fuse_ranked_results,
     plan_linked_angles,
     plan_research_angles,
+    recovery_angles,
     run_swarm_wave_detailed,
     select_linked_pages,
     should_swarm_research,
@@ -472,6 +473,44 @@ def _followup_query(text, prior_messages):
     return _make_request(query)
 
 
+def _study_request(body, decision):
+    """Build separate searches from the speaker's own questions about one scenario."""
+    question = re.sub(r"^(?:(?:concise(?:ly)?|briefly|no spin|no fluff|be brief|short answer|"
+                      r"keep it short|in simple terms)[\s,:.]+)+", "", body, flags=re.I)
+    parts = [p.strip() for p in re.split(r"[?？]+|\n+", question) if p.strip()][:3]
+    if not parts or len(question) > 500 or re.search(r"\b(?:i|me|you|we|us)\b", question, re.I):
+        return None
+    scenario = re.match(r"^(?:during|under|after|in)\s+(?:an? |the )?([\w’' -]{3,70}?)"
+                        r"(?:,\s*|\s+(?=(?:can|will|would|could|do|does|how|what|is|are)\b))", parts[0], re.I)
+    if getattr(decision, "intent", "") != "study" and not (
+            scenario and len(parts) > 1 and re.search(r"\b(?:can|will|would|could)\b", parts[0], re.I)
+            and not (_NEWS_CATEGORY.search(question) or _WEATHER_QUERY.search(question)
+                     or detect_sports_team(question) or detect_sports_league(question))):
+        return None
+    focus = getattr(decision, "focus", "")
+    if scenario:
+        topic = scenario[1].strip()
+        parts[0] = parts[0][scenario.end():]
+    elif focus and focus in question and re.fullmatch(r"[\w’' -]{2,70}", focus):
+        topic = focus
+    else:
+        topic = _entity_from_query(parts[0])
+    if not topic or not _query_terms(topic):
+        return None
+    omit = _query_terms(topic) | _STOP_WORDS | {"many", "much", "during"}
+    questions = []
+    for part in parts:
+        words = _WORD.findall(re.sub(r"\bppl\b", "people", part, flags=re.I))
+        detail = " ".join(w for w in words if _fold(w) not in omit)
+        if detail:
+            questions.append(detail[:110])
+    variants = tuple(dict.fromkeys([f"{topic} {detail}" for detail in questions] + [topic]))
+    info = replace(profile(question, topic, "general", True), domain="academic", topic=topic,
+                   entities=(topic,), variants=variants, questions=tuple(questions))
+    return SearchRequest(question, entity=topic, requires_multiple=True, understanding=info,
+                         fallback_query=variants[0])
+
+
 def build_search_request(text, prior_messages=None, *, allow_optional=False, decision=None):
     """Route only the speaker's request. Never let a model supply search terms."""
     if not isinstance(text, str) or not text.strip():
@@ -509,8 +548,22 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if not masked.strip() or skip_lookup(body) or _PRIVATE.search(body):
         return None
     purpose = getattr(decision, "intent", "")
-    if purpose in {"chat", "analyze", "extract", "read"}:
+    if purpose in {"chat", "recall", "analyze", "extract", "read"}:
         return None
+    if purpose in {"product", "valuation"} and body == masked:
+        topic = decision.focus
+        if (topic and topic in body and re.fullmatch(r"[\w’' .-]{2,100}", topic)
+                and not re.search(r"\b(?:i|me|you|it|this|that|he|him|her|them|his|their)\b", topic, re.I)):
+            if purpose == "product":
+                info = profile(topic, topic, "product", False)
+                return SearchRequest(body, entity=topic, intent="product", fallback_query=topic,
+                                     understanding=replace(info, current=True))
+            if not fact_focus(body)[0] and not detect_market_query(body):
+                return _make_request(f"football player {topic} market value")
+    if masked == body and (purpose == "study" or "?" in body or "？" in body):
+        study = _study_request(body, decision)
+        if study:
+            return study
     if purpose == "retry" or _RETRY.fullmatch(body):
         return prior_lookup(prior_messages)
     if purpose == "headlines" and body == masked:
@@ -528,6 +581,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
             return _make_request(resolved)
     semantic = purpose in {"lookup", "research"}
     if (semantic and decision.focus and decision.focus in masked and len(decision.focus) <= 220
+            and not fact_focus(body)[0]
             and not re.search(r"\b(?:him|his|their|they|her|them|its|it)\b", masked, re.I)):
         body = masked = decision.focus
     if masked == body:
@@ -536,7 +590,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
             body = masked = resolved
         if fact_focus(body)[0]:
             return _make_request(body)
-        if re.search(r"\b(?:market value|transfer (?:price|fee))\b.*\b(?:him|them|her)\b", body, re.I):
+        if re.search(r"\b(?:market (?:value|price)|transfer (?:price|fee))\b.*\b(?:him|them|her)\b", body, re.I):
             return None
         if football_stat(body) or (detect_sports_league(body) and re.search(r"\b(?:position|rank|place)\b", body, re.I)):
             return _make_request(body)
@@ -621,8 +675,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
         and body == masked
         and "\n" not in body
         and not _CONTEXTUAL_PRONOUN.search(body)
-        and not _BARE_GREETING.match(body)
-        and not _PURE_MATH.match(body)
+        and not greeting_or_math(body)
         and (semantic or _FACT_QUESTION.search(body) or _OPTIONAL_PUBLIC_CUE.search(body))
         and not re.search(
             r"\b(?!(?:this|that)\s+(?:season|year|month|week|weekend|round|matchday|quarter|"
@@ -773,12 +826,6 @@ _OPTIONAL_PUBLIC_CUE = re.compile(
     r"today|tonight|tomorrow|yesterday|lately|currently|right\s+now|rn)\b",
     re.IGNORECASE,
 )
-_BARE_GREETING = re.compile(
-    r"^(?:hi|hello|hey|yo|sup|hiya|good\s+(?:morning|afternoon|evening|night)|"
-    r"how\s+are\s+you(?:\s+today)?|what(?:'s| is)\s+up|wsg|wyd)\W*$",
-    re.IGNORECASE,
-)
-_PURE_MATH = re.compile(r"^(?:what(?:'s| is)\s+)?[\d\s+\-*/^().=]+$", re.IGNORECASE)
 _CONVERSATIONAL_NOISE = {
     "most", "very", "really", "actually", "basically", "pretty", "super",
     "big", "huge", "major", "nice", "nicely", "simply", "clearly", "quick",
@@ -983,6 +1030,12 @@ _LIVE_SOURCE_BOOSTS = {
 }
 
 
+def _study_overlap(detail, text):
+    words = _query_terms(text)
+    return sum(1 for term in _query_terms(detail) if term in words or
+               (len(term) >= 4 and any(w.startswith(term) for w in words)))
+
+
 def _matches_subject(request, terms, matched, content):
     if request.understanding and request.understanding.relation == "obituaries":
         return bool(re.search(r"\b(?:death|died|obituar|passed away|dies|dead|in memoriam)", content, re.I))
@@ -990,6 +1043,13 @@ def _matches_subject(request, terms, matched, content):
         return request.categories == "news"
     if not matched:
         return False
+    info = request.understanding
+    if info and info.questions:
+        # A paper may describe the scenario using different wording. Require
+        # multiple details from the same question before relaxing the phrase.
+        return (_fold(info.topic) in _fold(content)
+                or (len(matched) * 2 >= len(terms)
+                    and any(_study_overlap(q, content) >= 2 for q in info.questions)))
     if request.intent == "comparison":
         sides = request.understanding.entities if request.understanding else ()
         if len(sides) == 2:
@@ -1081,8 +1141,10 @@ def _sentence_windows(content):
 
 def _chunk_score(text, request):
     terms = _query_terms(text)
+    info = request.understanding
+    detail = max((_study_overlap(q, text) for q in info.questions), default=0) if info else 0
     return (
-        len(terms & _query_terms(request.entity)) * 2,
+        len(terms & _query_terms(request.entity)) * 2 + detail * 3,
         len(terms & _ask_terms(request.query)),
         len(terms & _query_terms(request.query)),
     )
@@ -1133,6 +1195,22 @@ def _select_results(results, request, *, limit=3):
         domains.add(domain)
     candidates = primary + additional if (request.requires_multiple or limit > 3) else primary
     info = request.understanding
+    if info and info.questions:
+        # Different papers often share a DOI resolver. Reserve a slot per
+        # question before filling the rest with distinct publishers.
+        balanced = []
+        runners_up = []
+        for question in info.questions:
+            def relevance(r):
+                overlap = _study_overlap(question, r.title + " " + r.content[:1800])
+                return (overlap > 0, r.crawled or r.coverage == "abstract", overlap,
+                        _study_overlap(question, r.title), r.score)
+            ranked = sorted(candidates, key=relevance, reverse=True)
+            if ranked and relevance(ranked[0])[0]:
+                balanced.append(ranked[0])
+            if len(ranked) > 1 and relevance(ranked[1])[0]:
+                runners_up.append(ranked[1])
+        candidates = list({r.url: r for r in balanced + runners_up + candidates}.values())
     if info and len(info.entities) == 2:
         balanced = []
         for side in info.entities:
@@ -1194,6 +1272,11 @@ def _final_evidence(results, request, limit):
         info = request.understanding
         if info and info.relation and result.coverage != "passage":
             continue
+        if info and info.questions:
+            if not (result.crawled or result.coverage == "abstract"):
+                continue
+            if not any(_study_overlap(q, text) for q in info.questions):
+                continue
         if articles and result.source == "google_news_rss":
             continue
         if articles >= 3 and not request.entity and not result.crawled:
@@ -1296,11 +1379,14 @@ def _parse_results(data, request):
             continue
         haystack = _query_terms(f"{title} {content}")
         matched = entity_terms & haystack
-        if not _matches_subject(
+        valuation = request.understanding and request.understanding.relation == "valuation"
+        lead = valuation and valuation_lead(f"{title} {content}")
+        if not lead and not _matches_subject(
             request,
             entity_terms,
             matched,
-            f"{title} {content}" if request.intent in {"sports", "market"} else content,
+            f"{title} {content}" if request.intent in {"sports", "market"} or (
+                request.understanding and request.understanding.questions) else content,
         ):
             # Section-scoped news feeds are already curated by topic/region.
             item_source = _coerce_text(item.get("source"))
@@ -1321,7 +1407,8 @@ def _parse_results(data, request):
                 and item_source in {"bing_news_rss", "yahoo_news_rss", "publisher_rss", "espn_news"}):
             authority += 1.5
         score = (
-            (4.0 if exact_entity else 0.0)
+            (7.0 if lead else 0.0)
+            + (4.0 if exact_entity else 0.0)
             + (4.0 if request.time_range == "day" and published_at else 0.0)
             + ask_overlap
             + term_overlap * 0.25
@@ -1831,6 +1918,7 @@ class SearchClient:
                 r = ranked[0]
                 parsed.append(replace(
                     r,
+                    coverage="abstract" if hit.abstract else r.coverage,
                     published_at=hit.published_at or r.published_at,
                     author=hit.author or r.author,
                     tables=hit.extra_tables or r.tables,
@@ -1897,7 +1985,7 @@ class SearchClient:
             )
         return hits
 
-    async def _run_swarm_research(self, request, deadline, on_event, started, attempted=None):
+    async def _run_swarm_research(self, request, deadline, on_event, started, attempted=None, seen_angles=None):
         """Execute multi-angle Wave 1, linked-query Wave 2, RRF fusion, and hop-2 linked crawl."""
         include_rasp = bool(self.base_url) and not self._rasp_circuit_open()
         include_reddit = bool(self.reddit_client is not None and self.reddit_client.enabled)
@@ -1984,8 +2072,19 @@ class SearchClient:
             return await self._run_searxng(query, request, angle_deadline)
 
         hits_by_angle: dict[str, list[FallbackHit]] = {}
-        seen_angles = {(a.kind, a.query.lower()) for a in angles}
+        if seen_angles is None:
+            seen_angles = set()
+        seen_angles.update((a.kind, a.query.lower()) for a in angles)
 
+        def standings_outcome(hits):
+            tables = tuple(h for h in hits if h.source == "espn_standings")
+            if not tables:
+                return None
+            selected = _final_evidence(self._hits_to_results(tables, request), request, 1)
+            outcome = SearchOutcome("ok", selected, request.query)
+            return outcome if _standings_answer(request, outcome) else None
+
+        plain_table = _plain_standings(request)
         by_angle1, ok1, count1 = await run_swarm_wave_detailed(
             angles,
             http_client=self.crawler.http_client,
@@ -1993,17 +2092,14 @@ class SearchClient:
             searxng_runner=searxng_angle,
             reddit_client=self.reddit_client,
             stop_on_schedule=request.intent == "sports" and wants_fixture(request.query) and not request.requires_multiple,
+            standings_ready=standings_outcome if plain_table else None,
             deadline=deadline - _deadline_remaining(deadline) * 0.5,
         )
         hits_by_angle.update(by_angle1)
         all_hits = [h for batch in by_angle1.values() for h in batch
                     if not _other_comparison(request.understanding, h.title)]
-        if any(h.source == "espn_standings" for h in all_hits) and _plain_standings(request):
-            tables = tuple(h for h in all_hits if h.source == "espn_standings")
-            selected = _final_evidence(self._hits_to_results(tables, request), request, 1)
-            outcome = SearchOutcome("ok", selected, request.query)
-            if _standings_answer(request, outcome):
-                return outcome
+        if plain_table and (table := standings_outcome(all_hits)):
+            return table
         succeeded = list(ok1)
         angles_run = count1
         wave2_used = False
@@ -2017,6 +2113,11 @@ class SearchClient:
         # A large batch of off-topic snippets is still a failed search.
         # Expand from surviving matches only, never from rejected titles.
         valid = self._hits_to_results(all_hits, request)
+        if self.enable_direct_crawl and _daily_briefing(request):
+            # Go straight to the articles when discovery has filled the reading list.
+            fresh = [r for r in valid if r.published_at and not _outside_window(r.published_at, request)
+                     and self._can_read_page(r)]
+            sufficient = len(fresh) >= max(8, self.max_crawl_pages) and len(_domains(fresh)) >= 3
         relevant_urls = {_canonical_url(result.url) for result in valid}
         relevant_hits = [hit for hit in all_hits if _canonical_url(hit.url) in relevant_urls]
         if request.understanding and request.understanding.relation:
@@ -2044,6 +2145,7 @@ class SearchClient:
                 if alternate and ("searxng", alternate.lower()) not in seen_angles:
                     wave2_angles = (*wave2_angles[:3], ResearchAngle("searxng_linked", alternate, "searxng"))
             if wave2_angles:
+                seen_angles.update((a.kind, a.query.lower()) for a in wave2_angles)
                 wave2_used = True
                 linked_queries = [
                     a.query for a in wave2_angles if a.name.startswith("linked_")
@@ -2117,7 +2219,7 @@ class SearchClient:
                     and any(r.source == "espn_schedule" for r in selected)):
                 deadline = min(deadline, asyncio.get_running_loop().time() + 2.5)
             selected = await self._read_research_pages(
-                selected, request, deadline, on_event, related_topics=related_topics,
+                selected, request, deadline, on_event, related_topics=related_topics, seen_angles=seen_angles,
             )
         selected = _final_evidence(selected, request, select_limit)
         linked_pages_crawled = sum(r.source == "linked_page" for r in selected)
@@ -2168,7 +2270,7 @@ class SearchClient:
             if terms and not _matches_subject(request, terms, terms & _query_terms(text), text):
                 return None
         if request.understanding and request.understanding.relation:
-            passage = supporting_passage(request.understanding, page)
+            passage = supporting_passage(request.understanding, replace(page, published_at=published))
             if not passage:
                 return None
             return replace(result, url=page.canonical_url or page.url or result.url,
@@ -2217,11 +2319,30 @@ class SearchClient:
                 and not (urlsplit(result.url).hostname or "").lower().endswith("news.google.com")
                 and not is_reddit_url(result.url))
 
-    async def _read_research_pages(self, results, request, deadline, on_event, *, related_topics=(), known_urls=()):
+    async def _recover_candidates(self, request, deadline, on_event, seen_angles):
+        angles = recovery_angles(request, seen_angles, searxng=bool(self.searxng_base_url))[:self.max_research_angles]
+        if not angles:
+            return ()
+        seen_angles.update((a.kind, a.query.lower()) for a in angles)
+        await self._emit(on_event, SearchProgress("retrying"))
+
+        async def searxng(query, until):
+            return await self._run_searxng(query, request, until)
+
+        # Reserve most of the remaining time for opening the new candidates.
+        by_angle, _, _ = await run_swarm_wave_detailed(
+            angles, http_client=self.crawler.http_client, rasp_runner=None,
+            searxng_runner=searxng, reddit_client=None,
+            deadline=min(asyncio.get_running_loop().time() + 3, deadline - _deadline_remaining(deadline) * 0.6),
+        )
+        return self._hits_to_results((hit for hits in by_angle.values() for hit in hits), request)
+
+    async def _read_research_pages(self, results, request, deadline, on_event, *, related_topics=(), known_urls=(),
+                                   seen_angles=None):
         """Share one page budget across search results and their outgoing references."""
         candidates = [r for r in results if self._can_read_page(r)]
         budget = max(0, self.max_crawl_pages - len(known_urls))
-        if not candidates or not budget:
+        if not budget or not self.enable_direct_crawl:
             return results
         reserve = min(3, max(1, budget // 3)) if self.enable_research and budget > 1 else 0
         first = candidates[:budget - reserve]
@@ -2233,12 +2354,39 @@ class SearchClient:
         if not follow or _deadline_remaining(deadline) < 0.6:
             return (*opened, *rest)
 
+        # Discovery snippets aren't proof that the linked pages actually answered.
+        # Use spare page slots for other publishers after blocks or relevance failures.
+        evidence = [r for r in (*opened, *rest) if r.crawled or r.coverage == "abstract"
+                    or r.source in _SPECIALIST_SOURCES]
+        info = request.understanding
+        if info and info.questions:
+            if not all(any(_study_overlap(q, r.title + " " + r.content) for r in evidence) for q in info.questions):
+                evidence = []
+        elif request.intent == "product" and re.search(r"\b(?:price|cost|how much)\b", request.query, re.I):
+            evidence = [r for r in evidence if re.search(
+                r"[€$£₹¥]\s*\d|\d[\d,.]*\s*(?:usd|eur|gbp|inr|dollars?|euros?|rupees?)\b",
+                " ".join((r.content, *r.facts, *r.tables)), re.I)]
+        exhausted = {publisher(r.url) for r in first}
+        alternatives = [r for r in candidates[len(first):] if publisher(r.url) not in exhausted]
+        if (not evidence and not known_urls and self.enable_fallbacks and _deadline_remaining(deadline) >= 2
+                and (len(alternatives) < remaining or (request.understanding and request.understanding.relation))):
+            recovered = await self._recover_candidates(request, deadline, on_event, seen_angles or set())
+            seen = {_canonical_url(r.url) for r in results} | {_canonical_url(p.url) for p in pages.values()}
+            fresh = [r for r in recovered if _canonical_url(r.url) not in seen
+                     and publisher(r.url) not in exhausted and self._can_read_page(r)]
+            fresh = list(_select_results(fresh, request, limit=remaining))
+            candidates[len(first):len(first)] = fresh
+            rest = fresh + rest
+
         opponent = _next_opponent_terms(results, request)
         links = select_linked_pages(
             pages, set(known_urls) | {r.url for r in first} | {p.url for p in pages.values()},
             request.query, request.entity, (*related_topics, *sorted(opponent)),
             limit=min(4, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
         )
+        if not evidence and len(candidates) > len(first):
+            # An incidental link on a failed page must not displace an independent source.
+            links = [u for u in links if publisher(u) not in exhausted][:max(0, remaining - 2)]
         if links:
             await self._emit(on_event, SearchProgress(
                 "following", result_count=len(links),
@@ -2248,10 +2396,18 @@ class SearchClient:
         # initial reads failed. Count attempts, including blocked pages.
         linked = {_canonical_url(url) for url in links}
         more = [r for r in candidates[len(first):] if _canonical_url(r.url) not in linked]
+        if not evidence:
+            more.sort(key=lambda r: publisher(r.url) in exhausted)
         more = more[:remaining - len(links)]
         urls = links + [r.url for r in more]
         if not urls:
             return (*opened, *rest)
+        if _daily_briefing(request):
+            # Only bound supplementary reads once several dated articles were actually opened.
+            articles = [r for r in opened if r.crawled and r.published_at
+                        and not _outside_window(r.published_at, request)]
+            if len(articles) >= 5 and len(_domains(articles)) >= 2:
+                deadline = min(deadline, asyncio.get_running_loop().time() + 1.8)
         extra = await self.crawler.crawl_many(
             urls, deadline=deadline, max_pages=remaining, min_ready=min(2, len(urls)),
             straggler_grace_seconds=1.2,
@@ -2333,6 +2489,8 @@ class SearchClient:
                     updated = self._merge_crawled_page(result, page, request)
                     if updated is not None:
                         enriched.append(updated)
+                    elif result.coverage == "abstract":
+                        enriched.append(result)
                 return tuple(enriched), {**pages, **rasp_fetched}
             return results, {}
         return await self._enrich_with_articles(results, request, deadline, on_event), {}
@@ -2601,7 +2759,7 @@ class SearchClient:
                 page = await self.crawler.fetch_page(url, deadline=deadline, allow_pdf=True)
             fetched_pages[url] = page
             if page is not None and (page.word_count >= 15 or page.tables or page.faqs
-                                     or (page.text and page.source_adapter in {"json", "xml", "pdf"})):
+                                     or (page.text and page.source_adapter in {"json", "xml", "jsonld", "pdf"})):
                 is_pdf = page.source_adapter == "pdf"
                 # Preserve full document sections in order for direct summaries.
                 if page.sections and (is_pdf or len(page.text) <= 24000):
@@ -2943,13 +3101,14 @@ class SearchClient:
     async def _discover(self, request, deadline, on_event, started):
         loop = asyncio.get_running_loop()
         attempted = set()
+        seen_angles = set()
         if (
             self.enable_research
             and self.enable_fallbacks
             and self.crawler is not None
             and should_swarm_research(request)
         ):
-            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started, attempted)
+            swarm_outcome = await self._run_swarm_research(request, deadline, on_event, started, attempted, seen_angles)
             if swarm_outcome is not None:
                 return swarm_outcome
         await self._emit(
@@ -3050,6 +3209,10 @@ class SearchClient:
         if need_open_fallback and loop.time() < deadline:
             discovery_deadline = deadline - _deadline_remaining(deadline) * 0.4 if self.enable_direct_crawl else deadline
             fb_results = await self._run_fallbacks(request, discovery_deadline, on_event)
+            if self.enable_direct_crawl:
+                seen_angles.add(("mwmbl", _web_query(request).lower()))
+            if self.searxng_base_url:
+                seen_angles.add(("searxng", _web_query(request).lower()))
             if fb_results:
                 fallback_used = True
                 merged = _merge_results(primary.results, fb_results)
@@ -3058,11 +3221,17 @@ class SearchClient:
                     "reviewing", result_count=len(merged), domains=_domains(merged),
                 ))
 
+        if (primary.status != "ok" and self.enable_direct_crawl and self.enable_research
+                and self.enable_fallbacks and _deadline_remaining(deadline) >= 2):
+            recovered = await self._recover_candidates(request, deadline, on_event, seen_angles)
+            if recovered:
+                primary = SearchOutcome("ok", tuple(recovered), request.query, fallback_used=True)
+                fallback_used = True
         if primary.status == "ok":
             select_limit = self.max_crawl_pages if (self.enable_direct_crawl or self.enable_fallbacks) else 3
             selected = _select_results(primary.results, request, limit=select_limit)
             if self.enable_direct_crawl:
-                selected = await self._read_research_pages(selected, request, deadline, on_event)
+                selected = await self._read_research_pages(selected, request, deadline, on_event, seen_angles=seen_angles)
             else:
                 selected = await self._enrich_with_articles(selected, request, deadline, on_event)
             if self.enable_fallbacks or self.enable_direct_crawl:
@@ -3129,6 +3298,12 @@ WEB_SEARCH_TOOL = {
 }
 
 
+def _daily_briefing(request):
+    return (request.intent == "news" and request.categories == "news"
+            and request.time_range == "day" and not request.entity
+            and not _DETAIL_SEEKING.search(request.query) and not _RESEARCH.search(request.query))
+
+
 def _plain_standings(request):
     if (getattr(request, "intent", None) != "sports"
             or not re.search(r"\b(?:standings?|table)\b", request.query, re.I)):
@@ -3184,6 +3359,7 @@ class WebLookup:
         self.on_event = on_event
         self.outcome = None
         self.visible_sources = set()
+        self.background_only = False
         self.optional = bool(request and getattr(request, "optional", False))
 
     async def _run(self):
@@ -3203,6 +3379,17 @@ class WebLookup:
         else:
             await self._run()
         if self.outcome.status != "ok":
+            info = self.request.understanding
+            if (info and info.questions and not info.current and self.outcome.status in {"empty", "timeout", "http"}
+                    and not re.search(r"\b(?:cite|sources?|references?|links?|verify|fact.check)\b", self.request.query, re.I)):
+                # A stable explanation can still be useful. Never treat this as a successful lookup.
+                note = ("\nNo sources were verified for this question. Briefly explain only well established "
+                        "general principles. Say which specifics could not be verified. Do not give figures, "
+                        "study claims, citations, links or a confident prediction.")
+                if messages and messages[0].get("role") == "system" and remaining_input_chars(messages) > len(note):
+                    self.background_only = True
+                    messages[0] = {**messages[0], "content": messages[0]["content"] + note}
+                    return None
             return search_failure_message(self.outcome)
 
         statistics = supported_answer(getattr(self.request, "understanding", None), self.outcome.results)
@@ -3260,6 +3447,10 @@ class WebLookup:
     def resolve(self, answer):
         if self.outcome is None:
             return strip_leaked_tool_calls(answer)
+        if self.background_only:
+            clean = _strip_search_citations(strip_leaked_tool_calls(answer))
+            if clean and not re.search(r"\d|\b(?:millions?|billions?|trillions?)\b", clean, re.I):
+                return clean
         if self.outcome.status != "ok":
             return search_failure_message(self.outcome)
         visible = tuple(r for i, r in enumerate(self.outcome.results, 1)
@@ -3393,6 +3584,11 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
         if info.metric:
             lines.append("Read player totals for the requested season. Do not substitute team standings. "
                          "If totals disagree, attribute each figure and state the discrepancy.")
+        if info.questions:
+            lines.append("Answer each part separately. Respect requests for brevity. An abstract only supports "
+                         "what it states. Separate model scenarios from observed effects. Never extrapolate "
+                         "numbers, species or locations beyond the evidence. If specifics are missing, "
+                         "give the supported general result and identify that limit briefly.")
         if info.relation == "valuation":
             lines.append("Keep an estimated market value, a release clause, a reported asking price and an actual "
                          "transfer fee distinct. Name the player, source and date. Never imply an estimate is a fee.")

@@ -49,22 +49,43 @@ def _obituaries(info, page):
     return ""
 
 
+def valuation_lead(text):
+    """A roundup may mention the player only inside the article."""
+    return bool(re.search(r"\b(?:market[ -]value|transfer value|player valuation|valore? de mercado|"
+                          r"valor(?:es)? de (?:los )?jugadores|marktwert)\b", fold(text)))
+
+
 def _valuation(info, page):
     surname = fold(info.player.split()[-1])
     name = rf"(?<!\w){re.escape(surname)}(?!\w)"
     money = r"(?:[€$£]\s*\d|\d[\d.,]*\s*(?:million|millones|euros|€|m\b))"
-    metric = (r"\b(?:transfer fee|release clause|market value|valued at|valuation|worth|"
-              r"transfermarkt|valor de mercado|tasado en|clausula|traspaso)\b")
-    if page.published_at and (datetime.now(timezone.utc).date() - page.published_at.date()).days > 180:
+    metric = (r"\b(?:market[ -]value|transfer value|valued at|valuation|worth|"
+              r"valor de mercado|tasado en|marktwert|estimated transfer value)\b")
+    if page.published_at and not 0 <= (datetime.now(timezone.utc).date() - page.published_at.date()).days <= 180:
         return ""
-    for section in [page.title, *(s.text for s in page.sections), page.text]:
+    market = valuation_lead(page.title + " " + page.text[:1000])
+    contract = r"\b(?:release clause|transfer fee|clausula|traspaso|asking price)\b"
+    for section in [page.text, *(s.text for s in page.sections), page.title]:
         for sentence in re.split(r"(?<=[.!?])\s+|\n", section):
             text = fold(sentence)
             if (len(text) > 550 or not re.search(money, text) or not re.search(name, text)
-                    or not re.search(metric, text)
-                    or re.search(r"\b(?:combined|total|together|joint|collectively|conjunto|suman|pasan de)\b", text)):
+                    or re.search(r"\b(?:combined|total|together|joint|collectively|conjunto|suman|pasan de|"
+                                 r"net worth|patrimonio|salary|wages|salario)\b", text)):
                 continue
-            return sentence
+            if re.search(contract, text):
+                if re.search(contract, info.variants[0], re.I):
+                    return sentence
+                continue
+            if re.search(metric, text) or (market and re.search(
+                    r"\b(?:value|bracket|rose to|risen to|valued|millones de euros)\b", text)):
+                return sentence
+    for table in page.tables:
+        lines = table.splitlines()
+        if not lines or not valuation_lead(lines[0]):
+            continue
+        for row in lines[1:]:
+            if len(row) <= 400 and re.search(name, fold(row)) and re.search(money, fold(row)):
+                return lines[0][:180] + "\n" + row
     return ""
 
 

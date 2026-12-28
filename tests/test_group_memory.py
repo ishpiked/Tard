@@ -991,6 +991,25 @@ class GroupMemoryPipelineTests(unittest.IsolatedAsyncioTestCase):
         for color in ("blue", "purple", "yellow"):
             self.assertNotIn(color + " telescope", content)
 
+    async def test_semantic_group_recall_uses_only_local_topic(self):
+        from services.routing import Decision
+        await self.store.set_enabled(-100, True, 7)
+        for mid, topic, day in [(2, 12, "Monday"), (3, 13, "Friday"), (120, 12, "Tuesday")]:
+            await self.store.store_message({
+                "chat_id": -100, "thread_id": topic, "message_id": mid, "sender_key": "u:12",
+                "sender_id": 12, "display_name": "Sam", "text": f"Movie night on {day}",
+                "timestamp": time.time(), "ingested_at": time.time(),
+            })
+        with (patch("services.media.decide", return_value=Decision("recall", "text", "Movie night")) as router,
+              patch("handlers.chat.plan_request") as web):
+            model = await self.run_chat("@tardbot Movie night, where did we land?", AsyncMock(return_value="Monday."))
+        self.assertTrue(router.await_args.kwargs["group"])
+        web.assert_not_called()
+        evidence = model.await_args.args[0][-1]["content"]
+        self.assertIn("Movie night on Monday", evidence)
+        self.assertNotIn("Friday", evidence)
+        self.assertNotIn("Tuesday", evidence)
+
     async def test_chat_exposes_memory_only_after_opt_in_and_retrieves_on_tool_call(self):
         async def no_memory_tools(_messages, _client, tool_handler=None,
                                   tool_schemas=None, **_kwargs):

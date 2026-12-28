@@ -189,18 +189,27 @@ def _video_link(text):
     return ""
 
 
-async def route_turn(message, text, bot, clients, *, prior_messages=None, images=None, guest=False, crawler=None):
+async def route_turn(message, text, bot, clients, *, prior_messages=None, images=None, guest=False, group=False, crawler=None):
     """Only the speaker's own voice note can become a new request."""
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     item = attachment(message) or attachment(parent)
     media = "image" if images else item[0] if item else ""
     protected = getattr(message, "has_protected_content", False)
-    decision = Decision() if protected else await decide(clients, text, media=media, prior_messages=prior_messages)
+    if protected or reading_request(text) is not None:
+        decision = Decision()
+    elif media and _EXTRACT.fullmatch(text.strip()):
+        decision = Decision("extract", "text")
+    else:
+        decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group)
     prepared = await prepare(message, text, bot, clients, guest=guest, crawler=crawler, decision=decision, images=images)
     if prepared and prepared.spoken:
         if getattr(message, "forward_origin", None) or getattr(message, "is_automatic_forward", False):
             return Decision(), Prepared(direct=prepared.request)
-        decision = await decide(clients, prepared.request, prior_messages=prior_messages)
+        literal = reading_request(prepared.request)
+        if literal is not None:
+            decision = Decision("read", "voice", literal)
+        else:
+            decision = await decide(clients, prepared.request, prior_messages=prior_messages, group=group)
         if not guest:
             literal = reading_request(prepared.request, decision)
             if literal is not None:

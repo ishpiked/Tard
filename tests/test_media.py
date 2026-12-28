@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -158,6 +159,64 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             clients = self.clients(lambda r: response, "munito", backup=False)
             self.assertEqual(await decide(clients, "Tell me the headlines"), Decision())
 
+    async def test_only_unambiguous_chat_skips_the_extra_model_call(self):
+        clients = self.clients(lambda r: _choice("lookup"), "munito")
+        for text in ("I finally got the job!", "I got a news to tell you", "Can I vent?",
+                     "Good morning!", "what is 23 * 8"):
+            await decide(clients, text)
+        self.assertEqual(self.calls, [])
+        for text in ("I got news. Also search for the standings", "I got the job, send a voice note",
+                     "The headlines today have me rattled."):
+            self.assertEqual((await decide(clients, text)).intent, "lookup")
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_direct_transcription_and_reading_skip_classifier(self):
+        def handle(request):
+            if request.url.path.endswith("/transcriptions"):
+                return httpx.Response(200, json={"text": "Read this aloud: Good morning"})
+            return httpx.Response(200, content=_wav())
+
+        clients = self.clients(handle, "munito", "groq")
+        voice = _message(voice=self.file, caption="transcribe this")
+        reading = _message(text="Read this aloud: Good morning")
+        spoken = _message(voice=self.file)
+        for message in (voice, reading, spoken):
+            update, context = self.conversation(message, clients)
+            context.bot.send_chat_action = AsyncMock()
+            with patch("handlers.chat.send_answer", AsyncMock()) as send:
+                await chat(update, context)
+                send.assert_not_awaited()
+            context.bot.send_chat_action.assert_awaited_once()
+        self.assertEqual([r.url.host for r in self.calls], ["groq.test"] * 4)
+        voice.reply_text.assert_awaited_once()
+        voice.reply_voice.assert_not_awaited()
+        reading.reply_voice.assert_awaited_once()
+        spoken.reply_voice.assert_awaited_once()
+
+    async def test_typing_runs_during_routing_and_stops_on_cancellation(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def typing(*args):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def stalled(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        update, context = self.conversation(_message(text="Tell me the news"), None)
+        with (patch("handlers.chat._keep_typing", typing),
+              patch("handlers.chat.route_turn", stalled)):
+            task = asyncio.create_task(chat(update, context))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await asyncio.wait_for(stopped.wait(), 1)
+
     async def test_auto_ocr_keeps_image_and_question_and_does_not_expose_contents_to_search(self):
         def handle(request):
             if request.url.path == "/v1/ocr":
@@ -203,6 +262,65 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(spoken_answer("give me code", "An example."))
         self.assertFalse(spoken_answer("reply in voice", "Sorry about that", failed=True))
         self.assertEqual(spoken_answer("whisper", "**Good morning.**"), "[whisper] Good morning.")
+
+    async def test_short_voice_requests_reach_groq_and_telegram(self):
+        def handle(request):
+            if request.url.host == "groq.test":
+                return httpx.Response(200, content=_wav())
+            self.assertTrue(json.loads(request.content)["stream"])
+            return _stream("Testing, one two. Still here.")
+
+        clients = self.clients(handle, "munito", "groq")
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.send_answer", AsyncMock()) as send):
+            for text in ("speak something", "send a vn", "can I hear your voice?", "ek vn bhej"):
+                message = _message(text=text)
+                if text == "send a vn":
+                    message.reply_to_message = _message(text="Testing this out.", from_user=NS(id=99))
+                update, context = self.conversation(message, clients)
+                await chat(update, context)
+                message.reply_voice.assert_awaited_once()
+                self.assertIn(b"OpusHead", message.reply_voice.await_args.kwargs["voice"])
+                context.application.bot_data["search_client"].search.assert_not_awaited()
+            send.assert_not_awaited()
+        self.assertEqual(len(self.calls), 8)
+        for text in ("How do I send a VN?", "don't send a vn", "He said 'send a vn'",
+                     "If I send a vn does it cost money?", "send a vn? no audio, just text"):
+            self.assertFalse(voice_request(text, decision=Decision("chat", "voice"))[1], text)
+        self.assertEqual(voice_request("send a vn and tell me a joke", decision=Decision("chat", "text")),
+                         ("tell me a joke", True))
+        self.assertEqual(spoken_answer("speak something", "Yo!"), "Yo!")
+
+    async def test_spoken_lookup_keeps_sources_out_of_audio(self):
+        def handle(request):
+            if request.url.host == "groq.test":
+                self.assertEqual(json.loads(request.content)["input"], "It leaves at noon.")
+                return httpx.Response(200, content=_wav())
+            if json.loads(request.content).get("stream"):
+                return _stream("It leaves at noon. [1]")
+            return _choice("lookup", "voice")
+        clients = self.clients(handle, "munito", "groq")
+        message = _message(text="Reply in a VN, when does the Bergen ferry leave?")
+        update, context = self.conversation(message, clients)
+        search = context.application.bot_data["search_client"].search
+        search.return_value = SearchOutcome("ok", (
+            SearchResult("Schedule", "https://ferry.example/times", "The ferry leaves at noon."),
+        ), "Bergen ferry")
+        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.send_answer") as send:
+            await chat(update, context)
+        search.assert_awaited_once()
+        message.reply_voice.assert_awaited_once()
+        self.assertEqual(message.reply_voice.await_args.kwargs["caption"], "[1] https://ferry.example/times")
+        send.assert_not_called()
+
+    async def test_missing_groq_does_not_silently_claim_voice_delivery(self):
+        clients = self.clients(lambda request: _stream("Testing, one two."), "munito")
+        message = _message(text="send a vn")
+        update, context = self.conversation(message, clients)
+        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()) as send:
+            await chat(update, context)
+        self.assertIn("couldn't send", send.await_args.args[1])
+        message.reply_voice.assert_not_awaited()
 
     async def test_requested_answer_and_literal_fall_back_once(self):
         clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)

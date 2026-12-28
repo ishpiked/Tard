@@ -312,6 +312,12 @@ def plan_research_angles(
     ))
 
     info = getattr(request, "understanding", None)
+    if info and info.domain == "academic" and info.questions:
+        for idx, variant in enumerate(info.variants):
+            add(f"paper_{idx}", variant, "openalex")
+            add(f"study_{idx}", variant, "rasp" if include_rasp else "mwmbl")
+        add("study_reporting", entity, "bing_news")
+        return tuple(angles[:max_angles])
     if info and info.relation:
         for idx, variant in enumerate(info.variants):
             add(f"pages_{idx}", variant, "rasp" if include_rasp else "mwmbl")
@@ -744,6 +750,38 @@ def plan_linked_angles(
     return tuple(angles[:max(1, max_angles)]), related
 
 
+def recovery_angles(request, seen, *, searxng=False):
+    """Try different provider and query pairs, using only screened public terms."""
+    info = request.understanding
+    subject = request.entity.strip()
+    if (not info or request.urls or not subject or request.intent in {"market", "weather", "url", "research_followup"}
+            or re.search(r"@|https?://|www\.|[\r\n]", subject, re.I)):
+        return ()
+    queries = list(info.variants)
+    if info.relation == "valuation":
+        surname = info.player.split()[-1]
+        queries = [f"{surname} market value", f"{surname} valor mercado millones", *queries]
+    if not queries:
+        suffix = "documentation" if info.domain == "technical" else "details"
+        queries.append(f"{subject} {suffix}")
+    pairs = []
+    if searxng:
+        pairs.append(("searxng", queries[0]))
+    if info.domain == "academic":
+        pairs.extend(("openalex", query) for query in queries[:2])
+    pairs.extend(("bing_news", query) for query in queries[:2])
+    pairs.extend(("mwmbl", query) for query in (subject, *queries[:2]))
+    pairs.append(("wiki", subject))
+    used = set(seen)
+    angles = []
+    for kind, query in pairs:
+        key = kind, query.lower()
+        if key not in used and len(query) <= 230:
+            angles.append(ResearchAngle(f"recovery_{len(angles)}", query, kind))
+            used.add(key)
+    return tuple(angles[:4])
+
+
 def select_linked_pages(
     crawled_pages: dict,
     existing_urls: set[str],
@@ -866,6 +904,7 @@ async def run_swarm_wave_detailed(
     deadline: float,
     searxng_runner=None,
     stop_on_schedule=False,
+    standings_ready=None,
     max_concurrent: int = 8,
 ) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
     """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
@@ -987,6 +1026,13 @@ async def run_swarm_wave_detailed(
     tasks = [asyncio.create_task(run_one(a)) for a in angles]
     try:
         loop = asyncio.get_running_loop()
+        if standings_ready:
+            table = next((t for t, a in zip(tasks, angles) if a.kind == "standings"), None)
+            if table:
+                await asyncio.wait([table], timeout=max(0, deadline - loop.time()))
+                if table.done() and not table.cancelled() and standings_ready(table.result()[1]):
+                    # The caller can render the table without any other source.
+                    deadline = loop.time()
         if stop_on_schedule:
             team = next((t for t, a in zip(tasks, angles) if a.kind == "sports_team"), None)
             if team:

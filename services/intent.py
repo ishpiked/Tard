@@ -44,6 +44,12 @@ _ACK = re.compile(
     r"understood|alright|fair enough|lol|lmao|acha|accha|theek hai|shukriya)[\s!,.]*)+",
     re.I,
 )
+_BARE_GREETING = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|hiya|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+today)?|what(?:'s| is)\s+up|wsg|wyd)\W*$",
+    re.IGNORECASE,
+)
+_PURE_MATH = re.compile(r"^(?:what(?:'s| is)\s+)?[\d\s+\-*/^().=]+$", re.IGNORECASE)
 _FOLLOWING_LOOKUP = re.compile(
     r"(?:(?:[.!?;]+\s+)|\b(?:and then|then|but|also|and also|and|actually)\s*,?\s+)"
     r"(?:please )?(?:(?:can|could|would) you )?"
@@ -67,6 +73,19 @@ def request_body(text):
 
 def acknowledgement(text):
     return bool(text and _ACK.fullmatch(text.strip()))
+
+
+def greeting_or_math(text):
+    return bool(_BARE_GREETING.match(text) or _PURE_MATH.match(text))
+
+
+def simple_conversation(text):
+    """Only skip classification if a conversational cue covers the whole turn."""
+    body = request_body(text).rstrip(" .!?")
+    if _CELEBRATION.fullmatch(body):
+        return True
+    match = _LISTEN.match(body)
+    return bool(match and body[match.end():].lower() in {"", " to tell you", " to share"})
 
 
 def conversation_cue(text):

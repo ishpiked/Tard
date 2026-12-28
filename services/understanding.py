@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from difflib import get_close_matches
 from urllib.parse import urlsplit
 
-from services.crawler import detect_sports_league, detect_sports_team, wants_fixture
+from services.crawler import detect_market_query, detect_sports_league, detect_sports_team, wants_fixture
 
 
 def publisher(url):
@@ -31,6 +31,7 @@ class QueryProfile:
     player: str = ""
     variants: tuple[str, ...] = ()
     relation: str = ""
+    questions: tuple[str, ...] = ()
 
 
 _LEADERS = re.compile(
@@ -58,7 +59,7 @@ _SOURCE_TYPES = (
     ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?"),
 )
 _CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this (?:week|year|season)|live|upcoming|right now|price)\b", re.I)
-_FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market value|transfermarkt valuation)\b", re.I)
+_FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market (?:value|price)|transfermarkt valuation)\b", re.I)
 _OFFICE = re.compile(r"\b(prime minister|president|governor|chancellor|mayor) of (?:the )?([\w '’.-]{2,55})$", re.I)
 _PERIOD = re.compile(r"\b(" + "|".join(month_name[1:]) + r")\s+((?:19|20)\d\d)\b", re.I)
 _DEATHS = re.compile(r"\b(actors?|actress(?:es)?|singers?|musicians?|artists?|directors?|athletes?|footballers?|writers?)\b", re.I)
@@ -72,10 +73,11 @@ def fact_focus(text):
     if (role := _DEATHS.search(text)) and _PERIOD.search(text) and re.search(
             r"\b(?:died|deaths?|passed away|obituaries)\b", text, re.I):
         return "obituaries", re.sub(r"(?<!s)s$|(?<=ss)es$", "", role[1].lower())
-    if _FEE.search(text) and not re.search(
-            r"\b(?:stocks?|currency|shares?|crypto|bank|wire|money|bitcoin|cap|company|gold|dollars? per)\b", text, re.I):
+    if _FEE.search(text) and not detect_market_query(text) and not re.search(
+            r"\b(?:stocks?|currency|shares?|crypto|bank|wire|money|bitcoin|cap|company|gold|dollars? per|"
+            r"kg|per|oil|rice|gas|estate|housing|phones?|cars?|laptop|iphone|samsung|silver|wheat)\b", text, re.I):
         name = re.sub(r"^(?:(?:what['’]?s|what is|how much is|tell me|show me|the|current|latest|player|footballer|football|of|for|"
-                      r"transfer (?:price|fee|value)|market value|release clause|transfermarkt valuation)\s+)+", "", text, flags=re.I)
+                      r"transfer (?:price|fee|value)|market (?:value|price)|release clause|transfermarkt valuation)\s+)+", "", text, flags=re.I)
         name = re.sub(r"(?:['’]s)?\s+(?:(?:current|latest) )?" + _FEE.pattern + "$", "", name, flags=re.I)
         if (re.fullmatch(r"[^\W\d_][\w’'.-]*(?: [^\W\d_][\w’'.-]*){0,4}", name)
                 and not re.search(r"\b(?:it|him|her|he|them|his|their|what|is|of|for|value|price|transfer)\b", name, re.I)
@@ -181,7 +183,10 @@ def profile(query, entity, intent, multiple):
     focus, subject = fact_focus(query)
     if focus == "valuation":
         domain, topic, player, current = "sports", focus, subject, True
-        variants = [f"{subject} {_FEE.search(query)[0]}", f"{subject} market value",
+        attribute = _FEE.search(query)[0]
+        if attribute.lower() == "market price":
+            attribute = "market value"
+        variants = [f"{subject} {attribute}", f"{subject} market value",
                     f"{subject} valor de mercado", f"{subject} Transfermarkt"]
     elif focus == "officeholder":
         domain, topic, current = "government", focus, True

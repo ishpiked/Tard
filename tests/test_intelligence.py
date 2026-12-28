@@ -98,6 +98,104 @@ class Retrieval(unittest.IsolatedAsyncioTestCase):
         page = CrawledPage(base.url, text="Pau Cubarsí has a market value of €20 million.")
         self.assertIn("€20 million", client._merge_crawled_page(base, page, request).content)
 
+    async def test_player_price_tries_another_publisher_after_block_and_bad_match(self):
+        def get(r):
+            if r.url.host == "rasp.example" and "/link" not in r.url.path:
+                return httpx.Response(200, json={"items": [
+                    {"title": "Pau Cubarsi market value", "url": "https://blocked.example/details",
+                     "snippet": "A market value for Pau Cubarsi is available today."},
+                    {"title": "Pau Cubarsi profile", "url": "https://unrelated.example/story",
+                     "snippet": "Pau Cubarsi was in the starting team on Sunday."},
+                ]})
+            if r.url.host == "blocked.example":
+                return httpx.Response(403)
+            if r.url.host == "unrelated.example":
+                return article("Pau Cubarsí has a release clause of €500 million. His net worth is €50 million.")
+            if r.url.host == "www.bing.com" and r.url.params.get("q") == "cubarsi market value":
+                return httpx.Response(200, text=(
+                    "<rss><channel><item><title>Players rise in market value</title>"
+                    "<link>https://league.example/roundup</link><description>A market value update"
+                    " for the league.</description></item></channel></rss>"
+                ))
+            if r.url.host == "league.example":
+                return article("Pau Cubarsí has a market value of €42 million.", "Player market values")
+            return httpx.Response(404)
+
+        client = self.client(get, max_crawl_pages=4)
+        question = "what's the market price of pau cubarsi"
+        request = build_search_request(question)
+        self.assertEqual(request.understanding.player, "pau cubarsi")
+        lookup, raw, evidence = await self.answer(client, request)
+        self.assertIsNone(raw)
+        self.assertEqual(self.urls.count("https://blocked.example/details"), 1)
+        self.assertIn("https://unrelated.example/story", self.urls)
+        self.assertIn("€42 million", evidence)
+        self.assertNotIn("€500 million", evidence)
+        self.assertNotIn("€50 million", evidence)
+        self.assertIn("league.example/roundup", lookup.resolve("Estimated at €42 million [1]."))
+        self.assertEqual(build_search_request("market price of Bitcoin").intent, "market")
+        product = build_search_request("market price of desk lamps", decision=Decision("product", "text", "desk lamps"))
+        self.assertEqual(product.intent, "product")
+
+    async def test_scenario_questions_retrieve_separate_abstracts_without_style_words(self):
+        question = "concise no spin during nuclear winter will berries grow? How many ppl will die of famine"
+        def get(r):
+            if r.url.host != "api.openalex.org":
+                return httpx.Response(403)
+            query = r.url.params["search"]
+            if "berries" in query:
+                title, topic = "Berry growth in nuclear winter", "berries"
+                text = "Some berries grow poorly in the nuclear winter simulation."
+            elif "famine" in query:
+                title, topic = "Famine model", "famine"
+                text = "Famine during nuclear winter depends on model assumptions about food distribution."
+            else:
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(200, json={"results": [{
+                "title": title, "doi": "https://doi.org/study/" + topic,
+                "abstract_inverted_index": {word: [i] for i, word in enumerate(text.split())},
+            }]})
+
+        request = build_search_request(question)
+        self.assertEqual(request.entity, "nuclear winter")
+        self.assertEqual(request, build_search_request(question, decision=Decision("study", "text", "nuclear winter")))
+        client = self.client(get)
+        lookup, raw, evidence = await self.answer(client, request)
+        self.assertIsNone(raw)
+        self.assertIn("Some berries grow poorly", evidence)
+        self.assertIn("model assumptions", evidence)
+        self.assertNotIn("concise", str(self.urls))
+        self.assertEqual({r.coverage for r in lookup.outcome.results}, {"abstract"})
+        self.assertFalse(any(r.crawled for r in lookup.outcome.results))
+        self.assertIsNone(build_search_request("Stay offline. " + question, decision=Decision("study")))
+        self.assertIsNone(build_search_request(question + " my token is 12345678", decision=Decision("study")))
+
+    async def test_crawl_keeps_a_short_structured_offer_and_respects_denial(self):
+        def get(r):
+            markup = '<script type="application/ld+json">' + json.dumps({
+                "@type": "Product", "name": "Orion lamp", "offers": {"price": 39, "priceCurrency": "USD"},
+            }) + "</script>"
+            return html(markup, "Access Denied" if r.url.path == "/blocked" else "Orion")
+
+        client = self.client(get)
+        urls = ["https://shop.example/lamp", "https://shop.example/blocked"]
+        pages = await client.crawler.crawl_many(urls, deadline=asyncio.get_running_loop().time() + 4)
+        self.assertEqual(list(pages), urls[:1])
+        self.assertIn("Orion lamp: 39 USD", pages[urls[0]].text)
+
+    async def test_study_outage_allows_background_without_unverified_numbers_or_links(self):
+        question = "During a drought will oats grow? How much yield is lost?"
+        request = build_search_request(question, decision=Decision("study", "text", "drought"))
+        client = SimpleNamespace(search=AsyncMock(return_value=SearchOutcome("empty", (), question)))
+        lookup, raw, _ = await self.answer(client, request)
+        self.assertIsNone(raw)
+        self.assertTrue(lookup.background_only)
+        result = lookup.resolve("Growth depends on moisture. [1](https://example.net)")
+        self.assertEqual(result, "Growth depends on moisture.")
+        self.assertNotIn("43%", lookup.resolve("Losses will be 43%."))
+        _, raw, _ = await self.answer(client, build_search_request("market price of Pau Cubarsi"))
+        self.assertIn("verify", raw)
+
     async def test_news_citation_is_clickable_in_plain_fallback_without_duplicate_footer(self):
         url = "https://news.google.com/rss/articles/" + "a" * 235
         result = SearchResult("News", url, "Story", source="google_news_rss")

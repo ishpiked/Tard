@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
+USER_REQUEST_INTERVAL_SECONDS = 1.0
+
 
 @dataclass
 class _Request:
@@ -27,7 +29,7 @@ class _UserQueue:
 class UserRequestQueue:
     def __init__(
         self,
-        interval_seconds=5.0,
+        interval_seconds=USER_REQUEST_INTERVAL_SECONDS,
         max_concurrent=16,
         max_pending_per_user=3,
         max_pending_global=128,

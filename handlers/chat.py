@@ -58,7 +58,7 @@ from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup
 from services.slang import add_slang_hint
-from services.speech import deliver_voice, spoken_answer, voice_request
+from services.speech import deliver_voice, direct_voice, spoken_answer, voice_request, voice_sources
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -228,6 +228,10 @@ async def chat(
             media = request_image(update.effective_message) or previous
             context_started = time.perf_counter()
             model_timings = {}
+            answer_started = asyncio.Event()
+            typing_task = asyncio.create_task(
+                _keep_typing(context, update.effective_chat.id, answer_started)
+            )
             try:
                 history = conversation_history(context, update)
                 history_version = conversation_version(context, update)
@@ -237,7 +241,7 @@ async def chat(
                 scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
                 decision, prepared = await route_turn(
                     message, intent_text, context.bot, context.application.bot_data.get("model_client"),
-                    images=media, prior_messages=scoped,
+                    images=media, prior_messages=scoped, group=group,
                     crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                 )
                 if prepared:
@@ -261,11 +265,15 @@ async def chat(
                 if wants_voice:
                     current_text = intent_text = clean_request
                 recall = None
-                if group and not prepared and not media:
+                if group and (not prepared or prepared.spoken) and not media:
                     recall = recall_request(
                         intent_text, scope[0], getattr(update.effective_user, "id", None),
                         getattr(getattr(message, "sender_chat", None), "id", None),
                     )
+                    if not recall and decision.intent == "recall":
+                        topic = decision.focus if decision.focus in intent_text else ""
+                        recall = ({"mode": "search", "query": topic[:120], "limit": 6}
+                                  if topic else {"mode": "recent", "limit": 6})
                 message_context = await user_message(
                     update,
                     context,
@@ -295,7 +303,6 @@ async def chat(
                     (time.perf_counter() - context_started) * 1000,
                     (len(messages) - 2) // 2,
                 )
-                answer_started = asyncio.Event()
                 generation_started_at = time.perf_counter()
                 preview = None
                 draft_session = {"stopped": False, "generation_task": None}
@@ -324,14 +331,6 @@ async def chat(
                         preview,
                         draft_session,
                     )
-                typing_task = asyncio.create_task(
-                    _keep_typing(
-                        context,
-                        update.effective_chat.id,
-                        answer_started,
-                    )
-                )
-
                 search_client = context.application.bot_data.get(
                     "search_client"
                 )
@@ -386,11 +385,15 @@ async def chat(
 
                 if wants_voice:
                     messages[0]["content"] += (
-                        "\nFor a spoken reply, use a few short natural sentences, no formatting or stage "
-                        "directions. Keep necessary citations, code or tables intact for text delivery."
+                        "\nWrite the actual words to speak. Keep it short, conversational and easy to say. "
+                        "If they just want to hear you, riff on this moment in one line. No introduction, "
+                        "stage directions, claims of sending audio or challenges to the user. "
+                        "Keep required source markers. The app handles audio and citations."
                     )
 
                 async def on_text_delta(text):
+                    if getattr(lookup, "background_only", False):
+                        return
                     if text.strip():
                         answer_started.set()
                     if preview is not None:
@@ -438,7 +441,7 @@ async def chat(
                     )
                     if (
                         group
-                        and not media and not video and not prepared
+                        and not media and not video and (not prepared or (prepared.spoken and recall))
                         and group_memory_store is not None
                         and await group_memory_store.is_enabled(update.effective_chat.id)
                     ):
@@ -447,7 +450,7 @@ async def chat(
                         tool_schemas.append(PROFILE_PHOTO_TOOL)
                     if lookup.optional:
                         tool_schemas.append(WEB_SEARCH_TOOL)
-                    if group and not answer and not prepared and not (search_request and not lookup.optional):
+                    if group and not answer and (not prepared or (prepared.spoken and recall)) and not (search_request and not lookup.optional):
                         add_group_discussion(
                             messages, update, context, intent_text, seen,
                             before_time=before_time, history=prior,
@@ -528,8 +531,6 @@ async def chat(
                 finally:
                     unregister_rich_draft(context.application, draft_key)
                     answer_started.set()
-                    typing_task.cancel()
-                    typing_task.add_done_callback(_observe_background_task)
                     if preview_task is not None:
                         preview_task.cancel()
                         try:
@@ -548,6 +549,10 @@ async def chat(
                 log_generation_error(error)
                 await update.message.reply_text("Something went wrong. Try again.")
                 return
+            finally:
+                answer_started.set()
+                typing_task.cancel()
+                typing_task.add_done_callback(_observe_background_task)
 
             if not answer.strip():
                 await update.message.reply_text("No response received.")
@@ -558,13 +563,16 @@ async def chat(
                 delivered = None
                 if wants_voice and not getattr(message, "has_protected_content", False):
                     outcome = getattr(lookup, "outcome", None)
+                    body, caption = voice_sources(answer, outcome)
                     spoken = spoken_answer(
-                        intent_text, answer, failed=bool(outcome and getattr(outcome, "status", None) != "ok"),
+                        intent_text, body, failed=bool(outcome and getattr(outcome, "status", None) != "ok"),
                     )
                     if spoken:
-                        delivered = await deliver_voice(message, context.application.bot_data.get("model_client"), spoken)
+                        delivered = await deliver_voice(message, context.application.bot_data.get("model_client"),
+                                                        spoken, caption=caption)
                 if delivered is None:
-                    delivered = await send_answer(update.message, answer, context.bot)
+                    notice = "I couldn't send that as audio.\n\n" if wants_voice and direct_voice(intent_text) else ""
+                    delivered = await send_answer(update.message, notice + answer, context.bot)
                 answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()
                 logger.info(
                     "Telegram answer delivery (duration_ms=%.1f).",

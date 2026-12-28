@@ -33,7 +33,7 @@ from services.addressing import ContextMedia
 from services.budget import RequestBudgets
 from services.dedupe import UpdateDedupe
 from services.model import create_client
-from services.queue import UserRequestQueue
+from services.queue import USER_REQUEST_INTERVAL_SECONDS, UserRequestQueue
 from services.events import GroupEventQueue
 from services.group_memory import GroupMemoryStore
 from services.messaging import stop_message_generation
@@ -48,7 +48,6 @@ MAX_CONCURRENT_REQUESTS = 16
 MAX_PENDING_REQUESTS_PER_USER = 3
 MAX_PENDING_REQUESTS_GLOBAL = 128
 MAX_REQUEST_QUEUE_WAIT_SECONDS = 60.0
-USER_REQUEST_INTERVAL_SECONDS = 5.0
 ALLOWED_UPDATES = [
     "message",
     "edited_message",

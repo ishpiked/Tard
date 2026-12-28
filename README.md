@@ -15,10 +15,9 @@ context when available, and Telegram rich messages.
 - Keeps bounded conversation history separately for each chat and forum topic.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
-- Processes independent users concurrently, with at most 16 active request
-  jobs. Requests from the same user are kept in order and start at least five
-  seconds apart; extra requests wait silently instead of receiving a limit
-  warning.
+- Processes up to 16 requests concurrently. Requests from one user run in
+  order, with at least one second between start times. A reply that takes
+  longer than a second adds no further pacing delay before the next request.
 - In groups, responds when mentioned (by bot username or the `@tard` alias) or when a user replies to one of the bot's
   text or rich messages.
 - Follows recent group discussion by topic and distinguishes members even when
@@ -156,13 +155,20 @@ To enable Rasp for web discovery and article retrieval, set `RASP_BASE_URL`
 and `RASP_API_KEY` together. With both blank, public providers and the
 direct reader can still run. Tard sends the Rasp API key in
 the `X-API-Key` header, never in the URL, and does not follow redirects.
-Tard asks the configured chat provider to classify the latest request before
-answering. This step has a 3.5 second budget. It can see the current words,
-the attachment type and a screened prior public question from the same
+For ambiguous turns Tard asks the configured chat provider to classify the
+request and choose text or audio independently. This step has a 3.5 second
+budget. It can see the current words, whether this is a group, the attachment
+type and a screened prior public question from the same
 conversation. It receives no file payload, profile, group transcript or
 assistant reply. A photo or recording being analyzed supplies evidence only.
-Simple greetings, links and long messages skip classification. If it fails,
-local routing and the existing optional search tool remain available.
+Simple greetings, arithmetic, clear personal announcements, literal readings
+and direct file extraction requests skip the extra model call. Links and
+long messages also bypass classification. If classification fails, local
+routing and the optional search tool remain available. Regular chats show
+typing while Tard decides how to respond and processes attachments.
+Questions about a group's own decisions or earlier messages stay local to
+the chat and topic. When saved memory is enabled, the bot can look up the
+topic even if the question doesn't use a standard recall phrase.
 
 Sharing news keeps the conversation going. Asking for world trends requests
 a current briefing, and “try again” can repeat a screened public lookup.
@@ -192,10 +198,23 @@ valuations Tard checks passages on opened pages. A player estimate alone
 cannot establish an agreed transfer fee. Public sources can disagree,
 restrict access or provide incomplete coverage.
 
+When pages are blocked or irrelevant, Tard can spend remaining page slots
+on other publishers discovered with different searches. Site restrictions,
+the deadline and the total page budget still apply. The reader can also
+recover a product offer from structured data on a short page.
+
+For scientific scenarios Tard separates questions about a shared subject
+and can retain research abstracts when full articles are unavailable.
+Abstracts are labelled separately. If retrieval fails for a general science
+question, Tard can still explain principles without supplying unverified
+figures or citations. Requests for current data or explicit sources still
+report a failed check.
+
 For player totals, the bot checks the competition and season before reading
 scoring tables. It can answer directly when two sources agree on leaders
 and totals. Completed games and future fixtures use different filters.
-A simple standings request can be answered from a single structured table.
+A simple standings request can finish as soon as a structured table passes
+validation, cancelling any outstanding searches.
 Coverage depends on competition, date, provider access and available rows.
 
 Direct URLs skip search discovery. Use “follow links” or “research” to explore
@@ -224,6 +243,11 @@ including relevant links found on the first pages. Blocked pages count
 toward the limit. Set `SEARCH_DEADLINE_SECONDS` and `SEARCH_MAX_CRAWL_PAGES`
 to adjust these limits. A slow or failed source does not discard results
 from other providers.
+
+For a daily world news briefing, Tard starts opening articles without a
+second round of searches when at least eight recent links from three
+publishers fill the configured page budget. After reading five dated articles
+from at least two publishers, it gives additional links up to 1.8 seconds.
 
 For a club's next match, Tard checks upcoming fixtures across competitions
 unless the question names a league. A reply to the bot's result can narrow
@@ -459,9 +483,11 @@ to 20 MB here. Images use the smaller limit described above.
   If native video is unavailable, the bot sends up to four timestamped
   frames to a configured, compatible image model and labels the result.
   Brief events and movement between frames may be missed.
-* Say “Read this aloud: Welcome home!” or reply to text with “read this
-  aloud”. “Reply in voice and tell me a short story” requests a spoken
-  answer. The default `VOICE_REPLY_MODE=auto` also allows short spoken
+* Try “speak something” or “send a vn” for a short voice note. Say
+  “Read this aloud: Welcome home!” or reply to text with “read this aloud”
+  for a literal reading. “Reply in voice and tell me a short story” requests
+  a spoken answer. For short sourced answers, links go in the caption.
+  The default `VOICE_REPLY_MODE=auto` also allows short spoken
   demonstrations such as pronunciation or acting a line. Use `explicit`
   for speech only on request. Set it to `voice_notes` to
   prefer speech for short, suitable replies to incoming voice notes.

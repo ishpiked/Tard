@@ -639,7 +639,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 await edit_stream.set_status("Writing the answer")
 
             async def on_text_delta(text):
-                if edit_stream is not None:
+                if edit_stream is not None and not getattr(lookup, "background_only", False):
                     await edit_stream.add_text(text)
 
             async def on_text_reset():

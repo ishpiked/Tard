@@ -731,6 +731,7 @@ class FallbackHit:
     author: str = ""
     extra_facts: tuple[str, ...] = ()
     extra_tables: tuple[str, ...] = ()
+    abstract: bool = False
 
 
 class _TTLCache:
@@ -1016,7 +1017,9 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
                 price = offer.get("price")
                 currency = offer.get("priceCurrency") or ""
                 avail = str(offer.get("availability") or "").rsplit("/", 1)[-1]
-                if price is not None:
+                if (name and isinstance(price, (str, float, int)) and not isinstance(price, bool)
+                        and re.fullmatch(r"\d+(?:[.,]\d+)*", str(price).strip())
+                        and isinstance(currency, str)):
                     fact = f"{name}: {price} {currency}".strip()
                     if avail:
                         fact += f" ({avail})"
@@ -1725,6 +1728,15 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         (title_blocked and word_count < 120 and not parser.tables and not ld["faqs"])
         or (pattern_blocked and word_count < 35 and not parser.tables and not ld["faqs"] and len(raw_text) < 40_000)
     )
+    # A short product page can carry a complete offer in its structured data.
+    # Check the original page for access challenges before adding any metadata.
+    adapter = ""
+    if word_count < 15 and not is_blocked:
+        offers = [fact for fact in ld["facts"][:6] if re.search(r": \d[\d.,]* [A-Z]{3}\b", fact)]
+        if offers:
+            adapter = "jsonld"
+            full_text = "\n".join([full_text, *offers]).strip()
+            word_count = len(full_text.split())
 
     return CrawledPage(
         url=url,
@@ -1745,6 +1757,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         links=links,
         canonical_url=canonical,
         meta_refresh=meta_refresh,
+        source_adapter=adapter,
     )
 
 
@@ -2963,7 +2976,7 @@ class WebCrawler:
                                     state["status"] = "restricted"
                                     return None
                                 if (page.word_count < 40 and not page.tables and not page.faqs
-                                        and not (page.text and page.source_adapter in {"json", "xml"})):
+                                        and not (page.text and page.source_adapter in {"json", "xml", "jsonld"})):
                                     best_thin = page
                                     state["status"] = "extraction_failed"
                                     break
@@ -3080,7 +3093,8 @@ class WebCrawler:
                         if failures is not None:
                             failures[url] = "extraction_failed"
                         continue
-                    if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs):
+                    if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs
+                            or (res.text and res.source_adapter in {"json", "xml", "jsonld"})):
                         pages[url] = res
                 if grace_deadline is None and len(pages) >= target_ready and pending:
                     grace_deadline = loop.time() + straggler_grace_seconds
@@ -5086,6 +5100,7 @@ async def fetch_openalex_fallback(
             url=url,
             content="\n".join(parts)[:1800],
             source="openalex",
+            abstract=bool(abstract),
             published_at=_parse_date(work.get("publication_date")),
             author=", ".join(a for a in authors if a)[:120],
         ))
