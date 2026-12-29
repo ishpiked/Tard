@@ -2,7 +2,7 @@
 import re
 from calendar import month_name
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import get_close_matches
 from urllib.parse import urlsplit
 
@@ -62,7 +62,34 @@ _CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this 
 _FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market (?:value|price)|transfermarkt valuation)\b", re.I)
 _OFFICE = re.compile(r"\b(prime minister|president|governor|chancellor|mayor) of (?:the )?([\w '’.-]{2,55})$", re.I)
 _PERIOD = re.compile(r"\b(" + "|".join(month_name[1:]) + r")\s+((?:19|20)\d\d)\b", re.I)
-_DEATHS = re.compile(r"\b(actors?|actress(?:es)?|singers?|musicians?|artists?|directors?|athletes?|footballers?|writers?)\b", re.I)
+_DEATHS = re.compile(
+    r"\b(celeb(?:s|rit(?:y|ies))?|famous (?:people|personalities)|public figures?|actors?|actress(?:es)?|"
+    r"singers?|musicians?|artists?|directors?|athletes?|footballers?|writers?|comedians?|rappers?|models?)\b", re.I,
+)
+_DEATH_EVENT = re.compile(r"\b(?:died|dies|deaths?|passed away|obituar(?:y|ies))\b", re.I)
+_RELATIVE_MONTH = re.compile(r"\b(this|current|last|previous) month\b", re.I)
+_CORRECT_ROLE = re.compile(r"(?:no[,\s]+)?i (?:mean|meant)\s+(.+?)\s*[.!?]*$", re.I)
+
+
+def obituary_query(text, prior=""):
+    """Resolve the requested calendar month before provider selection and caching."""
+    correction = _CORRECT_ROLE.fullmatch(text)
+    if correction and _DEATHS.fullmatch(correction[1]) and _DEATH_EVENT.search(prior):
+        text = _DEATHS.sub(correction[1], prior, count=1)
+    if not (_DEATH_EVENT.search(text) and _DEATHS.search(text)):
+        return ""
+    if not (text.endswith("?") or _DEATHS.match(text)
+            or re.search(r"\b(?:which|who|what|any|list|show|find|search|look up|check|names?)\b", text, re.I)):
+        return ""
+    relative = _RELATIVE_MONTH.search(text)
+    if relative:
+        month = datetime.now().astimezone().date().replace(day=1)
+        if relative[1].lower() in {"last", "previous"}:
+            month -= timedelta(days=1)
+        text = _RELATIVE_MONTH.sub(f"{month_name[month.month]} {month.year}", text)
+    if not _PERIOD.search(text):
+        return ""
+    return re.sub(r"\b(?:celebs?|famous (?:people|personalities)|public figures?)\b", "celebrity", text, flags=re.I)
 
 
 def fact_focus(text):
@@ -70,8 +97,9 @@ def fact_focus(text):
     text = text.strip(" .?!")
     if (office := _OFFICE.search(text)) and not re.search(r"\b(?:former|was|first|previous|next|last|history|election)\b", text, re.I):
         return "officeholder", office[2].strip()
-    if (role := _DEATHS.search(text)) and _PERIOD.search(text) and re.search(
-            r"\b(?:died|deaths?|passed away|obituaries)\b", text, re.I):
+    if (role := _DEATHS.search(text)) and _PERIOD.search(text) and _DEATH_EVENT.search(text):
+        if role[1].lower().startswith(("celeb", "public", "famous")):
+            return "obituaries", "celebrity"
         return "obituaries", re.sub(r"(?<!s)s$|(?<=ss)es$", "", role[1].lower())
     if _FEE.search(text) and not detect_market_query(text) and not re.search(
             r"\b(?:stocks?|currency|shares?|crypto|bank|wire|money|bitcoin|cap|company|gold|dollars? per|"
@@ -102,7 +130,7 @@ def correct_terms(query):
 def entities(text):
     core = re.sub(r"^(?:(?:what(?:'s| is| are)|how do|tell me about|compare|(?:the )?differences? between|(?:the )?spec(?:s|ifications) of|"
                   r"research|contrast|between|explain)\s+)+", "", text.strip(), flags=re.I)
-    core = re.sub(r"\s+(?:performance|specs?|specifications?|differences?|comparison|compare|benchmarks?)\W*$", "", core, flags=re.I)
+    core = re.sub(r"\s+(?:performance|specs?|specifications?|differences?|comparison|compare|benchmarks?|latest developments)\W*$", "", core, flags=re.I)
     sides = _PAIR.split(core.strip(" .?!"))
     if len(sides) == 2 and all(0 < len(side.split()) <= 6 for side in sides):
         return tuple(sides)
@@ -196,6 +224,9 @@ def profile(query, entity, intent, multiple):
         domain, topic = "biography", focus
         period = _PERIOD.search(query)[0].title()
         variants = [f"{subject} died {period}", f"{period} {subject} obituaries", f"Deaths in {period}"]
+        if subject == "celebrity":
+            variants[:2] = [f"celebrity deaths {period}", f"actors singers who died in {period}",
+                            f"entertainment obituaries {period}"]
     elif metric:
         now = datetime.now(timezone.utc)
         year = re.search(r"\b((?:19|20)\d{2})(?:[/–-]\d{2,4})?\b", query)

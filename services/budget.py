@@ -162,63 +162,51 @@ class RequestBudgets:
         return True
 
 
-def estimate_message_tokens(messages):
-    """Conservative char-based estimate; not provider billing truth."""
-    total_chars = 0
-    images = 0
+def _input_size(messages):
+    """Count prompt text and estimate tokens in one pass, without scanning encoded media."""
+    chars = overhead = images = untyped_chars = 0
     for message in messages:
+        overhead += 16  # Role and message structure
         content = message.get("content")
         if isinstance(content, str):
-            total_chars += len(content)
+            chars += len(content)
         elif isinstance(content, list):
             for part in content:
                 if not isinstance(part, dict):
+                    # Unstructured parts count only toward the raw character limit.
+                    untyped_chars += len(str(part))
                     continue
-                if part.get("type") == "text":
-                    total_chars += len(str(part.get("text") or ""))
-                elif part.get("type") == "image_url":
+                kind = part.get("type")
+                if kind == "text":
+                    chars += len(str(part.get("text") or ""))
+                elif kind == "image_url":
                     images += 1
-                elif part.get("type") == "video_url":
+                elif kind == "video_url":
                     images += 4
                 else:
-                    total_chars += len(str(part))
+                    chars += len(str(part))
         elif content is not None:
-            total_chars += len(str(content))
-        # small overhead for role/structure
-        total_chars += 16
-    return math.ceil(total_chars / ESTIMATED_CHARS_PER_TOKEN) + (images * IMAGE_TOKEN_ESTIMATE)
+            chars += len(str(content))
+    tokens = math.ceil((chars + overhead) / ESTIMATED_CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE
+    return chars + untyped_chars, tokens
 
 
-def _input_chars(messages):
-    total_chars = 0
-    for message in messages:
-        content = message.get("content")
-        if isinstance(content, str):
-            total_chars += len(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    total_chars += len(str(part.get("text") or ""))
-                elif isinstance(part, dict) and part.get("type") in {"image_url", "video_url"}:
-                    # image bytes are already capped at download time
-                    total_chars += 0
-                else:
-                    total_chars += len(str(part))
-        elif content is not None:
-            total_chars += len(str(content))
-    return total_chars
+def estimate_message_tokens(messages):
+    return _input_size(messages)[1]
 
 
 def remaining_input_chars(messages):
     """Space for extra text, accounting for images and message overhead."""
-    tokens = MAX_ESTIMATED_INPUT_TOKENS - estimate_message_tokens(messages)
-    return max(0, min(MAX_INPUT_CHARS - _input_chars(messages), tokens * ESTIMATED_CHARS_PER_TOKEN))
+    chars, tokens = _input_size(messages)
+    token_room = (MAX_ESTIMATED_INPUT_TOKENS - tokens) * ESTIMATED_CHARS_PER_TOKEN
+    return max(0, min(MAX_INPUT_CHARS - chars, token_room))
 
 
 def check_input_budget(messages):
-    if _input_chars(messages) > MAX_INPUT_CHARS:
+    chars, tokens = _input_size(messages)
+    if chars > MAX_INPUT_CHARS:
         return False, "chars"
-    if estimate_message_tokens(messages) > MAX_ESTIMATED_INPUT_TOKENS:
+    if tokens > MAX_ESTIMATED_INPUT_TOKENS:
         return False, "tokens"
     return True, None
 

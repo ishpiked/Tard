@@ -12,6 +12,7 @@ import openai
 from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
 from services.intent import acknowledgement, local_task, mask_quotes
 from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable, _retry_after
+from services.narration import Performance, narrate, performance_request, plain_script
 from services.search import without_sources
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,7 @@ _REQUEST = re.compile(
 )
 _TEXT = re.compile(r"\b(?:text only|in text|as text|text instead|prefer text|just text|"
                    r"(?:no|without|not (?:in|as)) (?:an? )?(?:audio|voice|vn)|"
-                   r"(?:don['’]?t|do not|never) (?:speak|read|send|reply|use|record|give|drop))\b", re.I)
+                   r"(?:don['’]?t|do not|never) (?:speak|read|say|narrate|whisper|send|reply|use|record|give|drop))\b", re.I)
 _STRUCTURE = re.compile(r"(?im)https?://|[|<\x60]|:::|~~~|[{}]|=>")
 _FAILURE = re.compile(r"\b(?:couldn['’]?t (?:verify|read|run|find|access|check|finish|generate)|"
                       r"can['’]?t (?:verify|access)|timed out|try again|something went wrong|"
@@ -104,6 +105,7 @@ def spoken_query(text):
 
 def reading_request(text, decision=None):
     """Return None for conversation or the literal text to read (possibly a reply)."""
+    text, _ = performance_request(text)
     if spoken_query(text):
         return None
     match = _SCRIPT.fullmatch(text.strip())
@@ -129,11 +131,11 @@ def reading_request(text, decision=None):
     return None
 
 
-def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None):
+def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None, style=Performance()):
     """A pending recording consumes only the next eligible turn from this speaker."""
     now = time.monotonic()
     pending = data.setdefault("recordings", {})
-    for key, deadline in tuple(pending.items()):
+    for key, (deadline, _) in tuple(pending.items()):
         if deadline < now:
             del pending[key]
     key = (scope, speaker)
@@ -148,17 +150,17 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
                 and 0 <= now - previous["at"] < 120 and not _WAIT.fullmatch(text.strip())
                 and re.search(r"\b(?:that|it|your (?:last |previous )?(?:reply|answer|message)|"
                               r"i (?:already )?(?:told|asked))\b", text, re.I)):
-            return ("reading", previous["assistant"]["content"])
+            return ("reading", previous["assistant"]["content"], style)
         if len(pending) >= 128:
             pending.pop(next(iter(pending)))
-        pending[key] = now + 120
-        return ("direct", "Send me the words you want me to record. You can also reply to a message with “read this aloud”.")
+        pending[key] = (now + 120, style)
+        return ("direct", "Send me the words you want me to record. You can also reply to a message with “read this aloud”.", style)
     if waiting and reading is None and not spoken_query(text):
         if re.fullmatch(r"(?:cancel|stop|never ?mind|nvm|forget it)[.!]?", text, re.I):
-            return ("direct", "Recording cancelled.")
+            return ("direct", "Recording cancelled.", style)
         if not (text.endswith("?") or text.startswith("/") or _text_only(text) or _REQUEST.search(text)
                 or re.match(r"(?i)^(?:search|look up|what|who|when|where|why|how|can you|tell me|instead)\b", text)):
-            return ("reading", text)
+            return ("reading", text, waiting[1])
     return None
 
 
@@ -168,6 +170,7 @@ def direct_voice(text):
 
 
 def voice_request(text, *, incoming_voice=False, decision=None):
+    text, _ = performance_request(text)
     if query := spoken_query(text):
         return query, True
     if direct_voice(text) or reading_request(text) is not None:
@@ -198,7 +201,7 @@ def voice_request(text, *, incoming_voice=False, decision=None):
 
 
 def spoken_answer(request, answer, *, failed=False, literal=False):
-    """Prepare the script locally. Never ask a model to paraphrase a literal reading."""
+    """Clean the source before the narration pass, retaining a usable local fallback."""
     if failed or not answer or (not literal and (answer == BUDGET_LIMIT_MESSAGE or _FAILURE.search(answer))):
         return ""
     if not literal and re.search(r"\b(?:code|json|csv|table|spreadsheet|source links?|commands?)\b", request, re.I):
@@ -207,6 +210,13 @@ def spoken_answer(request, answer, *, failed=False, literal=False):
     text = re.sub(r"(?im)^:::(?:note|warning|details|footer)?[ \t]*", "", text)
     text = re.sub(r"(?i)</?(?:b|strong|i|em|u|blockquote|h[1-6]|p)>|<br\s*/?>",
                   lambda m: "\n" if re.match(r"<(?:/h|/p|br)", m[0], re.I) else "", text)
+    if literal:
+        # A readable message may have inline labels, links or a Markdown table.
+        text = re.sub(r"(?<!\x60)\x60([^\x60\n]+)\x60(?!\x60)", r"\1", text)
+        text = re.sub(r"https?://\S+", "", text, flags=re.I)
+        text = re.sub(r"(?m)^[ \t]*\|[ :|\-]+\|[ \t]*$", "", text)
+        text = re.sub(r"(?m)^[ \t]*\|(.+)\|[ \t]*$",
+                      lambda row: ", ".join(cell.strip() for cell in row[1].split("|") if cell.strip()) + ".", text)
     if _STRUCTURE.search(text) or not any(c.isalnum() for c in text):
         return ""
     if (not literal and sum(c.isalpha() for c in text) < 4
@@ -228,23 +238,24 @@ def spoken_answer(request, answer, *, failed=False, literal=False):
     text = " ".join(lines)
     if not literal:
         text = re.sub(r"\[[^\]\n]{1,45}\]", "", text).strip()
-        if re.search(r"\bwhisper\b", request, re.I):
+        if re.fullmatch(r"whisper", request.strip(), re.I):
             text = "[whisper] " + text
-        elif re.search(r"\bcheerful(?:ly)?\b", request, re.I):
+        elif re.fullmatch(r"cheerful(?:ly)?", request.strip(), re.I):
             text = "[cheerful] " + text
     if not re.search(r"\w", re.sub(r"\[[^\]]*\]", "", text)):
         return ""
     return text
 
 
-async def deliver_voice(message, clients, text):
+async def deliver_voice(message, clients, text, style=Performance()):
     """Send ordered notes. Return acknowledged IDs and only the undelivered script."""
-    parts = list(_chunks(text, _NOTE_CHARS))
+    script = await narrate(clients, _chunks(text, 8000), style)
+    parts = list(_chunks(script, _NOTE_CHARS))
     ids = []
     for index, part in enumerate(parts):
         stage = "synthesis" if getattr(clients, "groq", None) else "configuration"
         try:
-            voice = await asyncio.wait_for(speak(clients, part), 180)
+            voice = await asyncio.wait_for(speak(clients, part, style.voice, tone=style.tone), 180)
             stage = "telegram"
             sent = await message.reply_voice(voice=voice, filename="voice.ogg", do_quote=True,
                                              write_timeout=30, read_timeout=20)
@@ -254,7 +265,7 @@ async def deliver_voice(message, clients, text):
             # A timeout may mean Telegram accepted the note. Never retry the upload.
             logger.warning("Voice reply unavailable (stage=%s, reason=%s, status=%s).",
                            stage, type(error).__name__, getattr(error, "status_code", None))
-            return tuple(ids), " ".join(parts[index:])
+            return tuple(ids), plain_script(" ".join(parts[index:]))
     return tuple(ids), ""
 
 
@@ -291,7 +302,10 @@ def _chunks(text, limit=_CLIP_CHARS):
     start = 0
     while len(text) - start > limit:
         window = text[start:start + limit + 1]
-        cuts = [m.start() for m in re.finditer(r"(?<!\]) ", window)]
+        # A space inside a direction is not a word boundary. A cue and
+        # the first word it controls must reach the same Orpheus call.
+        cuts = [m.start() for m in re.finditer(r"\[[^\]\n]{1,41}\]|(?<!\]) ", text[start:start + limit + 43])
+                if m[0] == " " and m.start() <= limit]
         cut = cuts[-1] if cuts else limit
         for marks, minimum in ((".!?…", limit * 0.55), (",;:", limit * 0.8)):
             boundary = next((i for i in reversed(cuts) if i >= minimum
@@ -326,10 +340,10 @@ def _encode_clip(clip, stream, target, samples):
     return samples
 
 
-async def _clip(clients, chunk):
+async def _clip(clients, chunk, voice=SPEECH_VOICE):
     async def synthesize(slot):
         response = await slot.audio.speech.create(
-            input=chunk, model=SPEECH_MODEL, voice=SPEECH_VOICE, response_format="wav",
+            input=chunk, model=SPEECH_MODEL, voice=voice, response_format="wav",
         )
         return response.content
 
@@ -351,10 +365,13 @@ async def _clip(clients, chunk):
     return clip
 
 
-async def speak(clients, text):
+async def speak(clients, text, voice=SPEECH_VOICE, *, tone=""):
     if not getattr(clients, "groq", None):
         raise SpeechError("Voice generation needs a Groq API key on the bot.")
-    chunks = list(_chunks(text))
+    # Independent synthesis calls have no memory of an explicitly requested tone.
+    prefix = f"[{tone}] " if tone else ""
+    chunks = [chunk if chunk.startswith("[") else prefix + chunk
+              for chunk in _chunks(text.removeprefix(prefix), _CLIP_CHARS - len(prefix))]
     if not chunks:
         raise SpeechError("Send some words to read aloud.")
     output = io.BytesIO()
@@ -367,7 +384,7 @@ async def speak(clients, text):
         index = 0
         while index < len(chunks):
             batch = chunks[index:index + (2 if index else 1)]
-            clips = await asyncio.gather(*(_clip(clients, chunk) for chunk in batch), return_exceptions=True)
+            clips = await asyncio.gather(*(_clip(clients, chunk, voice) for chunk in batch), return_exceptions=True)
             for clip in clips:
                 if isinstance(clip, BaseException):
                     raise clip

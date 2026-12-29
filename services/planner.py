@@ -426,7 +426,7 @@ def plan_request(
 ) -> RequestPlan:
     """Single shared planner for chat and Guest Mode before any network activity."""
     from services.crawler import wants_fixture
-    from services.search import SearchRequest, build_search_request
+    from services.search import SearchRequest, build_search_request, specific_lookup
 
     raw = request_text or ""
     # Keep the original message for Telegram's UTF-16 link offsets.
@@ -466,6 +466,12 @@ def plan_request(
     is_reply_target = False
     subject = _research_subject(research_context)
     local = purpose in {"chat", "analyze", "read", "extract"}
+    if (question and not urls and not has_media and not getattr(message, "quote", None)
+            and purpose not in {"analyze", "read", "extract"}):
+        request = specific_lookup(question, prior_messages, subject)
+        if request:
+            return RequestPlan(operation="research", question=question, subject=request.subject,
+                               is_reply_target=bool(subject), search_request=request)
     can_resolve = not (local or urls or has_media or getattr(message, "quote", None))
     if question and can_resolve:
         from services.understanding import contextual_query, football_stat

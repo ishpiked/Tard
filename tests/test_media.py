@@ -24,7 +24,8 @@ from services.budget import RequestBudgets, check_input_budget
 from services.control import Control
 from services.media import MediaError, prepare
 from services.model import ModelClients, create_client, generate_answer
-from config.settings import OPENROUTER_VIDEO_MODELS
+from config.settings import NARRATION_PROMPT, OPENROUTER_VIDEO_MODELS
+from services.narration import Performance, narrate, performance_request
 from services.crawler import WebCrawler
 from services.routing import Decision, decide
 from services.songs import SongError, Songs, song_request
@@ -86,7 +87,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turn("record a vn for me")[0], "direct")
         self.assertIsNone(turn("other", topic=2))
         self.assertIsNone(turn("other", speaker=13))
-        self.assertEqual(turn("Good morning"), ("reading", "Good morning"))
+        self.assertEqual(turn("Good morning"), ("reading", "Good morning", Performance()))
         self.assertIsNone(turn("next sentence"))
         turn("record a vn for me")
         self.assertIsNone(turn("what is a neutron?"))
@@ -94,7 +95,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.speech.time.monotonic", return_value=500):
             turn("record a vn for me")
             last = {"at": 475, "speaker": 12, "assistant": {"content": "The last answer."}}
-            self.assertEqual(turn("turn your last answer into a vn", previous=last), ("reading", "The last answer."))
+            self.assertEqual(turn("turn your last answer into a vn", previous=last),
+                             ("reading", "The last answer.", Performance()))
             turn("record a vn for me")
         with patch("services.speech.time.monotonic", return_value=621):
             self.assertIsNone(turn("next sentence"))
@@ -350,7 +352,13 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_transcription_and_reading_skip_classifier(self):
         def handle(request):
             if request.url.path.endswith("/transcriptions"):
-                return httpx.Response(200, json={"text": "Read this aloud: Good morning"})
+                return httpx.Response(200, json={"text": "Read this aloud in Diana's voice: Good morning"})
+            if request.url.host == "munito.test":
+                payload = json.loads(request.content)
+                self.assertEqual(payload["messages"][0]["content"], NARRATION_PROMPT)
+                self.assertEqual(json.loads(payload["messages"][1]["content"])["source"], "Good morning")
+                self.assertTrue(payload["stream"])
+                return _stream("[warm] Good morning")
             return httpx.Response(200, content=_wav())
 
         clients = self.clients(handle, "munito", "groq")
@@ -366,7 +374,10 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             actions = [call.kwargs["action"] for call in context.bot.send_chat_action.await_args_list]
             expected = [ChatAction.TYPING] if message is voice else [ChatAction.TYPING, ChatAction.RECORD_VOICE]
             self.assertEqual(actions, expected)
-        self.assertEqual([r.url.host for r in self.calls], ["groq.test"] * 4)
+        self.assertEqual([r.url.host for r in self.calls], ["groq.test", "munito.test", "groq.test"] * 2)
+        notes = [json.loads(r.content) for r in self.calls if r.url.path.endswith("/speech")]
+        self.assertEqual([n["voice"] for n in notes], ["daniel", "diana"])
+        self.assertEqual([n["input"] for n in notes], ["[warm] Good morning"] * 2)
         voice.reply_text.assert_awaited_once()
         voice.reply_voice.assert_not_awaited()
         reading.reply_voice.assert_awaited_once()
@@ -423,6 +434,141 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             extracted = await prepare(message, "", _bot(raw), clients)
             self.assertIn("confidential material", extracted.direct)
 
+    def test_narrator_and_tone_are_request_scoped(self):
+        for text, voice, tone in (
+            ("read this aloud in an old man's voice", "troy", ""),
+            ("narrate this like a sarcastic grandpa", "troy", "sarcastic"),
+            ("say this like a deadpan old man", "troy", "deadpan"),
+            ("say it like a girl", "diana", ""),
+            ("Can you read this like a girl?", "diana", ""),
+            ("read this in the voice of Diana", "diana", ""),
+            ("read this in Diana's voice", "diana", ""),
+            ("use Troy to read this aloud", "troy", ""),
+            ("read it out loud in a young man's voice", "daniel", ""),
+            ("read it out loud sarcastically", "daniel", "sarcastic"),
+            ("whisper this", "daniel", "whisper"),
+            ("read this in a gravelly whisper", "daniel", "gravelly whisper"),
+            ("read it out loud in a friendly voice", "daniel", "friendly"),
+        ):
+            with self.subTest(text=text):
+                clean, style = performance_request(text)
+                self.assertEqual(style, Performance(voice, tone))
+                self.assertEqual(reading_request(clean), "")
+                self.assertTrue(voice_request(text)[1])
+        for text in ("Who is Diana?", "Tell me about the city in Troy", "I'm an old man",
+                     "What does 'read it aloud in a girl voice' mean?", "Don't speak like an old man",
+                     "Rewrite this: use Troy's voice", "How do I speak like a girl?",
+                     "Why did you use Diana's voice?"):
+            self.assertEqual(performance_request(text), (text, Performance()))
+            self.assertFalse(voice_request(text)[1], text)
+        self.assertEqual(voice_request("read out loud the top headline of today in Diana's voice"),
+                         ("the top headline of today", True))
+        self.assertEqual(reading_request("say hello like an old man"), "hello")
+        self.assertEqual(reading_request("Record a VN in Troy's voice saying Welcome home."), "Welcome home.")
+        self.assertEqual(reading_request('Read "At 7:30 we leave." in Diana’s voice'), "At 7:30 we leave.")
+        self.assertEqual(performance_request("tell me a story with a girl in a voice note")[1], Performance())
+        self.assertEqual(performance_request("Say this: Use Troy's voice.")[1], Performance())
+        self.assertEqual(performance_request("Reply in voice, what is Whisper?")[1], Performance())
+        self.assertTrue(performance_request("read this exactly as written in Troy's voice")[1].verbatim)
+
+    async def test_reply_script_is_reframed_before_tts_without_chat_history(self):
+        source = "The train is 40 minutes late. What a surprise."
+        edited = "[mock sympathy] What a surprise. [deadpan] The train is 40 minutes late."
+        def handle(request):
+            if request.url.host == "groq.test":
+                return httpx.Response(200, content=_wav())
+            return _stream(edited)
+
+        clients = self.clients(handle, "munito", "groq", backup=False)
+        clients.usage = Control(None, 99, 7, RequestBudgets())
+        message = _message(text="Read this like an old man", quote=NS(text=source),
+                           reply_to_message=_message(text="other private text"))
+        update, context = self.conversation(message, clients)
+        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.generate_answer") as model:
+            await chat(update, context)
+        model.assert_not_called()
+        self.assertEqual([r.url.host for r in self.calls], ["munito.test", "groq.test"])
+        edit, audio = (json.loads(r.content) for r in self.calls)
+        self.assertEqual(edit["messages"][0]["content"], NARRATION_PROMPT)
+        self.assertEqual(len(edit["messages"]), 2)
+        self.assertNotIn("other private text", str(edit))
+        self.assertNotIn("tools", edit)
+        self.assertEqual(json.loads(edit["messages"][1]["content"])["source"], source)
+        self.assertEqual((audio["input"], audio["voice"]), (edited, "troy"))
+        self.assertEqual(clients.usage.usage["munito", edit["model"], "narration"][0], 1)
+        message.reply_voice.assert_awaited_once()
+
+    async def test_generated_speech_and_pending_recording_keep_their_own_voices(self):
+        def handle(request):
+            if request.url.host == "groq.test":
+                return httpx.Response(200, content=_wav())
+            body = json.loads(request.content)
+            if body["messages"][0]["content"] == NARRATION_PROMPT:
+                return _stream("[warm] " + json.loads(body["messages"][1]["content"])["source"])
+            return _choice("chat", "voice") if not body.get("stream") else _stream("Here comes the sun.")
+
+        clients = self.clients(handle, "munito", "groq", backup=False)
+        update, context = self.conversation(_message(), clients)
+        with patch("handlers.chat._keep_typing", AsyncMock()):
+            for text in ("tell me a joke in a girl's voice", "record a vn for me in Troy's voice",
+                         "A story from long ago.", "Say this: Diana likes Troy."):
+                update.message = update.effective_message = _message(text=text)
+                await chat(update, context)
+        notes = [json.loads(r.content) for r in self.calls if r.url.host == "groq.test"]
+        self.assertEqual([(n["voice"], n["input"]) for n in notes], [
+            ("diana", "[warm] Here comes the sun."), ("troy", "[warm] A story from long ago."),
+            ("daniel", "[warm] Diana likes Troy."),
+        ])
+        context.application.bot_data["search_client"].search.assert_not_awaited()
+
+    async def test_narration_fails_back_to_the_source_without_leaking_control_text(self):
+        source = "The first train leaves at 7:45. Please arrive early."
+        clients = NS(groq=object(), munito=object())
+        for invalid in ("", "[warm] The first train leaves at 8:45. Please arrive early.",
+                        "[whisper] The first train", "An unrelated answer about something else.",
+                        "<think>private</think>" + source, source + " [warm]"):
+            with patch("services.narration.narrate_section", AsyncMock(return_value=invalid)):
+                self.assertEqual(await narrate(clients, [source], Performance()), source)
+        with patch("services.narration.narrate_section", AsyncMock(side_effect=asyncio.TimeoutError())):
+            self.assertEqual(await narrate(clients, [source], Performance(tone="sarcastic")), "[sarcastic] " + source)
+        with patch("services.narration.narrate_section", AsyncMock(return_value="Please arrive early. The first train leaves at 7:45.")):
+            self.assertEqual(await narrate(clients, [source], Performance(verbatim=True)), source)
+        with patch("services.narration.narrate_section", AsyncMock(return_value="[friendly] " + source)):
+            self.assertEqual(await narrate(clients, [source], Performance(verbatim=True)), "[friendly] " + source)
+
+    async def test_long_narrations_retain_all_sections_on_partial_edit_failure(self):
+        source = " ".join(f"The ferry for terminal {i} leaves at noon." for i in range(320))
+        parts = list(_chunks(source, 8000))
+        self.assertEqual(len(parts), 2)
+        clients = NS(groq=object(), munito=object())
+        with patch("services.narration.narrate_section",
+                   AsyncMock(side_effect=["[warm] " + parts[0], asyncio.TimeoutError()])) as edit:
+            result = await narrate(clients, parts, Performance("diana"))
+        self.assertEqual(result, "[warm] " + source)
+        self.assertIs(edit.await_args_list[0].args[2], edit.await_args_list[1].args[2])
+        for index, call in enumerate(edit.await_args_list):
+            values = json.loads(call.args[0][1]["content"])
+            self.assertEqual((values["source"], values["voice"]), (parts[index], "diana"))
+
+    async def test_tone_and_voice_survive_every_clip_and_stay_out_of_text_fallback(self):
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        script = "A train is coming. " * 70
+        message = _message(text="Read this like a sarcastic girl: " + script)
+        message.reply_voice.side_effect = TimedOut()
+        update, context = self.conversation(message, clients)
+        with patch("handlers.chat._keep_typing", AsyncMock()):
+            await chat(update, context)
+        self.assertGreater(len(self.calls), 4)
+        for request in self.calls:
+            payload = json.loads(request.content)
+            self.assertEqual(payload["voice"], "diana")
+            self.assertTrue(payload["input"].startswith("[sarcastic] "))
+            self.assertLessEqual(len(payload["input"]), 200)
+        message.reply_voice.assert_awaited_once()
+        fallback = message.reply_text.await_args.args[0]
+        self.assertNotIn("[sarcastic]", fallback)
+        self.assertIn(script.strip(), fallback)
+
     def test_voice_is_intentional(self):
         for text in ("Hello", "What is a voice reply?", "How can I send a voice message?",
                      "Don't reply in voice", "I prefer voice, but text only today"):
@@ -442,6 +588,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(spoken_answer("give me code", "An example."))
         self.assertFalse(spoken_answer("reply in voice", "Sorry about that", failed=True))
         self.assertEqual(spoken_answer("whisper", "**Good morning.**"), "[whisper] Good morning.")
+        self.assertEqual(spoken_answer("read it aloud", "| City | Temp |\n|---|---|\n| London | 15 C |", literal=True),
+                         "City, Temp. London, 15 C.")
 
     def test_spoken_questions_and_supplied_scripts_stay_distinct(self):
         for text, task in (
@@ -565,7 +713,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"OpusHead", message.reply_voice.await_args.kwargs["voice"])
                 context.application.bot_data["search_client"].search.assert_not_awaited()
             send.assert_not_awaited()
-        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(len(self.calls), 12)
+        self.assertEqual(sum(json.loads(r.content)["messages"][0]["content"] == NARRATION_PROMPT
+                             for r in self.calls if r.url.host == "munito.test"), 4)
         for text in ("How do I send a VN?", "don't send a vn", "He said 'send a vn'",
                      "If I send a vn does it cost money?", "send a vn? no audio, just text"):
             self.assertFalse(voice_request(text, decision=Decision("chat", "voice"))[1], text)
@@ -845,6 +995,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks[0], lead.strip())
         self.assertEqual(list(_chunks("x" * 401)), ["x" * 200, "x" * 200, "x"])
         self.assertTrue(list(_chunks("z" * 190 + " [whisper] a quiet word"))[1].startswith("[whisper] a"))
+        for limit in (200, 4096):
+            parts = list(_chunks("z" * (limit - 13) + " [gravelly whisper] a quiet word", limit))
+            self.assertEqual(parts[1], "[gravelly whisper] a quiet word")
 
     async def test_long_replied_reading_uses_the_entire_rich_message_in_order(self):
         lines = [f"Story {n} starts at the harbor and ends with the last ferry home." for n in range(140)]

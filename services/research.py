@@ -319,6 +319,14 @@ def plan_research_angles(
         add("study_reporting", entity, "bing_news")
         return tuple(angles[:max_angles])
     if info and info.relation:
+        if info.relation == "obituaries":
+            # Date terms already select the requested month, including archive searches.
+            add("monthly_index", info.variants[0], "rasp" if include_rasp else "mwmbl")
+            add("monthly_reports", info.variants[0], "bing_news")
+            add("monthly_coverage", info.variants[1], "yahoo_news")
+            for idx, variant in enumerate(info.variants[1:]):
+                add(f"monthly_pages_{idx}", variant, "mwmbl")
+            return tuple(angles[:max_angles])
         for idx, variant in enumerate(info.variants):
             add(f"pages_{idx}", variant, "rasp" if include_rasp else "mwmbl")
             add(f"reports_{idx}", variant, "bing_news", recent=True)
@@ -363,9 +371,13 @@ def plan_research_angles(
                 add("web_core", news_q, "rasp")
             add("yahoo_market", news_q, "yahoo_news", recent=True)
     elif intent == "comparison":
-        pair = _comparison_subjects(query)
+        pair = info.entities if info and len(info.entities) == 2 else _comparison_subjects(query)
         if pair:
             left, right = pair
+            if info and info.current:
+                for idx, variant in enumerate(info.variants[:2]):
+                    add(f"latest_{idx}", variant, "bing_news" if idx == 0 else "yahoo_news", recent=True)
+                add("latest_comparison", query, "rasp" if include_rasp else "mwmbl", recent=True)
             if include_rasp:
                 add("compare_direct", f"{left} vs {right}", "rasp")
             add("side_a", left, "wiki")
@@ -686,7 +698,9 @@ def plan_linked_angles(
     info = getattr(request, "understanding", None)
     if info and info.relation:
         for idx, variant in enumerate(info.variants):
-            add(ResearchAngle(f"linked_coverage_{idx}", variant, "yahoo_news", recent=True))
+            monthly = info.relation == "obituaries"
+            kind = "bing_news" if monthly and idx % 2 else "yahoo_news"
+            add(ResearchAngle(f"linked_coverage_{idx}", variant, kind, recent=not monthly))
         return tuple(angles[:max_angles]), ()
 
     if len(existing_hits) < 2 and entity and intent in {"general", "technical", "news", "product"}:
@@ -782,9 +796,18 @@ def recovery_angles(request, seen, *, searxng=False):
         pairs.append(("searxng", queries[0]))
     if info.domain == "academic":
         pairs.extend(("openalex", query) for query in queries[:2])
-    pairs.extend(("bing_news", query) for query in queries[:2])
-    pairs.extend(("mwmbl", query) for query in (subject, *queries[:2]))
-    pairs.append(("wiki", subject))
+    pairs.append(("bing_news", queries[0]))
+    if info.relation == "obituaries":
+        pairs.extend(("yahoo_news", query) for query in queries[1:])
+        pairs.extend(("mwmbl", query) for query in queries)
+        pairs.append(("wiki", queries[-1]))
+    else:
+        pairs.append(("mwmbl", subject))
+        if info.current:
+            pairs.append(("yahoo_news", queries[0]))
+        pairs.extend(("bing_news", query) for query in queries[1:2])
+        pairs.extend(("mwmbl", query) for query in queries[:2])
+        pairs.append(("wiki", subject))
     used = set(seen)
     angles = []
     for kind, query in pairs:

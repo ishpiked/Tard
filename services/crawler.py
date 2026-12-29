@@ -772,6 +772,10 @@ def _clean_ws(text: str) -> str:
 def _parse_date(value) -> datetime | None:
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
     if isinstance(value, (int, float)):
         try:
             seconds = float(value)
@@ -820,7 +824,8 @@ def _parse_date(value) -> datetime | None:
         return parsed.astimezone(timezone.utc)
     except (TypeError, ValueError, IndexError, OverflowError):
         pass
-    for fmt in ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%Y/%m/%d"):
+    for fmt in ("%Y-%m-%d", "%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y", "%Y/%m/%d",
+                "%d %B %Y", "%d %b %Y"):
         try:
             return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
         except ValueError:
@@ -983,7 +988,7 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         if not info["body"] and isinstance(node.get("articleBody"), str):
             body = _clean_ws(node["articleBody"])
             if len(body) >= 80:
-                info["body"] = body[:5000]
+                info["body"] = body
         if not info["author"]:
             author = node.get("author")
             if isinstance(author, dict) and isinstance(author.get("name"), str):
@@ -1091,7 +1096,7 @@ def _extract_next_data(raw_blocks: list[str] | str) -> dict:
     budget = [0]
 
     def walk(node, depth: int = 0):
-        if depth > 12 or budget[0] >= 7000:
+        if depth > 12 or budget[0] >= _DOCUMENT_CHARS:
             return
         if isinstance(node, list):
             for item in node[:60]:
@@ -1123,7 +1128,7 @@ def _extract_next_data(raw_blocks: list[str] | str) -> dict:
                     sig = cleaned.lower()[:70]
                     if sig not in seen:
                         seen.add(sig)
-                        paragraphs.append(cleaned[:1600])
+                        paragraphs.append(cleaned)
                         budget[0] += len(cleaned)
         for val in node.values():
             if isinstance(val, (dict, list)):
@@ -1141,11 +1146,12 @@ def _extract_next_data(raw_blocks: list[str] | str) -> dict:
             data = json.loads(cleaned_raw)
         except (ValueError, RecursionError):
             continue
-        props = data.get("props", {}).get("pageProps") if isinstance(data, dict) else None
+        root = data.get("props") if isinstance(data, dict) else None
+        props = root.get("pageProps") if isinstance(root, dict) else None
         walk(props if isinstance(props, dict) else data)
-        if budget[0] >= 5000:
+        if budget[0] >= _DOCUMENT_CHARS:
             break
-    out["body"] = "\n\n".join(paragraphs)[:7000]
+    out["body"] = "\n\n".join(paragraphs)
     return out
 
 
@@ -1750,14 +1756,15 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
               or parser.meta.get("dc.creator") or "")[:120]
 
     sections = list(parser.sections)
+    # Sparse public articles often put the complete text in structured data.
+    # Keep it searchable through the same document limits as visible prose.
+    if sum(len(s.text) for s in sections) < 500:
+        body = ld["body"] or next_info["body"]
+        if body and not _SUBSCRIBER_GATE.search(body):
+            sections.append(PageSection(title, body))
     if ld["faqs"]:
         for q, a in ld["faqs"][:5]:
             sections.append(PageSection(q, a, is_faq=True))
-
-    if not sections and ld["body"]:
-        sections.append(PageSection(title, ld["body"][:2400]))
-    if len(sections) <= 1 and next_info["body"] and sum(len(s.text) for s in sections) < 300:
-        sections.append(PageSection(title, next_info["body"][:2400]))
 
     combined_parts = []
     seen_paragraphs = set()
@@ -1775,10 +1782,6 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         if norm_sec:
             seen_paragraphs.add(norm_sec)
         combined_parts.append(sec.text)
-    if ld["body"] and sum(len(p) for p in combined_parts) < 500:
-        combined_parts.append(ld["body"][:4000])
-    elif next_info["body"] and sum(len(p) for p in combined_parts) < 500:
-        combined_parts.append(next_info["body"][:4000])
 
     full_text, truncated = _document_text("\n\n".join(combined_parts))
     word_count = len(full_text.split())

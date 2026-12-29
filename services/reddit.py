@@ -714,39 +714,6 @@ class RedditClient:
             facts=(f"Reddit post ({post.get('score', 0)} pts, {post.get('num_comments', 0)} comments).",),
         )
 
-    async def fetch_post_by_url(
-        self,
-        url: str,
-        deadline: float,
-        *,
-        comment_limit: int = 5,
-        include_comments: bool = True,
-    ) -> FallbackHit | None:
-        """Backward-compatible wrapper returning a FallbackHit for a readable post."""
-        doc = await self.fetch_document(
-            url,
-            deadline,
-            include_comments=include_comments,
-            comment_limit=comment_limit,
-        )
-        if doc.status not in {"full", "partial", "metadata_only"} or not doc.title:
-            return None
-        parts = []
-        if doc.facts:
-            parts.extend(doc.facts)
-        if doc.body:
-            parts.append(doc.body)
-        if doc.comments:
-            parts.extend(doc.comments)
-        return FallbackHit(
-            title=doc.title[:240],
-            url=doc.final_url or url,
-            content="\n\n".join(parts)[:self.max_post_chars + 2000],
-            source="reddit_oauth",
-            published_at=doc.published_at,
-            author=doc.author,
-        )
-
 
 def create_reddit_client() -> RedditClient | None:
     """Create a RedditClient only when official OAuth credentials are present."""

@@ -647,7 +647,7 @@ def rich_message_payload(html, *, skip_entity_detection=False):
     payload = {"html": html}
     if skip_entity_detection:
         payload["skip_entity_detection"] = True
-    if is_rtl_text(plain_text(html)):
+    if (not html.isascii() or "&#" in html) and is_rtl_text(plain_text(html)):
         payload["is_rtl"] = True
     return payload
 
@@ -914,11 +914,7 @@ def _top_level_blocks(text):
 
 
 def _split_rich_answer(text):
-    if (
-        is_valid_rich_html(text)
-        and rich_text_character_count(text) <= MAX_RICH_MESSAGE_LENGTH
-        and rich_block_count(text) <= RICH_LIMITS["blocks"]
-    ):
+    if is_valid_rich_html(text):
         return [text]
 
     chunks = []
@@ -926,12 +922,12 @@ def _split_rich_answer(text):
     current_chars = 0
     current_blocks = 0
     for block in _top_level_blocks(text):
-        if not is_valid_rich_html(block):
+        try:
+            validated = _rich_validator(block)
+        except (ValueError, AssertionError):
             return None
-        block_chars = rich_text_character_count(block)
-        block_count = rich_block_count(block)
-        if block_chars > MAX_RICH_MESSAGE_LENGTH or block_count > RICH_LIMITS["blocks"]:
-            return None
+        block_chars = validated.character_count
+        block_count = validated.block_count
         if current and (
             current_chars + block_chars > MAX_RICH_MESSAGE_LENGTH
             or current_blocks + block_count > RICH_LIMITS["blocks"]
@@ -1021,9 +1017,9 @@ def _preview_rich_message(text):
     html = sanitize_generated_rich_html(format_answer(text, streaming=True))
     if not is_valid_rich_html(html):
         html = recover_rich_blocks(html)
-    if not is_valid_rich_html(html):
-        return None
-    return rich_message_payload(html) if html else None
+        if not is_valid_rich_html(html):
+            return None
+    return rich_message_payload(html)
 
 
 def preview_boundary(text):
@@ -1271,7 +1267,8 @@ class RichMessageDraft:
                     rich_message["html"],
                     self.bot,
                 )
-                rich_message = rich_message_payload(verified_html)
+                if verified_html != rich_message["html"]:
+                    rich_message = rich_message_payload(verified_html)
             if revision != self._revision:
                 continue
             if rich_message is not None and rich_message != self._last_preview:
@@ -1389,9 +1386,11 @@ async def send_answer(
         answer = answer.replace(token, "")
     answer = sanitize_generated_rich_html(answer)
     answer = await verify_custom_emoji(answer, bot)
-    if not is_valid_rich_html(answer):
+    if is_valid_rich_html(answer):
+        chunks = [answer]
+    else:
         answer = recover_rich_blocks(answer)
-    chunks = _split_rich_answer(answer)
+        chunks = _split_rich_answer(answer)
     if chunks is None:
         logger.warning(
             "Rich fallback (reason=single_block_limit); sending plain text."

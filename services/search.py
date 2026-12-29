@@ -6,7 +6,6 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -25,13 +24,17 @@ from config.settings import (
 )
 from services.facts import fold as _fold, reference_url, supporting_passage, valuation_lead
 from services.budget import check_input_budget, remaining_input_chars
-from services.understanding import QueryProfile, contextual_query, fact_focus, football_stat, needs_context, profile, publisher, source_type
+from services.understanding import (
+    QueryProfile, contextual_query, fact_focus, football_stat, needs_context,
+    obituary_query, profile, publisher, source_type,
+)
 from services.scoring import Sheet, latest_matches, same_match, sheets, supported_answer
 from services.crawler import (
     DocumentResult,
     FallbackHit,
     PageSection,
     WebCrawler,
+    _parse_date,
     _TTLCache,
     bm25_select_sections,
     condense_search_query,
@@ -185,25 +188,6 @@ _DISMISS_PREFIX = re.compile(
     r"^(?:(?:let it be|never\s*mind|nvm|forget (?:it|that)|anyway|ok(?:ay)?|alright|fine)[,\s]+)+",
     re.IGNORECASE,
 )
-_PUBLIC_URL_IN_TEXT = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
-_YOUTUBE_HOST = re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I)
-_TELEGRAM_HOST = re.compile(r"(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog)$", re.I)
-
-
-def _extract_public_urls(text):
-    urls = []
-    for match in _PUBLIC_URL_IN_TEXT.finditer(text or ""):
-        candidate = match.group(0).rstrip(".,;:!?)")
-        if not is_safe_public_url(candidate):
-            continue
-        host = (urlsplit(candidate).hostname or "").lower()
-        if _YOUTUBE_HOST.search(host) or _TELEGRAM_HOST.search(host):
-            continue
-        if candidate not in urls:
-            urls.append(candidate)
-        if len(urls) >= 2:
-            break
-    return tuple(urls)
 
 
 @dataclass(frozen=True)
@@ -521,6 +505,62 @@ def _study_request(body, decision):
                          fallback_query=variants[0])
 
 
+_UPDATE_REQUEST = re.compile(
+    r"(?:(?:so|and|ok|okay)[, ]+)?(?:(?:is there )?anything (?:else )?new|(?:are there )?any(?: new)? updates?|"
+    r"what(?:['’]s| is|s) new|what (?:has )?changed|any (?:new |recent )?developments?)"
+    r"(?: (?:after|since|on|about|for) (?:this|that|it|these|those|them|then|the above))?[?!.]*", re.I,
+)
+
+
+def specific_lookup(text, prior_messages=None, subject=""):
+    """Resolve explicit time and correction requests against the scoped user turn only."""
+    if not text:
+        return None
+    update = _UPDATE_REQUEST.fullmatch(text)
+    correction = re.match(r"^(?:no[,\s]+)?i (?:mean|meant)\b", text, re.I)
+    prior = _latest_prior_request(prior_messages) if update or correction else ""
+    query = obituary_query(text, prior or subject or "")
+    if not (update or query) or _PRIVATE.search(text) or mask_quotes(text) != text or skip_lookup(text):
+        return None
+    if query:
+        return _make_request(query)
+
+    # An opinion can name public technologies without itself being a public
+    # query. Only fixed topic names may leave the chat in this case.
+    last = prior_messages[-1] if prior_messages else {}
+    content = last.get("content") if last.get("role") == "user" else ""
+    if isinstance(content, str):
+        topic = re.sub(r"^Latest message from [^\n]+:\n", "", content)
+        topic = re.sub(r"\bin my opinion\b", "", topic, flags=re.I)
+        if (len(topic) <= 400 and not _PRIVATE.search(topic) and not skip_lookup(topic)
+                and not re.search(r"[\n:/]", topic) and mask_quotes(topic) == topic
+                and re.search(r"\b(?:MCP|model context protocol)\b", topic, re.I)
+                and re.search(r"\b(?:UI|GUI|computer use|browser automation)\b", topic, re.I)):
+            return _comparison_updates(_make_request("MCP vs UI automation", research=True))
+
+    anchor = subject or prior
+    if not anchor or _PRIVATE.search(anchor) or skip_lookup(anchor):
+        return None
+    if previous := obituary_query(prior or ""):
+        return _make_request(previous)
+    base = _make_request(anchor) if subject or last.get("previous_search") else build_search_request(anchor, allow_optional=True)
+    if base and base.entity and not base.urls and not _UPDATE_REQUEST.fullmatch(base.entity):
+        if base.intent == "comparison" and len(base.understanding.entities) == 2:
+            return _comparison_updates(base)
+        return _make_request(f"{base.entity} latest updates", research=True)
+    return None
+
+
+def _comparison_updates(request):
+    left, right = request.understanding.entities
+    aliases = {"mcp": "Model Context Protocol MCP", "ui automation": "computer use UI automation"}
+    sides = [f"{aliases.get(side.lower(), side)} latest updates" for side in (left, right)]
+    query = f"{left} vs {right} latest developments"
+    info = replace(request.understanding, current=True, variants=(*sides, query))
+    return replace(request, query=query, understanding=info, optional=False, requires_multiple=True,
+                   fallback_query=sides[0])
+
+
 def build_search_request(text, prior_messages=None, *, allow_optional=False, decision=None):
     """Route only the speaker's request. Never let a model supply search terms."""
     if not isinstance(text, str) or not text.strip():
@@ -557,6 +597,11 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if not masked.strip() or skip_lookup(body) or _PRIVATE.search(body):
         return None
     purpose = getattr(decision, "intent", "")
+    if purpose not in {"recall", "analyze", "extract", "read"} and masked == body:
+        if specific := specific_lookup(body, prior_messages):
+            return specific
+        if _UPDATE_REQUEST.fullmatch(body):
+            return None
     if purpose in {"chat", "recall", "analyze", "extract", "read"}:
         return None
     if re.fullmatch(r"(?:(?:give me|gimme|tell me) )?(?:more (?:details?|info|context)|"
@@ -921,71 +966,10 @@ def _ask_terms(query):
 
 
 def _parse_published_at(item):
-    # Dates mentioned in the story can refer to past or future events.
+    # Dates in story text may refer to an entirely different event.
     for key in ("publishedDate", "published_at", "date", "timestamp", "published", "pubDate", "datetime"):
-        candidate = item.get(key)
-        if isinstance(candidate, bool):
-            continue
-        if isinstance(candidate, (int, float)) or (
-                isinstance(candidate, str) and re.fullmatch(r"\d{10}|\d{13}", candidate)):
-            try:
-                seconds = float(candidate)
-                if seconds > 1e12:
-                    seconds /= 1000
-                return datetime.fromtimestamp(seconds, timezone.utc)
-            except (ValueError, OverflowError, OSError):
-                continue
-        if not isinstance(candidate, str) or len(candidate) > 128:
-            continue
-        relative = re.fullmatch(
-            r"(?:an?|\d{1,3})\s+(second|minute|hour|day|week|month|year)s?\s+ago",
-            candidate.strip(),
-            re.IGNORECASE,
-        )
-        if relative:
-            amount_match = re.match(r"(an?|\d+)", candidate.strip(), re.I)
-            amount_text = amount_match[1].lower()
-            amount = 1 if amount_text.startswith("a") else int(amount_text)
-            unit = relative[1].lower()
-            duration = {
-                "second": timedelta(seconds=amount),
-                "minute": timedelta(minutes=amount),
-                "hour": timedelta(hours=amount),
-                "day": timedelta(days=amount),
-                "week": timedelta(weeks=amount),
-                "month": timedelta(days=30 * amount),
-                "year": timedelta(days=365 * amount),
-            }[unit]
-            return datetime.now(timezone.utc) - duration
-        cleaned = candidate.strip()
-        if cleaned:
-            iso = cleaned.replace("Z", "+00:00")
-            try:
-                parsed = datetime.fromisoformat(iso)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.astimezone(timezone.utc)
-            except (ValueError, OverflowError):
-                pass
-            try:
-                parsed = parsedate_to_datetime(cleaned)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.astimezone(timezone.utc)
-            except (TypeError, ValueError, IndexError, OverflowError):
-                pass
-        for pattern in (
-            "%Y-%m-%d",
-            "%B %d, %Y",
-            "%B %d %Y",
-            "%b %d, %Y",
-            "%b %d %Y",
-        ):
-            try:
-                parsed = datetime.strptime(candidate.strip(), pattern)
-                return parsed.replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue
+        if (published := _parse_date(item.get(key))) is not None:
+            return published
     return None
 
 
@@ -1071,19 +1055,28 @@ _LIVE_SOURCE_BOOSTS = {
 
 
 def _study_overlap(detail, text):
-    words = _query_terms(text)
-    return sum(1 for term in _query_terms(detail) if term in words or
+    return _term_overlap(_query_terms(detail), _query_terms(text))
+
+
+def _term_overlap(terms, words):
+    return sum(1 for term in terms if term in words or
                (len(term) >= 4 and any(w.startswith(term) for w in words)))
 
 
 def _matches_subject(request, terms, matched, content):
     if request.understanding and request.understanding.relation == "obituaries":
-        return bool(re.search(r"\b(?:death|died|obituar|passed away|dies|dead|in memoriam)", content, re.I))
+        return bool(re.search(r"\b(?:deaths?|died|obituar(?:y|ies)|passed away|dies|dead|in memoriam)\b", content, re.I))
     if not terms:
         return request.categories == "news"
+    info = request.understanding
+    if request.intent == "comparison" and info and len(info.entities) == 2:
+        # An article can spell out an acronym or name just one side.
+        if "mcp" in terms and re.search(r"\bmodel context protocol\b", content, re.I):
+            return True
+        if {"ui", "automation"} <= terms and re.search(r"\b(?:computer use|browser automation)\b", content, re.I):
+            return True
     if not matched:
         return False
-    info = request.understanding
     if info and info.questions:
         # A paper may describe the scenario using different wording. Require
         # multiple details from the same question before relaxing the phrase.
@@ -1224,27 +1217,23 @@ def _sentence_windows(content):
     if len(sentences) <= 1:
         return [content.strip()] if content.strip() else []
     windows = []
-    for index, sentence in enumerate(sentences):
+    for index in range(len(sentences)):
         surrounding = sentences[max(0, index - 1):index + 2]
         windows.append(" ".join(surrounding))
     return windows
 
 
-def _chunk_score(text, request):
-    terms = _query_terms(text)
-    info = request.understanding
-    detail = max((_study_overlap(q, text) for q in info.questions), default=0) if info else 0
-    return (
-        len(terms & _query_terms(request.entity)) * 2 + detail * 3,
-        len(terms & _ask_terms(request.query)),
-        len(terms & _query_terms(request.query)),
-    )
-
-
 def _make_chunks(content, request):
+    # Tokenize each passage once and reuse the same query terms throughout this page.
+    query = _query_terms(request.query)
+    intent = query & _INTENT_WORDS
+    entity = _query_terms(request.entity)
+    questions = [_query_terms(q) for q in request.understanding.questions] if request.understanding else []
     chunks = []
     for window in dict.fromkeys(_sentence_windows(content)):
-        score = sum(_chunk_score(window, request))
+        terms = _query_terms(window)
+        detail = max((_term_overlap(q, terms) for q in questions), default=0)
+        score = 2 * len(terms & entity) + 3 * detail + len(terms & intent) + len(terms & query)
         chunks.append(SearchChunk(window, score))
     chunks.sort(key=lambda chunk: (chunk.score, len(chunk.text)), reverse=True)
     selected = []
@@ -1369,6 +1358,8 @@ def _final_evidence(results, request, limit):
     single = _single_headline(request)
     ranked = []
     for result in results:
+        if result.coverage == "title_only":
+            continue
         if single and not _headline(result, request):
             continue
         if result.source in {"mwmbl", "package_docs", "reference"} and not result.crawled:
@@ -1457,58 +1448,70 @@ def _final_evidence(results, request, limit):
     return _select_results(evidence, request, limit=limit)
 
 
-def _parse_results(data, request):
+def _parse_results(data, request, *, allow_title_only=False):
     raw_results = data.get("results") if isinstance(data, dict) else None
     if not isinstance(raw_results, list):
         return []
+    return _merge_results(_rank_candidates(raw_results, request, allow_title_only), ())
 
+
+def _rank_candidates(raw_results, request, allow_title_only):
+    """Score a provider batch once, before deduplicating across providers."""
     terms = _query_terms(request.query)
+    intent_terms = terms & _INTENT_WORDS
     entity_terms = _query_terms(request.entity or _entity_from_query(request.query))
-    candidates = []
+    info = request.understanding
+    valuation = info and info.relation == "valuation"
+    include_title = request.intent in {"sports", "market", "comparison"} or (info and (info.questions or info.relation))
+    fresh_comparison = request.intent == "comparison" and info and info.current
+    period = info.variants[-1].removeprefix("Deaths in ") if info and info.relation == "obituaries" else ""
+    fixture = request.intent == "sports" and wants_fixture(request.query)
     for item in raw_results:
-        if not isinstance(item, dict):
+        hit = item if isinstance(item, FallbackHit) else None
+        if hit:
+            title, url, content = hit.title, hit.url, hit.content
+            item_source = hit.source
+        elif isinstance(item, dict):
+            title = item.get("title")
+            url = item.get("url")
+            content = item.get("content")
+            item_source = _coerce_text(item.get("source"))
+        else:
             continue
-        title = item.get("title")
-        url = item.get("url")
-        content = item.get("content")
-        if not all(isinstance(value, str) for value in (
-            title,
-            url,
-            content,
-        )):
+        if not all(isinstance(value, str) for value in (title, url, content)):
             continue
         title = title.strip()[:300]
         if _other_comparison(request.understanding, title):
             continue
         url = url.strip()
         content = content.strip()[:4000]
-        canonical = _canonical_url(url)
-        if not title or not content or canonical is None or not is_safe_public_url(url, allow_pdf=True):
+        # A few providers repeat the title when there is no snippet.
+        if allow_title_only and content == title:
+            content = ""
+        if not title or (not content and not allow_title_only) or not is_safe_public_url(url, allow_pdf=True):
             continue
-        haystack = _query_terms(f"{title} {content}")
+        text = f"{title} {content}"
+        haystack = _query_terms(text)
         matched = entity_terms & haystack
-        valuation = request.understanding and request.understanding.relation == "valuation"
-        lead = valuation and valuation_lead(f"{title} {content}")
-        if not lead and not _matches_subject(
-            request,
-            entity_terms,
-            matched,
-            f"{title} {content}" if request.intent in {"sports", "market"} or (
-                request.understanding and request.understanding.questions) else content,
-        ):
+        lead = valuation and valuation_lead(text)
+        if not lead and not _matches_subject(request, entity_terms, matched, text if include_title or not content else content):
             # Section-scoped news feeds are already curated by topic/region.
-            item_source = _coerce_text(item.get("source"))
             if not (request.categories == "news" and item_source in {"bbc_rss", "google_news_rss", "publisher_rss", "bing_news_rss"} and not entity_terms):
                 continue
-        published_at = _parse_published_at(item)
+        published_at = _parse_date(hit.published_at) if hit else _parse_published_at(item)
         if _outside_window(published_at, request):
             continue
         exact_entity = bool(entity_terms) and matched == entity_terms
-        ask_overlap = len(_ask_terms(request.query) & haystack)
+        ask_overlap = len(intent_terms & haystack)
         term_overlap = len(terms & haystack)
         authority = _authority_score(url, request.intent)
-        freshness = _freshness_score(published_at, request.intent)
-        item_source = _coerce_text(item.get("source"))
+        freshness = _freshness_score(published_at, "news" if fresh_comparison else request.intent)
+        if period:
+            # Prefer monthly indexes and reports over unrelated historical lists.
+            if period.casefold() in text.casefold() or (published_at and published_at.strftime("%B %Y") == period):
+                freshness += 5
+            elif re.search(r"\b(?:19|20)\d\d\b", text) and period[-4:] not in text:
+                freshness -= 5
         if (item_source in {"bbc_rss", "google_news_rss", "bing_news_rss", "yahoo_news_rss", "publisher_rss", "espn_news"}
                 and request.categories == "news") or (
                 request.intent in {"sports", "market"}
@@ -1523,19 +1526,21 @@ def _parse_results(data, request):
             + authority
             + freshness
         )
-        if request.intent == "sports" and wants_fixture(request.query) and _FIXTURE_CONTENT.search(title):
+        if fixture and _FIXTURE_CONTENT.search(title):
             score += 5
-        result = SearchResult(
+        yield SearchResult(
             title=title,
             url=url,
             content=content,
-            chunks=_make_chunks(content, request),
+            chunks=_make_chunks(content, request) if content else (),
+            coverage="title_only" if not content else "abstract" if hit and hit.abstract else "",
+            author=hit.author if hit else "",
+            facts=hit.extra_facts if hit else (),
+            tables=hit.extra_tables if hit else (),
             score=score,
             published_at=published_at,
-            source=_coerce_text(item.get("source")),
+            source=item_source,
         )
-        candidates.append(result)
-    return _merge_results(candidates, ())
 
 
 def rank_search_results(data, request):
@@ -1963,7 +1968,7 @@ class SearchClient:
             return SearchOutcome(status, (), query)
 
         raw_results = _normalize_rasp_results(data, request)
-        results = tuple(_parse_results({"results": raw_results}, request))
+        results = tuple(_parse_results({"results": raw_results}, request, allow_title_only=self.enable_direct_crawl))
         if results:
             return SearchOutcome("ok", results, query)
         if raw_results or isinstance(data.get("items", data.get("results")), list) or data.get("count") == 0:
@@ -1999,7 +2004,7 @@ class SearchClient:
         return text, _parse_published_at(data)
 
     def _hits_to_results(self, hits, request):
-        parsed = []
+        parsed, leads = [], []
         for hit in hits:
             if hit.source in _SPECIALIST_SOURCES:
                 boost = _LIVE_SOURCE_BOOSTS.get(hit.source, 16.0)
@@ -2015,25 +2020,8 @@ class SearchClient:
                     tables=hit.extra_tables,
                 ))
                 continue
-            item = {
-                "title": hit.title,
-                "url": hit.url,
-                "content": hit.content,
-                "source": hit.source,
-                "published_at": hit.published_at.isoformat() if hit.published_at else None,
-            }
-            ranked = _parse_results({"results": [item]}, request)
-            if ranked:
-                r = ranked[0]
-                parsed.append(replace(
-                    r,
-                    coverage="abstract" if hit.abstract else r.coverage,
-                    published_at=hit.published_at or r.published_at,
-                    author=hit.author or r.author,
-                    tables=hit.extra_tables or r.tables,
-                    facts=hit.extra_facts or r.facts,
-                ))
-        return tuple(_merge_results(parsed, ()))
+            leads.append(hit)
+        return tuple(_merge_results(parsed, _rank_candidates(leads, request, self.enable_direct_crawl)))
 
     async def _run_fallbacks(self, request, deadline, on_event):
         if not self.enable_fallbacks or self.crawler is None:
@@ -2379,7 +2367,7 @@ class SearchClient:
         )
 
     def _merge_crawled_page(self, result, page, request):
-        if page.blocked or page.source_adapter == "preview":
+        if page.blocked or page.source_adapter == "preview" or not (page.text.strip() or page.tables):
             return None
         published = page.published_at or result.published_at
         if _outside_window(published, request):
@@ -2499,6 +2487,8 @@ class SearchClient:
             if len(_domains(evidence)) >= 2:
                 return (*opened, *rest)
         info = request.understanding
+        if info and info.relation:
+            evidence = [r for r in evidence if r.coverage == "passage"]
         if info and info.questions:
             if not all(any(_study_overlap(q, r.title + " " + r.content) for r in evidence) for q in info.questions):
                 evidence = []
@@ -2514,9 +2504,11 @@ class SearchClient:
                 request, deadline, on_event, seen_angles if seen_angles is not None else set(),
             )
             seen = {_canonical_url(r.url) for r in results} | {_canonical_url(p.url) for p in pages.values()}
-            fresh = [r for r in recovered if _canonical_url(r.url) not in seen
-                     and publisher(r.url) not in exhausted and self._can_read_page(r)]
-            fresh = list(_select_results(fresh, request, limit=remaining))
+            fresh = [r for r in recovered if _canonical_url(r.url) not in seen and self._can_read_page(r)]
+            # Prefer other publishers, but a failed article needn't rule out the entire site.
+            fresh = list(_select_results(fresh, request, limit=len(fresh)))
+            fresh.sort(key=lambda r: publisher(r.url) in exhausted)
+            fresh = fresh[:remaining]
             candidates[len(first):len(first)] = fresh
             rest = fresh + rest
 

@@ -68,12 +68,14 @@ def _bounded_plain(text):
 async def _prepare_guest_answer(text, bot):
     html = sanitize_generated_rich_html(format_answer(text))
     html = await verify_custom_emoji(html, bot)
-    if not is_valid_rich_html(html):
+    valid = is_valid_rich_html(html)
+    if not valid:
         html = recover_rich_blocks(html)
+        valid = is_valid_rich_html(html)
     fallback = _bounded_plain(plain_text(html))
     if not fallback:
         fallback = generation_failure()
-    return html, fallback, is_valid_rich_html(html)
+    return html, fallback, valid
 
 
 def guest_request_text(message):
@@ -319,7 +321,8 @@ class GuestEditStream:
                 rich["html"],
                 self.bot,
             )
-            rich = rich_message_payload(verified_html)
+            if verified_html != rich["html"]:
+                rich = rich_message_payload(verified_html)
             text = plain_text(rich["html"])
             if self._plain_previews:
                 rich = None

@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from services.crawler import DocumentResult, FallbackHit, WebCrawler, condense_search_query
+from services.crawler import DocumentResult, FallbackHit, WebCrawler, condense_search_query, extract_page_content
+from services.facts import supporting_passage
 from services.formatting import format_answer
 from services.messaging import is_valid_rich_html, reply_plain_answer
 from services.planner import plan_request
@@ -40,6 +41,111 @@ def history(text):
 
 
 class Retrieval(unittest.IsolatedAsyncioTestCase):
+    def test_updates_keep_both_comparison_subjects_without_exporting_chat(self):
+        prior = "Latest message from Pat (@personal):\nBut using ui for moving is quite slow in my opinion mcp I Is..."
+        for topic, expected in ((prior, ("MCP", "UI automation")), ("Docker vs Podman", ("Docker", "Podman"))):
+            req = plan_request(None, "Anything new after these", prior_messages=history(topic),
+                               decision=Decision("chat")).search_request
+            self.assertEqual(req.understanding.entities, expected)
+            self.assertTrue(req.understanding.current)
+            self.assertFalse(req.optional)
+            angles = plan_research_angles(req)
+            self.assertTrue(all(a.recent for a in angles[:2]))
+            for side in expected:
+                self.assertIn(side, req.query)
+            self.assertNotRegex(str(angles), "personal|Pat|slow|opinion")
+            saved = [{"role": "user", "content": req.query, "previous_search": True}]
+            self.assertEqual(build_search_request("Any new updates?", saved).query, req.query)
+        for blocked in ("my secret uses MCP and UI", "don't search MCP vs UI", "Selected quote:\nMCP vs UI",
+                        "hello", "MCP vs UI @somebody"):
+            self.assertIsNone(plan_request(None, "Anything new after these", prior_messages=history(blocked),
+                                           decision=Decision("chat")).search_request)
+
+    async def test_monthly_celebrity_question_and_correction_open_dated_entries(self):
+        question = "which celeb died this month"
+        month = datetime.now().astimezone().strftime("%B %Y")
+        title = "Deaths in " + month
+        req = plan_request(None, question, decision=Decision("chat")).search_request
+        for local in ("A celebrity died this month", "Keep this private, which celeb died this month?"):
+            self.assertIsNone(plan_request(None, local, decision=Decision("chat")).search_request)
+        self.assertEqual(req.understanding.variants[-1], title)
+        self.assertGreaterEqual(len({a.kind for a in plan_research_angles(req)}), 3)
+        for previous in (question, req.query):
+            corrected = plan_request(None, "i mean celebrity", prior_messages=history(previous),
+                                     decision=Decision("chat")).search_request
+            self.assertEqual(corrected.understanding, req.understanding)
+            self.assertEqual(build_search_request("Any updates?", history(previous)).query, req.query)
+        previous = datetime.now().astimezone().replace(day=1) - timedelta(days=1)
+        self.assertIn(previous.strftime("%B %Y"), build_search_request("which celebs died last month?").query)
+
+        def handler(request):
+            if request.url.host == "en.wikipedia.org" and request.url.path == "/wiki/" + title.replace(" ", "_"):
+                return html("<h2>1</h2><ul><li>Example Singer, 82, English singer.[1]</li>"
+                            "<li>Example Diplomat, 92, French diplomat.</li>"
+                            "<li>Example Filmmaker, 81, film director (death announced on this date).</li></ul>"
+                            "<h2>32</h2><ul><li>Example Actor, 65, Canadian actor.</li></ul>", title)
+            return httpx.Response(404)
+
+        lookup, raw, evidence = await self.answer(self.client(handler), req)
+        self.assertIsNone(raw)
+        self.assertEqual(lookup.outcome.results[0].coverage, "passage")
+        self.assertIn(f"1 {month}: Example Singer", evidence)
+        self.assertNotRegex(evidence, "Example (?:Diplomat|Filmmaker|Actor)")
+
+    def test_monthly_report_requires_a_supported_death_date(self):
+        info = build_search_request("celebrity deaths in March 2024").understanding
+        page = extract_page_content(
+            "<main><p>Example Name, an actor, died on March 5, 2024. "
+            "Earlier Name, a singer, died on March 2, 2010. An actor died on March 3, 2024. "
+            "A hoax claimed singer Invented Name died on March 7, 2024. "
+            "The singer Other Name's father died on March 5, 2024. "
+            "The funeral of singer Unrelated Name was on March 5, 2024.</p></main>", "https://report.example/story")
+        self.assertEqual(supporting_passage(info, page), "Example Name, an actor, died on March 5, 2024.")
+
+    def test_search_ranks_dated_leads_and_understands_full_names(self):
+        client = self.client(lambda request: httpx.Response(404))
+        request = build_search_request("which celebrity died in March 2024?")
+        hits = [FallbackHit("Deaths in traffic collisions", "https://example.org/old", "A celeb doctor died in 2010.", "rasp"),
+                FallbackHit("March 2024 obituaries", "https://example.org/month", "Artists remembered this month.", "rasp")]
+        ranked = client._hits_to_results(hits, request)
+        self.assertTrue(ranked[0].url.endswith("/month"))
+        self.assertFalse(_final_evidence(ranked, request, 2))
+        request = build_search_request("is there anything new since then?", history("MCP vs UI automation"))
+        hits = [FallbackHit("Model Context Protocol release", "https://example.org/release", "New features", "rasp"),
+                FallbackHit("Browser automation update", "https://site.org/news", "Recent changes", "rasp"),
+                FallbackHit("How to sell a computer", "https://site.org/sale", "Used hardware", "rasp")]
+        self.assertEqual(len(client._hits_to_results(hits, request)), 2)
+
+    def test_structured_articles_keep_late_details_and_respect_gates(self):
+        body = "Background detail. " * 450 + "The final count reached 501."
+        for script in ('type="application/ld+json"', 'id="__NEXT_DATA__" type="application/json"'):
+            for gate in ("", "<p>Subscribe to continue reading</p>"):
+                data = json.dumps({"@type": "NewsArticle", "articleBody": body})
+                raw = f"<html><title>Full report</title>{gate}<script {script}>{data}</script></html>"
+                page = extract_page_content(raw, "https://report.example/article")
+                self.assertEqual(page.text.count("final count reached 501"), 0 if gate else 1)
+                self.assertEqual(any("reached 501" in s.text for s in page.sections), not gate)
+
+    async def test_title_only_leads_need_a_read_and_can_recover_on_the_same_publisher(self):
+        def handler(req):
+            if req.url.path == "/second":
+                return article("Example Name, an actor, died on March 5, 2024.", "Celebrity deaths in March")
+            return httpx.Response(404)
+        client = self.client(handler, max_crawl_pages=2)
+        req = build_search_request("which celebrity died in March 2024?")
+        title = "Celebrity deaths in March 2024"
+        hits = [FallbackHit(title, f"https://report.example/{path}", content, "bing_news_rss")
+                for path, content in (("first", ""), ("second", title))]
+        leads = client._hits_to_results(hits, req)
+        self.assertEqual(len(leads), 2)
+        self.assertFalse(_final_evidence(leads, req, 2))
+        with patch.object(client, "_recover_candidates", AsyncMock(return_value=leads)):
+            opened = await client._read_research_pages(leads[:1], req, asyncio.get_running_loop().time() + 7, None)
+        result, = _final_evidence(opened, req, 2)
+        self.assertTrue(result.url.endswith("/second"))
+        self.assertIn("Example Name", result.content)
+        self.assertEqual(self.urls.count("https://report.example/first"), 1)
+
     def test_public_lookup_intent_and_privacy(self):
         for text in ("I got a news to tell you", "I've got news for you",
                      "what's this now? you said you don't have live feed but now giving me the news"):

@@ -90,15 +90,6 @@ RICH_HTML_TAGS = frozenset({
     "summary", "tg-button", "tg-button-row", "tg-thinking",
 })
 
-RICH_MARKDOWN_FEATURES = (
-    "bold", "italic", "strikethrough", "mark", "spoiler", "inline_code",
-    "links", "user_mentions", "custom_emoji", "date_time", "headings",
-    "paragraphs", "fenced_code", "dividers", "unordered_lists",
-    "ordered_lists", "task_lists", "blockquotes", "media_blocks", "tables",
-    "footnotes", "inline_math", "display_math", "details", "collages",
-    "slideshows",
-)
-
 CAPABILITY_REGISTRY = {
     "schema": {
         "bot_api_version": BOT_API_VERSION,

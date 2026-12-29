@@ -361,50 +361,20 @@ discussion is supplied to arrival replies only while group memory is enabled.
 The last few arrival replies from that topic are kept briefly to reduce
 repetition, and event replies are paced per group to keep bursts manageable.
 
-## Optional log channel
-
-1. Create a private Telegram channel for the operators who need these notices.
-2. Add the bot as an administrator with permission to post messages.
-3. Set `LOG_CHANNEL_ID` in the environment or `.env` to the channel's numeric
-   ID, including its minus sign. Restart the bot. Leave it blank to disable logging.
-
-The bot checks that the destination is a channel before posting. It sends a
-rich message for each of these events only.
-
-| Event | Trigger |
-| --- | --- |
-| First start | The user's first observed private `/start`, including a deep link start |
-| Bot blocked | The user blocks the bot in private chat |
-| Bot added to group | The bot joins a group or supergroup |
-| Bot removed from group | Someone removes or bans the bot from a group or supergroup |
-
-Each post includes the name, user ID, optional username and Telegram event
-time. Group posts also show the group title and ID. The actor is the account
-Telegram reports, which can be an anonymous admin identity. The channel
-receives no conversation text, start parameters, profiles, ordinary member
-events, promotions or unblock notices.
-
-First starts are tracked from the time logging is enabled. Earlier starts
-cannot be reconstructed. The `bot_starts` table stores only the bot and user
-IDs in the SQLite file at `GROUP_MEMORY_DB_PATH`. It is separate from group
-history and survives `/reset` and `/memory clear`. Use persistent storage for
-this file across redeploys. Losing the file resets first start detection.
-The bot reserves each first start before sending to avoid duplicates after
-a timeout. A failed post can therefore be missed. Delivery failures produce
-a console warning without personal data and leave normal replies independent.
-
 ## Private administration
 
 Set `OWNER_ID` to the owner's positive numeric Telegram user ID and restart.
 Leave it empty to disable administration and its contact and usage tables.
 Only the configured owner can open the unlisted panel in a private chat.
+Directly typed requests can open the dashboard, change settings or prepare
+a broadcast. Forwarded requests and group messages cannot operate the panel.
+Sending a broadcast always requires a button confirmation.
 Buttons expire after ten minutes. Opening a new panel invalidates the old one.
 
 * **Dashboard** shows known users and groups, broadcast reach, text replies,
   voice notes, reported tokens, the number of bans and welcome status. It
   includes the update time and a shortcut to any active broadcast. The
-  welcome switch controls group arrivals and group start replies independently
-  of the log channel.
+  welcome switch controls group arrivals and group start replies.
 * **Activity** shows accepted text requests including captions, successful
   text responses, videos, transcripts, generated voice notes, song matches and
   the eligible audience by chat type, with inactive and banned contacts
@@ -434,7 +404,7 @@ The SQLite file at `GROUP_MEMORY_DB_PATH` stores bot settings, bans, observed
 chat IDs, current usernames when available, reachability and aggregate counters.
 Counts and contacts flush every 15 seconds and on clean shutdown. Use persistent
 storage and one polling instance. Older subscribers cannot be reconstructed.
-Broadcast drafts expire in memory. Protect this file and the private log channel.
+Broadcast drafts expire in memory. Keep the database private.
 
 ## Conversation and privacy
 
@@ -610,15 +580,16 @@ to 20 MB here. Images use the smaller limit described above.
   If native video is unavailable, the bot sends up to four timestamped
   frames to a configured, compatible image model and labels the result.
   Brief events and movement between frames may be missed.
-* Try “speak something” or “send a vn” for a short voice note. Say
-  “Read this aloud: Welcome home!” or reply to text with “read this aloud”
-  for a literal reading. “Reply in voice and tell me a short story” requests
-  a spoken answer. Spoken responses use a separate prompt for natural pacing,
-  phrasing and transitions. News briefings lead with what changed and why it
-  matters. Voice notes have no source captions.
+* Try “speak something” or “send a vn” for a short voice note. Reply to a
+  message with “read this aloud” or ask “tell me a short story in a girl's
+  voice”. The chat model prepares the full narration before synthesis.
+  It can rephrase for rhythm, use transitions and add short Orpheus directions
+  such as `[warm]`, `[mock sympathy]` and `[deadpan]`. Casual speech can stay
+  unmarked. Ask for “word for word” or “verbatim” to keep the wording while
+  allowing vocal cues. Voice notes have no source captions.
   “Read out loud the top headline of today” looks up a current article
-  and reads its title. Quoted scripts and “say this” still use the words
-  supplied. Tard skips old citation markers and reads the full message
+  before preparing the narration. Quoted scripts and “say this” supply the
+  material to perform. Tard skips old citation markers and reads the full message
   independently of the shorter conversation context.
   The default `VOICE_REPLY_MODE=auto` also allows short spoken
   demonstrations such as pronunciation or acting a line. Use `explicit`
@@ -626,11 +597,16 @@ to 20 MB here. Images use the smaller limit described above.
   prefer speech for suitable replies to incoming voice notes.
   Explicit text instructions take priority. Code, tables, errors and Guest
   Mode use text.
-* “Record a VN for me” asks for a script. Send the text within two minutes
+* “Record a VN for me in Troy's voice” asks for a script. Send the text within two minutes
   in the same chat or topic, or say “cancel”. In groups keep addressing
   the bot. “Say this: Welcome home” and “gimme a voice note saying this”
-  as a reply read the supplied words directly. A selected quote takes priority.
-* All synthesis uses Daniel on [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus).
+  as a reply use the supplied words. A selected quote takes priority.
+* [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus) uses
+  Daniel by default and for a younger man's voice. Ask for Troy or an older
+  man's voice, or Diana or a female voice. The choice applies only to that
+  recording. “Say it sarcastically” changes the delivery and keeps Daniel.
+  If the editing pass times out or fails validation, Tard uses the cleaned
+  original for the affected part. Long scripts share a bounded editing budget.
   Tard automatically continues long scripts in ordered voice notes of up
   to 4,096 characters each. Within each note, it prefers sentence breaks
   and combines clips of up to 200 characters into one Ogg Opus file.
@@ -640,8 +616,11 @@ to 20 MB here. Images use the smaller limit described above.
 
 Uploads go to the provider handling the requested feature. Groq receives
 recordings for transcription, including video files for dialogue requests,
-and text for speech synthesis. The chat model can receive extracted text or
-video frames for questions. A spoken question in an original voice note
+and text for speech synthesis. For narration the editing model receives the
+spoken material and delivery settings, including selected replies or extracted
+text when requested. This pass has no chat history, profile data or tools.
+The chat model can receive extracted text or video frames for questions.
+A spoken question in an original voice note
 can trigger the same public searches as a typed question. The text in a
 document, image, forwarded recording or video cannot initiate a search.
 Media processing uses memory only. The bot does not store the extracted text,
@@ -717,7 +696,7 @@ shared for the application's lifetime and closed during shutdown.
 ```text
 bot.py                 Application setup and polling
 config/settings.py     Environment loading, endpoint, model, and prompt
-handlers/channel.py    Private starts and bot membership changes
+handlers/owner.py      Private owner controls
 handlers/chat.py       Regular chat messages
 handlers/guest.py      Guest Mode messages
 handlers/memory.py     Group memory controls and ingestion
@@ -725,12 +704,13 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
-services/channel.py    First start tracking and rich channel notifications
+services/control.py    Owner settings, access and usage totals
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history
 services/images.py     Image validation, resizing and Telegram file handling
 services/media.py      Telegram uploads, OCR and attachment handling
+services/narration.py  Voice selection, script editing and vocal directions
 services/footage.py    In memory video frame sampling
 services/speech.py     Groq transcription, speech generation and Opus encoding
 services/messaging.py  Safe rich-message sending and fallback

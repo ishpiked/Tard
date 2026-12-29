@@ -13,6 +13,7 @@ from bot import command_menu
 from handlers.owner import Panel, guard
 from services.budget import RequestBudgets
 from services.control import Control
+from services.dedupe import UpdateDedupe
 from services.messaging import is_valid_rich_html, plain_text
 
 
@@ -34,13 +35,14 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx = NS(bot=self.bot, application=NS(bot_data={"control": self.state, "panel": self.panel}))
         self.client = Bot("90:TEST_TOKEN")
 
-    def update(self, user=12, chat=None, text="/owner", reply=False, button=None):
+    def update(self, user=12, chat=None, text="/owner", reply=False, button=None, **fields):
         actor = {"id": user, "first_name": "A", "is_bot": False, "username": "sample"}
         chat = chat or user
         message = {"message_id": 22 if button else 24, "date": 100, "from": actor, "text": text,
                    "chat": {"type": "private" if chat > 0 else "supergroup", "id": chat, "username": "sample"}}
         if reply:
             message["reply_to_message"] = dict(message, message_id=22)
+        message.update(fields)
         if button:
             item = {"callback_query": {"id": "abc", "from": actor, "chat_instance": "x",
                                        "message": message, "data": button}}
@@ -161,6 +163,58 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("revised\n<message>", self.screen())
         self.assertIn("1 recipient", self.screen())
         await self.admin(button=self.button("home"))
+        self.assertIsNone(self.panel.draft)
+
+    async def test_private_text_routes_share_panel_validation(self):
+        await self.admin(text="Can you show me the bot's stats?")
+        self.assertIn("Users 1", self.screen())
+        await self.admin(text="tokens by mode")
+        self.assertIn("first API call", self.screen())
+        await self.admin(text="please enable group welcome messages")
+        self.assertTrue(self.state.welcomes)
+        await self.admin(text="Could you turn off welcomes?")
+        self.assertFalse(self.state.welcomes)
+        await self.admin(text="set rate limit for users to 12")
+        await self.admin(text="increase user rate limit by 5")
+        self.assertEqual(self.state.budgets.limits["user"], 17)
+        await self.admin(text="decrease user limit by 20")
+        self.assertEqual(self.state.budgets.limits["user"], 17)
+        for kind, cid in (("group", -200), ("user", 18)):
+            await self.admin(text=f"ban {kind} {cid}")
+            self.assertIn(cid, self.state.bans)
+            await self.admin(text=f"unban {cid}")
+            self.assertNotIn(cid, self.state.bans)
+        await self.admin(text="ban user 12")
+        self.assertNotIn(12, self.state.bans)
+
+    async def test_only_direct_owner_requests_can_change_settings(self):
+        for extra in ({"user": 13}, {"chat": -100}, {"reply": True}, {"business_connection_id": "x"},
+                      {"forward_origin": {"type": "hidden_user", "date": 150, "sender_user_name": "Someone"}},
+                      {"via_bot": {"id": 54, "first_name": "Another bot", "is_bot": True}}):
+            await guard(self.update(text="enable welcomes", **extra), self.ctx)
+        for text in ("what are football stats?", "should I ban user 18?", "explain how to enable welcomes"):
+            await guard(self.update(text=text), self.ctx)
+        self.bot.do_api_request.assert_not_awaited()
+        self.assertFalse(self.state.welcomes)
+        self.ctx.application.bot_data["update_dedupe"] = UpdateDedupe()
+        before = self.state.budgets.limits["user"]
+        for _ in range(2):
+            await self.admin(text="increase user limit by 2")
+        self.assertEqual(self.state.budgets.limits["user"], before + 2)
+
+    async def test_broadcast_text_is_only_a_review_draft(self):
+        await self.admin(text="broadcast status")
+        self.assertIn("Audience", self.screen())
+        self.assertIsNone(self.panel.draft)
+        self.state.register(-55, None, True)
+        self.state.register(14, None, True)
+        await self.admin(text="Broadcast to groups: Hello <everyone>\nSecond line")
+        self.assertIn("Hello <everyone>\nSecond line", self.screen())
+        self.assertIn("1 recipient", self.screen())
+        self.button("confirm")
+        self.assertEqual(list(self.panel.draft[1]), [-55])
+        self.assertIsNone(self.panel.task)
+        await self.admin(text="cancel broadcast")
         self.assertIsNone(self.panel.draft)
 
     async def test_private_only_hidden_replay_protected_controls(self):

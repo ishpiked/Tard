@@ -16,6 +16,7 @@ from config.settings import SYSTEM_PROMPT
 from handlers.chat import chat
 from handlers.guest import GuestEditStream, guest_chat
 from services.dedupe import UpdateDedupe
+from services.routing import Decision
 from services.search import (
     SearchClient,
     SearchOutcome,
@@ -299,6 +300,55 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("next match", query)
         self.assertNotIn("Latest message", query)
         self.assertNotIn("@alex", query)
+
+    async def test_casual_chat_reply_can_ask_for_live_updates(self):
+        record = SearchResult("MCP and UI automation", "https://example.test/update", "A new release adds test support.")
+        client = FakeSearchClient(SearchOutcome("ok", (record,), "MCP vs UI automation"))
+        context = self.make_context(client)
+        context.bot.id = 99
+        first = self.make_update("@tardbot But using ui for moving is quite slow in my opinion mcp is faster")
+        second = self.make_update("Anything new after these")
+        second.message.reply_to_message = SimpleNamespace(
+            message_id=82, text="Unrelated text supplied by the previous assistant.",
+            from_user=SimpleNamespace(id=99, full_name="Bot", username="tardbot"),
+        )
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.route_turn", AsyncMock(return_value=(Decision("chat"), None))),
+            patch("handlers.chat.send_answer", AsyncMock(side_effect=[(82,), (84,)])) as send,
+            patch("handlers.chat.generate_answer", AsyncMock(side_effect=["Here's the comparison.", "Test support."])) as model,
+        ):
+            await chat(first, context)
+            self.assertFalse(client.requests)
+            await chat(second, context)
+        request, = client.requests
+        self.assertEqual(request.query, "MCP vs UI automation latest developments")
+        self.assertIn("A new release adds test support.", model.await_args.args[0][-1]["content"])
+        self.assertEqual(send.await_args.args[1], "Test support.")
+
+    async def test_short_correction_retries_empty_monthly_search(self):
+        client = FakeSearchClient(SearchOutcome("empty", (), "celebrity deaths"))
+        context = self.make_context(client)
+        context.bot.id = 99
+        first = self.make_update("@tardbot which celeb died this month")
+        second = self.make_update("i mean celebrity")
+        second.message.reply_to_message = SimpleNamespace(
+            message_id=82, text="I couldn't confirm a name.",
+            from_user=SimpleNamespace(id=99, full_name="Bot", username="tardbot"),
+        )
+        with (
+            patch("handlers.chat._show_typing", AsyncMock()),
+            patch("handlers.chat.route_turn", AsyncMock(return_value=(Decision("chat"), None))),
+            patch("handlers.chat.send_answer", AsyncMock(side_effect=[(82,), (84,)])) as send,
+            patch("handlers.chat.generate_answer", AsyncMock(return_value="I couldn't confirm a name.")),
+        ):
+            await chat(first, context)
+            await chat(second, context)
+        self.assertEqual(send.await_count, 2)
+        original, retried = client.requests
+        self.assertEqual(original.understanding.relation, "obituaries")
+        self.assertEqual(original.query, retried.query)
+        self.assertIn(datetime.now().astimezone().strftime("%B %Y"), retried.query)
 
     async def test_fixture_reply_uses_delivered_topic_even_after_failed_search(self):
         from services.research_memory import ResearchMemoryStore

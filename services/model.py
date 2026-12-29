@@ -22,6 +22,7 @@ from config.settings import (
     MUNITO_IMAGE_MODELS,
     MUNITO_MODELS,
     MUNITO_TOOL_MODELS,
+    NARRATION_PROMPT,
     NVIDIA_API_BASE_URL,
     NVIDIA_MODEL,
     NVIDIA_RESERVE_SECONDS,
@@ -52,7 +53,7 @@ _IMAGE_REJECTIONS = {400, 413, 415, 422}
 
 # Check verbatim prompt echoes before forwarding any matching span to Telegram.
 _ECHO_SIZE = 48
-_PROMPT_LOWER = (SYSTEM_PROMPT + "\n" + VOICE_PROMPT).lower()
+_PROMPT_LOWER = (SYSTEM_PROMPT + "\n" + VOICE_PROMPT + "\n" + NARRATION_PROMPT).lower()
 _PROMPT_SPANS = frozenset(
     _PROMPT_LOWER[i:i + _ECHO_SIZE]
     for i in range(len(_PROMPT_LOWER) - _ECHO_SIZE + 1)
@@ -67,7 +68,11 @@ _TOOL_TAGS = (
     "<|tool_call", "<think>", "<thinking>", "<analysis>", "<reasoning>",
     "&lt;think&gt;", "&lt;thinking&gt;", "&lt;analysis&gt;", "&lt;reasoning&gt;", "<|channel|>analysis",
 )
-_TOOL_SHARD_PREFIXES = _TOOL_TAGS + ("search_web", "retrieve_group_memory", "get_profile_photo")
+_TOOL_NAMES = ("search_web", "retrieve_group_memory", "get_profile_photo")
+_TOOL_PREFIXES = frozenset(
+    marker[:size] for marker in _TOOL_TAGS + _TOOL_NAMES for size in range(1, len(marker) + 1)
+)
+_MAX_TOOL_SUFFIX = max(map(len, _TOOL_PREFIXES)) - 1
 _INTERNAL = (
     "current speaker identity for context only:", "possible conversational intent:",
     "current date and time at the bot host", "stable participant reference ",
@@ -88,20 +93,15 @@ def _safe_tool_prefix(text):
         return 0
     lowered = text.lower()
     # If a tool-call opening tag or bare tool name already started, stop streaming from there.
-    first_tag = min((lowered.index(tag) for tag in _TOOL_TAGS if tag in lowered), default=len(text))
+    first_tag = min((pos for tag in _TOOL_TAGS if (pos := lowered.find(tag)) >= 0), default=len(text))
     if first_tag < len(text):
         return first_tag
     for line_start in (0, lowered.rfind("\n") + 1):
-        line = lowered[line_start:].lstrip()
-        for name in ("search_web", "retrieve_group_memory", "get_profile_photo"):
-            if line.startswith(name):
-                return line_start
-    # Hold back a trailing partial prefix matching any tool shard marker.
-    max_hold = max(len(p) for p in _TOOL_SHARD_PREFIXES)
-    tail = lowered[-max_hold:]
-    for size in range(min(len(tail), max_hold - 1), 0, -1):
-        suffix = tail[-size:]
-        if any(p.startswith(suffix) for p in _TOOL_SHARD_PREFIXES):
+        if lowered[line_start:].lstrip().startswith(_TOOL_NAMES):
+            return line_start
+    # A marker can straddle two deltas. Hold only the longest possible prefix.
+    for size in range(min(len(lowered), _MAX_TOOL_SUFFIX), 0, -1):
+        if lowered[-size:] in _TOOL_PREFIXES:
             return len(text) - size
     return len(text)
 
@@ -478,6 +478,8 @@ async def _stream_once(
         **_request_settings(model, provider, max_tokens=max_tokens),
         "stream": True,
     }
+    if mode == "narration":
+        request["temperature"] = min(TEMPERATURE, 0.45)
     if tools:
         request["tools"] = tools
         request["tool_choice"] = "auto"
@@ -496,7 +498,7 @@ async def _stream_once(
     # Chat and Guest Mode append per-request presentation guidance.
     guard = any(
         m.get("role") == "system" and isinstance(m.get("content"), str)
-        and m["content"].startswith((SYSTEM_PROMPT, VOICE_PROMPT))
+        and m["content"].startswith((SYSTEM_PROMPT, VOICE_PROMPT, NARRATION_PROMPT))
         for m in messages
     )
     pending = ""
@@ -613,6 +615,8 @@ async def _stream_once(
         if cleaned_tail:
             await on_text_delta(cleaned_tail)
     answer = "".join(answer_parts)
+    if mode == "narration" and finish_reasons.intersection({"length", "content_filter"}):
+        return "", [], None
     return (
         answer,
         [tool_calls[index] for index in sorted(tool_calls)],
@@ -870,6 +874,18 @@ async def _run_attempts(
     raise ValueError("No inference attempt completed.")
 
 
+async def narrate_section(messages, client, budget):
+    """Run a tool-free, non-public editing pass using the shared provider pool."""
+    if not check_input_budget(messages)[0] or not budget.can_attempt():
+        return ""
+    answer, calls, _ = await _run_attempts(
+        messages, client, "narration", None, None, None, time.perf_counter(), budget,
+    )
+    if calls or answer == BUDGET_LIMIT_MESSAGE or strip_leaked_tool_calls(answer) != answer.strip():
+        return ""
+    return answer.strip()
+
+
 async def _public_video(client, part, question, budget, deadline):
     # Free NVIDIA endpoints prohibit personal data. Never send Telegram
     # identities, transcripts, chat history, previous turns or audio tracks.
@@ -904,6 +920,18 @@ async def _public_video(client, part, question, budget, deadline):
         except (openai.APIError, asyncio.TimeoutError, EmptyStreamError, ProviderUnavailable, GenerationBudgetExceeded):
             logger.info("Public video model unavailable (model=%s).", model)
     return None
+
+
+def _record_timings(timings, started, first_text):
+    if timings is None:
+        return
+    first_ms = (first_text - started) * 1000 if first_text is not None else None
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    timings.update(first_visible_text_ms=first_ms, completion_ms=elapsed_ms)
+    logger.info(
+        "Model pipeline completion (duration_ms=%.1f, first_answer_text_ms=%s).",
+        elapsed_ms, f"{first_ms:.1f}" if first_ms is not None else "unavailable",
+    )
 
 
 async def generate_answer(
@@ -998,35 +1026,11 @@ async def generate_answer(
         }]
         answer = ""
     if not tool_calls or tool_handler is None:
-        finished_at = time.perf_counter()
-        if timings is not None:
-            timings.update({
-                "first_visible_text_ms": (
-                    (first_visible_text_at - pipeline_started) * 1000
-                    if first_visible_text_at is not None
-                    else None
-                ),
-                "completion_ms": (
-                    finished_at - pipeline_started
-                ) * 1000,
-            })
-            logger.info(
-                "Model pipeline completion "
-                "(duration_ms=%.1f, first_answer_text_ms=%s).",
-                timings["completion_ms"],
-                (
-                    "%.1f" % timings["first_visible_text_ms"]
-                    if timings["first_visible_text_ms"] is not None
-                    else "unavailable"
-                ),
-            )
+        _record_timings(timings, pipeline_started, first_visible_text_at)
         cleaned = strip_leaked_tool_calls(answer)
         if not cleaned and has_leaked_search_tool_call(raw_answer):
             logger.warning("Model emitted only a pseudo search_web tag without an active tool.")
-            return (
-                "I couldn't run a live web lookup for that turn. "
-                "Try naming the specific topic, league, or team and I'll check it directly."
-            )
+            return "I couldn't check that live. What topic should I look up?"
         if sampled and cleaned and cleaned != BUDGET_LIMIT_MESSAGE:
             return "I could only check still frames from the video.\n\n" + cleaned
         return cleaned
@@ -1092,26 +1096,7 @@ async def generate_answer(
         budget,
     )
     answer, _, first_visible_text_at = result
-    finished_at = time.perf_counter()
-    if timings is not None:
-        timings.update({
-            "first_visible_text_ms": (
-                (first_visible_text_at - pipeline_started) * 1000
-                if first_visible_text_at is not None
-                else None
-            ),
-            "completion_ms": (finished_at - pipeline_started) * 1000,
-        })
-        logger.info(
-            "Model pipeline completion "
-            "(duration_ms=%.1f, first_answer_text_ms=%s).",
-            timings["completion_ms"],
-            (
-                "%.1f" % timings["first_visible_text_ms"]
-                if timings["first_visible_text_ms"] is not None
-                else "unavailable"
-            ),
-        )
+    _record_timings(timings, pipeline_started, first_visible_text_at)
     cleaned_followup = strip_leaked_tool_calls(answer)
     if not cleaned_followup and has_leaked_search_tool_call(answer):
         logger.warning("Follow-up model call emitted only a pseudo search_web tag.")

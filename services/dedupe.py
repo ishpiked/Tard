@@ -94,34 +94,3 @@ class _NoopClaim:
 
     def release(self):
         self.completed = True
-
-
-class claim_scope:
-    """Commit on normal exit, release on exception/cancellation."""
-
-    def __init__(self, claim):
-        self.claim = claim
-
-    def __enter__(self):
-        return self.claim
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.claim is None:
-            return False
-        if exc_type is None:
-            self.claim.commit()
-        else:
-            self.claim.release()
-        return False
-
-    async def __aenter__(self):
-        return self.claim
-
-    async def __aexit__(self, exc_type, exc, tb):
-        if self.claim is None:
-            return False
-        if exc_type is None:
-            self.claim.commit()
-        else:
-            self.claim.release()
-        return False

@@ -1,8 +1,6 @@
-import asyncio
 import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
 
 import httpx
 

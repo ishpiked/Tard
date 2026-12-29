@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from unittest import IsolatedAsyncioTestCase
 
 import httpx

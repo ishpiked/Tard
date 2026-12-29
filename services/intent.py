@@ -81,6 +81,7 @@ _FOLLOWING_LOOKUP = re.compile(
 )
 _NO_LOOKUP = re.compile(
     r"\b(?:stay offline|offline only|use only what you know|"
+    r"keep (?:this|that|it|this conversation) (?:private|confidential|between us)|"
     r"(?:do not|don't|dont|never|without|no need to|no need for|skip|stop|no)\s+"
     r"(?:use |using )?(?:a |the )?(?:web |online |live )?(?:search(?:ing)?|brows(?:e|ing)|"
     r"research(?:ing)?|googl(?:e|ing)|look(?:ing)? (?:(?:it|this|that) )?up|internet|web|sources?|"

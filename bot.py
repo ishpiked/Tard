@@ -2,9 +2,7 @@ import argparse
 import asyncio
 import logging
 import os
-import re
 import signal
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -20,8 +18,7 @@ from telegram.ext import (
 )
 from telegram import BotCommandScopeDefault, Update
 
-from config.settings import LOG_CHANNEL_ID, OWNER_ID, required_env
-from handlers.channel import log_event
+from config.settings import OWNER_ID, required_env
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.group import bot_added, member_status_changed, new_members
@@ -33,7 +30,6 @@ from runtime.health import run_polling_with_health
 from runtime.reload import run_with_reload
 from services.addressing import ContextMedia
 from services.budget import RequestBudgets
-from services.channel import LogChannel
 from services.control import Control
 from services.dedupe import UpdateDedupe
 from services.model import create_client
@@ -91,42 +87,6 @@ def _port_from_environment():
     return port
 
 
-def _running_build_sha():
-    for variable in ("RENDER_GIT_COMMIT", "GIT_COMMIT"):
-        candidate = os.environ.get(variable, "").strip()
-        if re.fullmatch(r"[0-9a-fA-F]{7,64}", candidate):
-            return candidate.lower(), variable
-
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "unknown", "unavailable"
-    try:
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "unknown", "unavailable"
-    if status.stdout.strip():
-        return "unknown", "worktree_dirty"
-    candidate = result.stdout.strip()
-    if re.fullmatch(r"[0-9a-fA-F]{7,64}", candidate):
-        return candidate.lower(), "git"
-    return "unknown", "unavailable"
-
-
 def command_menu():
     return [
         (command, description)
@@ -135,13 +95,6 @@ def command_menu():
 
 
 async def _initialize(application):
-    build_sha, build_source = _running_build_sha()
-    application.bot_data["build_sha"] = build_sha
-    logger.info(
-        "Bot startup (build_sha=%s, source=%s).",
-        build_sha,
-        build_source,
-    )
     application.bot_data["user_request_queue"] = UserRequestQueue(
         interval_seconds=USER_REQUEST_INTERVAL_SECONDS,
         max_concurrent=MAX_CONCURRENT_REQUESTS,
@@ -167,8 +120,6 @@ async def _initialize(application):
         group_memory_store.available = False
         logger.warning("Group memory storage unavailable (%s).", type(error).__name__)
     application.bot_data["group_memory_store"] = group_memory_store
-    if LOG_CHANNEL_ID:
-        application.bot_data["log_channel"] = LogChannel(LOG_CHANNEL_ID, group_memory_store.path)
     if group_memory_store.available:
         application.bot_data["group_memory_maintenance_task"] = asyncio.create_task(
             _maintain_group_memory(group_memory_store)
@@ -294,15 +245,6 @@ def build_application(bot_token):
 
     if OWNER_ID:
         app.add_handler(TypeHandler(Update, guard), group=-4)
-    if LOG_CHANNEL_ID:
-        # Membership notices remain independent of group welcome settings.
-        app.add_handler(CommandHandler(
-            "start", log_event, filters=filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE,
-            block=False,
-        ), group=-5)
-        app.add_handler(ChatMemberHandler(
-            log_event, chat_member_types=ChatMemberHandler.MY_CHAT_MEMBER, block=False,
-        ), group=-5)
     app.add_handler(TypeHandler(Update, stop_message_generation), group=-2)
     app.add_handler(TypeHandler(Update, ingest_group_message), group=-1)
     app.add_handler(
@@ -340,7 +282,7 @@ def main():
     )
     args = parser.parse_args()
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -363,7 +305,6 @@ def main():
         return
 
     app = build_application(bot_token)
-    logger.info("Starting bot.")
     if port is None:
         app.run_polling(
             allowed_updates=ALLOWED_UPDATES,

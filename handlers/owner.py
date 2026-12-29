@@ -17,11 +17,75 @@ _BACK = [("Cancel", "home")]
 _AUDIENCES = {"users": "Private chats", "groups": "Groups", "all": "All chats"}
 _USAGE_VIEWS = {"usage": "By API", "modes": "By mode", "details": "API and mode"}
 _SCOPES = {"user": "User", "chat": "Chat", "global": "Global"}
+_STEPS = {"user": 1, "chat": 5, "global": 10}
 _LABELS = {
     "nvidia": "NVIDIA", "openrouter": "OpenRouter", "ocr": "Document reading",
     "speech": "Voice generation", "transcribe": "Transcription", "identify": "Song recognition",
+    "narration": "Voice scripts",
     "intent": "Intent detection", "frames": "Video frames", "tool": "Tools",
 }
+
+
+def _owner_request(text, username):
+    """Match a whole, directly typed instruction. The model never authorizes a change."""
+    text = re.sub(r"^/owner(?:@" + re.escape(username or "") + r")?(?:\s+|$)", "", text, flags=re.I)
+    if not text:
+        return "home", ""
+    addressed = re.match(r"^(?:please\s+)?(?:can|could) you\s+", text, re.I)
+    text = re.sub(r"^please\s+", "", text[addressed.end():] if addressed else text, flags=re.I)
+    if re.fullmatch(r"(?:show (?:me )?)?broadcast (?:status|progress)[?.!]*", text, re.I):
+        return "broadcast", ""
+    if re.fullmatch(r"(?:stop|cancel) (?:the )?broadcast[.!]*", text, re.I):
+        return "stop", ""
+    # Preserve capitalization, punctuation and newlines in the review draft.
+    broadcast = re.fullmatch(
+        r"/?broadcast(?: to (users|groups|all|everyone))?(?:(?:\s*:\s*|\s+)(.+))?", text, re.I | re.S,
+    )
+    if broadcast:
+        target = (broadcast[1] or "").lower()
+        if not target and not broadcast[2]:
+            return "broadcast", ""
+        return "compose/" + (target if target in _AUDIENCES else "all"), (broadcast[2] or "").strip()
+
+    command = " ".join(text.casefold().split()).removeprefix("/").rstrip(".!")
+    view = re.sub(r"^(?:(?:show|give|get)(?: me)? |what(?:'s| are| is) )?(?:the |my )?(?:bot(?:'s)? )?", "", command)
+    for route, pattern in (
+        ("home", r"(?:owner |admin )?(?:panel|dashboard)|stats|statistics|enable|disable"),
+        ("activity", r"activity|usage stats"),
+        ("usage/0", r"tokens?(?: usage| stats| by api)?|api usage"),
+        ("modes/0", r"tokens? by mode"),
+        ("access", r"access|bans?|ban list|blocked (?:chats|users|groups)"),
+        ("limits", r"(?:rate )?limits?"),
+    ):
+        if re.fullmatch(pattern, view.rstrip("?")):
+            return route, ""
+
+    if addressed:
+        command = command.removesuffix("?")
+    welcomes = r"(?:the )?(?:group )?welcom(?:e|ing)(?: (?:messages?|msgs?)|s)?(?: in groups?)?"
+    match = re.fullmatch(r"(enable|disable|turn on|turn off|stop|start) " + welcomes, command)
+    if match:
+        return "welcomes", match[1] in {"enable", "turn on", "start"}
+    match = re.fullmatch(r"(?:turn )?" + welcomes + r" (on|off)", command)
+    if match:
+        return "welcomes", match[1] == "on"
+    match = re.fullmatch(r"(unban|ban)(?: (user|group))?(?: (-?\d+))?", command)
+    if match:
+        if not match[2] and not match[3]:
+            return "access", ""
+        kind = match[2] or ("group" if match[3].startswith("-") else "user")
+        return f"{match[1]}/{kind}", match[3] or ""
+    command = re.sub(r"\b(rate limit|limit) for (user|chat)s?\b", r"\2 \1", command)
+    match = re.fullmatch(r"(?:set )?(?:the )?(user|chat|global) (?:rate )?limit(?: (?:to )?([\d,]+))?", command)
+    if match:
+        return "set/" + match[1], match[2] or ""
+    match = re.fullmatch(r"(increase|decrease|raise|lower) (?:the )?(?:(user|chat|global) )?(?:rate )?limit(?: by (\d{1,7}))?", command)
+    if match:
+        if not match[2]:
+            return "limits", ""
+        sign = 1 if match[1] in {"increase", "raise"} else -1
+        return "adjust/" + match[2], sign * int(match[3] or _STEPS[match[2]])
+    return None
 
 
 def _page(title, *blocks, footer=""):
@@ -234,7 +298,7 @@ class Panel:
                          footer="Changes apply immediately.")
             rows = []
             for key, limit in state.budgets.limits.items():
-                step = {"user": 1, "chat": 5, "global": 10}[key]
+                step = _STEPS[key]
                 rows.append([(f"−{step}", f"limit/{key}/-{step}"), (f"{_SCOPES[key]} · {limit:,}", f"set/{key}"),
                              (f"+{step}", f"limit/{key}/{step}")])
             rows.append(_HOME)
@@ -312,6 +376,27 @@ class Panel:
             return await self.show(bot, action, "That ID is invalid or reserved.")
         await self.state.change(verb, int(text))
         await self.show(bot, "access", f"Access {'blocked' if verb == 'ban' else 'restored'} for <code>{text}</code>.")
+
+    async def open(self, bot, request):
+        action, value = request
+        self.clear()
+        self.message_id = None
+        if action == "stop":
+            if self.task and not self.task.done():
+                self.cancel.set()
+            return await self.show(bot, "broadcast")
+        if action == "welcomes":
+            await self.state.change("welcomes", value)
+            return await self.show(bot, "home")
+        if action.startswith("adjust/"):
+            target = action.split("/")[1]
+            action, value = "set/" + target, str(self.state.budgets.limits[target] + value)
+        if action.startswith("compose/") and self.task and not self.task.done():
+            return await self.show(bot, "broadcast")
+        if value:
+            self.waiting = action
+            return await self.input(bot, value)
+        await self.show(bot, action)
 
     async def click(self, bot, query):
         action = (query.data or "").split(":")[-1]
@@ -407,28 +492,40 @@ async def guard(update, context):
     panel = data["panel"]
     command = (message.text or "").strip() if not query else ""
     parent = getattr(message, "reply_to_message", None)
-    opening = command.casefold() in {"/owner", f"/owner@{getattr(context.bot, 'username', '')}".casefold()}
+    request = None
+    direct = (not query and not message.forward_origin and not getattr(message, "via_bot", None)
+              and not getattr(message, "sender_chat", None))
+    username = getattr(context.bot, "username", None)
+    standalone = not (parent or getattr(message, "external_reply", None) or getattr(message, "quote", None))
+    if direct and command and (standalone or command.casefold() in {"/owner", f"/owner@{username}".casefold()}):
+        request = _owner_request(command, username)
     buttons = getattr(getattr(parent, "reply_markup", None), "inline_keyboard", ())
     old_panel = (getattr(getattr(parent, "from_user", None), "id", None) == context.bot.id
                  and any(str(b.callback_data).startswith("op:") for row in buttons for b in row))
     current = parent and parent.message_id == panel.message_id
-    if not (query or opening or current or old_panel or panel.waiting):
+    if not (query or request or current or old_panel or panel.waiting):
         return
     try:
         async with panel.lock:
             if query:
                 await panel.click(context.bot, query)
-            elif message.forward_origin is None and opening:
-                panel.clear()
-                panel.message_id = None
-                await panel.show(context.bot, "home")
+            elif request:
+                dedupe = data.get("update_dedupe")
+                if dedupe is not None:
+                    claim = dedupe.claim(("owner", update.update_id))
+                    if claim is None:
+                        raise ApplicationHandlerStop
+                    claim.commit()
+                await panel.open(context.bot, request)
             elif (parent and parent.message_id == panel.message_id and panel.waiting
-                  and time.monotonic() < panel.expires and not message.forward_origin):
+                  and time.monotonic() < panel.expires and direct):
                 await panel.input(context.bot, command)
             elif panel.waiting:
                 await context.bot.send_message(state.owner, "Reply directly to the current panel, or tap Cancel.")
             elif old_panel or current:
                 await context.bot.send_message(state.owner, "Open /owner and select an action first.")
+    except ApplicationHandlerStop:
+        raise
     except Exception as error:
         logger.warning("Owner panel action failed (%s).", type(error).__name__)
         try:

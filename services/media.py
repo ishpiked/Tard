@@ -20,6 +20,7 @@ from services.planner import is_offline_request
 from services.routing import Decision, decide
 from services.model import ProviderUnavailable
 from services.speech import SpeechError, reading_request, transcribe
+from services.narration import performance_request
 from services.songs import SongError, song_request
 
 logger = logging.getLogger(__name__)
@@ -214,13 +215,14 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
     if prepared and prepared.spoken:
         if getattr(message, "forward_origin", None) or getattr(message, "is_automatic_forward", False):
             return Decision(), Prepared(direct=prepared.request)
-        literal = reading_request(prepared.request)
+        spoken, _ = performance_request(prepared.request)
+        literal = reading_request(spoken)
         if literal is not None:
             decision = Decision("read", "voice", literal)
         else:
-            decision = await decide(clients, prepared.request, prior_messages=prior_messages, group=group, reply=reply)
+            decision = await decide(clients, spoken, prior_messages=prior_messages, group=group, reply=reply)
         if not guest:
-            literal = reading_request(prepared.request, decision)
+            literal = reading_request(spoken, decision)
             if literal is not None:
                 if getattr(parent, "has_protected_content", False):
                     raise MediaError("I can't read protected content aloud.")

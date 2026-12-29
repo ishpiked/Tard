@@ -9,7 +9,6 @@ import openai
 from services.model import (
     BUDGET_LIMIT_MESSAGE,
     GenerationBudget,
-    GenerationBudgetExceeded,
     ModelClients,
     generate_answer,
 )

@@ -5,22 +5,18 @@ evidence budgeting, verifiable citations, and draft handoff.
 from __future__ import annotations
 
 import asyncio
-import json
 import unittest
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram import Bot, MessageEntity, Update
+from telegram import Bot, Update
 
 from services.search import (
     SearchClient,
     SearchOutcome,
     SearchResult,
-    _canonical_url,
     build_search_request,
-    format_search_evidence,
     resolve_search_citations,
 )
 
@@ -56,7 +52,7 @@ STORY_FULL_TEXT = f"{_STORY_OPENING}\n\n{_STORY_MIDDLE}\n\n{_STORY_ENDING}"
 
 class Stage1PlannerAndURLExtractionTests(unittest.TestCase):
     def test_planner_module_exists_and_handles_balanced_parens_tracking_and_hn_ids(self):
-        from services.planner import canonicalize_url, extract_public_urls, plan_request
+        from services.planner import canonicalize_url, extract_public_urls
 
         # Balanced parentheses preserved, trailing sentence punctuation stripped.
         urls, skipped = extract_public_urls(

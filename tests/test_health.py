@@ -266,6 +266,6 @@ class HealthServerSecurityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_connection_limit_configuration(self):
         with patch.dict(os.environ, {"HEALTH_MAX_CONCURRENT_CONNECTIONS": "2"}):
-            port = await self.start()
+            await self.start()
         self.assertEqual(self.server._tard_health_max_connections, 2)
         self.assertEqual(self.server._tard_health_permit._value, 2)

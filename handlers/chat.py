@@ -61,6 +61,7 @@ from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.slang import add_slang_hint
+from services.narration import performance_request
 from services.speech import deliver_voice, direct_voice, reading_request, recording_turn, spoken_answer, voice_request
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
@@ -114,11 +115,11 @@ async def _keep_typing(context, chat_id, answer_started, thread_id=0, action=Cha
             pass
 
 
-async def _record_voice(context, scope, message, spoken):
+async def _record_voice(context, scope, message, spoken, style):
     done = asyncio.Event()
     activity = asyncio.create_task(_keep_typing(context, scope[0], done, scope[1], ChatAction.RECORD_VOICE))
     try:
-        return await deliver_voice(message, context.application.bot_data.get("model_client"), spoken)
+        return await deliver_voice(message, context.application.bot_data.get("model_client"), spoken, style)
     finally:
         done.set()
         activity.cancel()
@@ -259,15 +260,17 @@ async def chat(
                 intent_text = strip_bot_triggers(current_text, username)
                 if intent_text == "(The latest message only mentions the bot.)":
                     intent_text = ""
+                intent_text, style = performance_request(intent_text)
                 prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
                 scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
                 recording = recording_turn(
                     context.chat_data, scope, speaker_key(update), message,
-                    intent_text, has_media=bool(media or attachment(message)),
+                    intent_text, style=style, has_media=bool(media or attachment(message)),
                     previous=prior[-1] if prior and not group else None,
                 )
                 if recording:
                     decision, prepared = None, Prepared(**{recording[0]: recording[1]})
+                    style = recording[2]
                 else:
                     if len(intent_text) > MAX_LATEST_REQUEST_CHARS and reading_request(intent_text) is None:
                         intent_text = latest_request_text(current_text, username)
@@ -278,6 +281,8 @@ async def chat(
                         crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                     )
                 if prepared:
+                    if prepared.spoken:
+                        prepared.request, style = performance_request(prepared.request)
                     if prepared.formatted:
                         await send_answer(message, prepared.formatted, context.bot)
                         count(context, "text out")
@@ -287,7 +292,7 @@ async def chat(
                         if spoken:
                             answer_started.set()
                             typing_task.cancel()
-                            sent, remaining = await _record_voice(context, scope, message, spoken)
+                            sent, remaining = await _record_voice(context, scope, message, spoken, style)
                             if not remaining:
                                 return
                             notice = ("I couldn't finish the recording. Here's the rest." if sent else
@@ -613,7 +618,7 @@ async def chat(
                         intent_text, answer, failed=bool(outcome and getattr(outcome, "status", None) != "ok"),
                     )
                     if spoken:
-                        voice_ids, remaining = await _record_voice(context, scope, message, spoken)
+                        voice_ids, remaining = await _record_voice(context, scope, message, spoken, style)
                         if not remaining:
                             delivered = voice_ids
                         elif voice_ids:
