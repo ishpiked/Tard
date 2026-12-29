@@ -154,7 +154,7 @@ class SlangTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_and_guest_use_tone_without_search_or_storing_cues(self):
         for guest, group in ((False, False), (False, True), (True, True)):
-            text = "@tardbot ngl that boss was a skill issue"
+            text = "@tardbot ngl that boss was a fucking skill issue"
             message = {
                 "message_id": 20, "date": 1, "text": text,
                 "chat": {"id": -8 if group else 18, "type": "supergroup" if group else "private"},
@@ -175,7 +175,8 @@ class SlangTests(unittest.IsolatedAsyncioTestCase):
                     "slang": dictionary,
                 }),
             )
-            generate = AsyncMock(return_value="That last dodge was personal.")
+            reply = "That last dodge was fucking personal."
+            generate = AsyncMock(return_value=reply)
             with (
                 patch("handlers.chat._keep_typing", AsyncMock()),
                 patch("handlers.chat.generate_answer", generate),
@@ -186,11 +187,14 @@ class SlangTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await (guest_chat if guest else chat)(update, context)
             generate.assert_awaited_once()
-            (guest_send if guest else send).assert_awaited_once()
+            delivery = guest_send if guest else send
+            delivery.assert_awaited_once()
+            self.assertEqual(delivery.await_args.args[2 if guest else 1], reply)
             dictionary.associations.assert_called_once_with("skill issue")
             search.assert_not_awaited()
             messages = generate.await_args.args[0]
+            self.assertTrue(messages[0]["content"].startswith(SYSTEM_PROMPT))
             self.assertIn("tone only", messages[0]["content"])
             self.assertIn("Urban Dictionary: gaming", messages[-1]["content"])
-            self.assertTrue(messages[-1]["content"].endswith("ngl that boss was a skill issue"))
+            self.assertTrue(messages[-1]["content"].endswith("ngl that boss was a fucking skill issue"))
             self.assertNotIn("Urban Dictionary", str(context.chat_data))

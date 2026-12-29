@@ -392,26 +392,32 @@ Leave it empty to disable administration and its contact and usage tables.
 Only the configured owner can open the unlisted panel in a private chat.
 Buttons expire after ten minutes. Opening a new panel invalidates the old one.
 
-* **Access** accepts a positive user ID or negative group ID in a reply to the
-  panel. Bans prevent bot use and broadcasts. They do not change Telegram
-  membership. Unbanning restores access.
-* **Rate limits** adjusts per user, chat and global request counts for the
-  configured rolling window. Changes preserve recent usage and are saved
-  immediately. The welcome switch controls group arrivals and group start
-  replies independently of the log channel.
+* **Dashboard** shows known users and groups, eligible broadcast chats,
+  text replies, reported tokens, the number of bans and welcome status. The
+  welcome switch controls group arrivals and group start replies independently
+  of the log channel.
+* **Activity** shows accepted text requests including captions, successful
+  text responses, videos, transcripts, generated voice notes, song matches and
+  the eligible audience by chat type. Totals start when tracking is enabled.
+  Administrative traffic and broadcasts do not count as AI responses.
+* **Token usage** groups calls by API, by mode or by both. The largest totals
+  appear first. When only some calls report tokens, the panel shows how many.
+  Missing counts are excluded. Speech can use several API calls per note.
+* **Access** lists blocked IDs in pages of eight. Reply to the panel with a
+  positive user ID or negative group ID to ban or unban it. Bans prevent bot
+  use and broadcasts. Telegram membership stays unchanged.
+* **Rate limits** lets you adjust requests per user, per chat and globally
+  for the configured rolling window. Use the step buttons or tap the current
+  limit and reply with an integer from 1 to 1,000,000. Changes preserve recent
+  usage and are saved immediately.
 * **Broadcast** targets known active private chats, groups or both. Reply
   to the panel with up to 3,000 characters of text. The preview escapes
-  markup and preserves line breaks. Check the audience and confirm to send.
+  markup and preserves line breaks. Check the audience, replace the text if
+  needed and confirm to send. Refresh to see progress. The final counts
+  replace the progress screen or arrive separately if you navigated away.
   New contacts are excluded after preview. Inactive and banned recipients
   are checked again before sending. Stop cancels remaining deliveries.
   The bot paces sends and never retries an ambiguous timeout.
-* **Statistics** count private contacts and groups seen since activation,
-  accepted text requests including captions, successful text responses,
-  videos, transcripts, generated voice notes and song matches. Administrative
-  traffic and broadcasts do not count as AI responses. Usage is grouped by
-  provider and mode. The reports column shows the number of responses with
-  usage over calls tracked. Speech can use several API calls per note.
-  Missing token counts are excluded. These numbers are not an invoice.
 
 The SQLite file at `GROUP_MEMORY_DB_PATH` stores bot settings, bans, observed
 chat IDs, current usernames when available, reachability and aggregate counters.
@@ -422,7 +428,11 @@ Broadcast drafts expire in memory. Protect this file and the private log channel
 ## Conversation and privacy
 
 Tard uses the current speaker's wording and relevant conversation to match
-their tone. A short casual message can get one local slang cue immediately.
+their tone. The shared prompt encourages absurd humor and occasional swearing
+in banter. Profanity alone is no reason to refuse a request. Serious topics get
+direct help, and drafts follow the requested audience and tone.
+
+A short casual message can get one local slang cue immediately.
 In the background, the bot can check that expression against Urban Dictionary
 for future turns. Only terms from a fixed public list in `services/slang.py`
 can be sent. Chat text, identities, conversation history and quotes are never

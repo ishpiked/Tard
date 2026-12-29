@@ -4,7 +4,6 @@ import logging
 import re
 import secrets
 import time
-from collections import Counter
 from html import escape
 
 from telegram.error import Forbidden, RetryAfter
@@ -16,63 +15,108 @@ logger = logging.getLogger(__name__)
 _HOME = [("Dashboard", "home")]
 _BACK = [("Cancel", "home")]
 _AUDIENCES = {"users": "Private chats", "groups": "Groups", "all": "All chats"}
+_USAGE_VIEWS = {"usage": "By API", "modes": "By mode", "details": "API and mode"}
+_SCOPES = {"user": "User", "chat": "Chat", "global": "Global"}
+_LABELS = {
+    "nvidia": "NVIDIA", "openrouter": "OpenRouter", "ocr": "Document reading",
+    "speech": "Voice generation", "transcribe": "Transcription", "identify": "Song recognition",
+    "intent": "Intent detection", "frames": "Video frames", "tool": "Tools",
+}
 
 
-def _table(headers, rows):
-    return ("<table><tr>" + "".join(f"<th>{escape(h)}</th>" for h in headers) + "</tr>"
-            + "".join("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row)
-                      + "</tr>" for row in rows) + "</table>")
+def _page(title, *blocks, footer=""):
+    body = "".join(f"<p>{block}</p>" for block in blocks if block)
+    return f"<h3>{title}</h3>{body}" + (f"<footer>{footer}</footer>" if footer else "")
 
 
-def _summary(state):
-    totals = state.totals
+def _quantity(number, unit):
+    return f"{number:,} {unit}" + ("" if number == 1 else "s")
+
+
+def _pagination(route, offset, size, count):
+    nav = []
+    if offset:
+        nav.append(("Previous", f"{route}/{offset - size}"))
+    if offset + size < count:
+        nav.append(("Next", f"{route}/{offset + size}"))
+    if not nav:
+        return "", []
+    return f"Page {offset // size + 1} of {(count + size - 1) // size}", [nav]
+
+
+def _summary(state, sending=False):
     users = sum(cid > 0 for cid in state.contacts)
     groups = len(state.contacts) - users
     tokens = sum(row[-1] for row in state.usage.values())
-    return (
-        "<h3>Tard · Owner dashboard</h3>"
-        f"<p><b>{tokens:,}</b> reported tokens</p>"
-        + _table(("Reach", "Known", "Eligible"), [
-            ("Private users", users, len(state.audience("users"))),
-            ("Groups", groups, len(state.audience("groups"))),
-        ])
-        + _table(("Activity", "Total"), [
-            (key.capitalize(), f"{totals[key]:,}")
-            for key in ("text in", "text out", "video in", "transcripts", "voice notes", "songs matched")
-        ])
-        + f"<footer>{len(state.bans)} blocked · Group welcomes {'on' if state.welcomes else 'off'}</footer>"
+    token_line = f"Reported tokens <b>{tokens:,}</b>" if tokens else "No token reports yet"
+    return _page(
+        "Tard · Dashboard",
+        f"Users <b>{users:,}</b> · Groups <b>{groups:,}</b><br/>"
+        f"Broadcast reach · {_quantity(len(state.audience('all')), 'chat')}",
+        f"Text replies <b>{state.totals['text out']:,}</b><br/>{token_line}",
+        "Broadcast in progress" if sending else "",
+        footer=f"Group welcomes {'on' if state.welcomes else 'off'} · {len(state.bans):,} blocked",
     )
 
 
-def _usage(state, page):
+def _activity(state):
+    totals = state.totals
+    return _page(
+        "Activity",
+        f"<b>Text</b><br/>{totals['text in']:,} received · {totals['text out']:,} sent",
+        f"<b>Media</b><br/>Videos received · {totals['video in']:,}<br/>"
+        f"Transcripts · {totals['transcripts']:,}<br/>Voice notes generated · {totals['voice notes']:,}<br/>"
+        f"Songs identified · {totals['songs matched']:,}",
+        f"<b>Broadcast audience</b><br/>{_quantity(len(state.audience('users')), 'private chat')} · "
+        f"{_quantity(len(state.audience('groups')), 'group')}",
+        footer="Totals since tracking began. Text received includes captions.",
+    )
+
+
+def _usage(state, view, offset):
     combined = {}
-    by_api, by_mode = Counter(), Counter()
-    for (provider, model, mode), values in state.usage.items():
-        key = provider, mode
+    for (provider, _, mode), values in state.usage.items():
+        key = {"usage": (provider,), "modes": (mode,), "details": (provider, mode)}[view]
         existing = combined.get(key, (0, 0, 0, 0, 0))
         combined[key] = tuple(a + b for a, b in zip(existing, values))
-        if values[1]:
-            by_api[provider] += values[-1]
-            by_mode[mode] += values[-1]
-    records = sorted(combined.items())
-    size = 6
-    rows = []
-    for (provider, mode), (calls, reported, inputs, outputs, total) in records[page:page+size]:
-        rows.append((f"{provider} · {mode}", f"{reported}/{calls}", f"{inputs:,}", f"{outputs:,}",
-                     f"{total:,}" if reported else "N/A"))
-    def line(counter):
-        return " · ".join(f"{escape(k)} {v:,}" for k, v in sorted(counter.items())) or "No reports yet"
-    body = ("<h3>Reported tokens</h3>"
-            f"<p><b>By API</b> {line(by_api)}</p><p><b>By mode</b> {line(by_mode)}</p>")
-    if rows:
-        body += _table(("API · mode", "Reports", "In", "Out", "Total"), rows)
-    body += "<footer>Reports show calls with token data over total calls. Missing usage is never estimated.</footer>"
-    nav = []
-    if page:
-        nav.append(("Previous", f"usage/{page-size}"))
-    if page + size < len(records):
-        nav.append(("Next", f"usage/{page+size}"))
-    return body, ([nav] if nav else []) + [_HOME]
+    records = sorted(combined.items(), key=lambda pair: (-pair[1][-1], pair[0]))
+    size = 4
+    blocks = []
+    for key, (calls, reported, inputs, outputs, total) in records[offset:offset + size]:
+        label = " · ".join(escape(_LABELS.get(k, k.capitalize())) for k in key)
+        tokens = _quantity(total, "token") if reported else "No token data"
+        lines = [f"<b>{label}</b>"]
+        if 0 < reported < calls:
+            lines.extend((tokens, f"Usage from {reported:,} of {calls:,} calls"))
+        else:
+            lines.append(f"{tokens} · {_quantity(calls, 'call')}")
+        if inputs or outputs:
+            partial = " (partial)" if inputs + outputs < total else ""
+            lines.append(f"{inputs:,} in · {outputs:,} out{partial}")
+        blocks.append("<br/>".join(lines))
+    footer, nav = _pagination(view, offset, size, len(records))
+    if not blocks:
+        blocks.append("Usage will appear after the first API call.")
+    title = {"usage": "Tokens by API", "modes": "Tokens by mode", "details": "Tokens by API and mode"}[view]
+    switch = [(label, f"{key}/0") for key, label in _USAGE_VIEWS.items() if key != view]
+    return _page(title, *blocks, footer=footer), nav + [switch, _HOME]
+
+
+def _access(state, offset, note):
+    size = 8
+    ids = sorted(state.bans, key=lambda cid: (cid < 0, abs(cid)))
+    users = sum(cid > 0 for cid in ids)
+    listing = "<br/>".join(f"{'User' if cid > 0 else 'Group'} · <code>{cid}</code>"
+                           for cid in ids[offset:offset + size])
+    footer, nav = _pagination("access", offset, size, len(ids))
+    html = _page(
+        "Access", note,
+        (f"<b>Blocked</b> · {_quantity(users, 'user')} · {_quantity(len(ids) - users, 'group')}"
+         if ids else "No blocked users or groups."),
+        listing, footer=footer or "Blocks apply to bot use and broadcasts.",
+    )
+    return html, nav + [[("Ban user", "ban/user"), ("Unban user", "unban/user")],
+                        [("Ban group", "ban/group"), ("Unban group", "unban/group")], _HOME]
 
 
 async def _send(bot, chat_id, html, *, message_id=None, buttons=None):
@@ -101,6 +145,7 @@ class Panel:
         self.task = None
         self.cancel = asyncio.Event()
         self.result = ""
+        self.progress = ""
         self.actions = set()
         self.timer = None
 
@@ -135,50 +180,70 @@ class Panel:
     async def show(self, bot, action, note=""):
         state = self.state
         self.waiting = ""
+        self.draft = None
+        sending = self.task is not None and not self.task.done()
+        route, _, value = action.partition("/")
         if action == "home":
-            self.draft = None
-            html = _summary(state) + note + self.result
-            label = "Disable" if state.welcomes else "Enable"
-            rows = [[("Token usage", "usage/0"), ("Rate limits", "limits")],
-                    [("Access", "access"), ("Broadcast", "broadcast")],
-                    [(label + " group welcomes", "toggle")], [("Refresh", "home"), ("Close", "close")]]
-        elif action.startswith("usage/"):
-            html, rows = _usage(state, int(action.split("/")[1]))
+            html = _summary(state, sending)
+            label = "Disable welcomes" if state.welcomes else "Enable welcomes"
+            rows = [[("Activity", "activity"), ("Token usage", "usage/0")],
+                    [("Access", "access"), ("Rate limits", "limits")],
+                    [("Broadcast", "broadcast"), (label, "toggle")],
+                    [("Refresh", "home"), ("Close", "close")]]
+        elif action == "activity":
+            html, rows = _activity(state), [[("Refresh", "activity")], _HOME]
+        elif route in _USAGE_VIEWS:
+            html, rows = _usage(state, route, int(value))
         elif action == "limits":
-            html = (f"<h3>Rate limits</h3><p>Requests per {state.budgets.window_seconds:g} seconds. "
-                    "Changes apply immediately and preserve recent usage.</p>")
+            seconds = state.budgets.window_seconds
+            period = "second" if seconds == 1 else f"{seconds:g} seconds"
+            html = _page("Rate limits", note, f"Requests per <b>{period}</b>",
+                         "Use − or + to adjust. Tap a limit to enter an exact number.",
+                         footer="Changes apply immediately.")
             rows = []
-            for key, value in state.budgets.limits.items():
+            for key, limit in state.budgets.limits.items():
                 step = {"user": 1, "chat": 5, "global": 10}[key]
-                rows.append([(f"−{step}", f"limit/{key}/-{step}"), (f"{key.title()} · {value}", "limits"),
+                rows.append([(f"−{step}", f"limit/{key}/-{step}"), (f"{_SCOPES[key]} · {limit:,}", f"set/{key}"),
                              (f"+{step}", f"limit/{key}/{step}")])
             rows.append(_HOME)
-        elif action == "access":
-            html = ("<h3>Access</h3>" + note + f"<p><b>{len(state.bans)}</b> blocked IDs</p>"
-                    + "".join(f"<p>{'User' if n > 0 else 'Group'} <code>{n}</code></p>"
-                              for n in sorted(state.bans)[:12])
-                    + "<footer>Blocks apply to bot use and broadcasts. Telegram membership stays unchanged.</footer>")
-            rows = [[("Ban user", "ban/user"), ("Unban user", "unban/user")],
-                    [("Ban group", "ban/group"), ("Unban group", "unban/group")], _HOME]
-        elif action.startswith(("ban/", "unban/")):
-            verb, kind = action.split("/")
+        elif route == "set":
             self.waiting = action
-            html = (f"<h3>{verb.title()} {kind}</h3>" + note +
-                    f"<p>Reply to this panel with the {'positive user' if kind == 'user' else 'negative group'} ID.</p>")
-            rows = [_BACK]
-        elif action == "broadcast":
-            if self.task and not self.task.done():
-                html = "<h3>Sending broadcast</h3><p>Stopping leaves delivered copies in place.</p>"
-                rows = [[("Stop sending", "stop")], _HOME]
+            html = _page(f"{_SCOPES[value]} limit", note,
+                         f"Current limit · <b>{state.budgets.limits[value]:,}</b> per "
+                         f"{state.budgets.window_seconds:g} s",
+                         "Reply to this panel with a number from 1 to 1,000,000.")
+            rows = [[("Cancel", "limits")]]
+        elif route == "access":
+            html, rows = _access(state, int(value or 0), note)
+        elif route in {"ban", "unban"}:
+            self.waiting = action
+            sign = "positive user" if value == "user" else "negative group"
+            html = _page(f"{route.title()} {value}", note, f"Reply to this panel with the {sign} ID.",
+                         footer="This changes access to Tard only.")
+            rows = [[("Cancel", "access")]]
+        elif route == "broadcast":
+            if sending:
+                html = _page("Stopping broadcast" if self.cancel.is_set() else "Sending broadcast",
+                             self.progress, footer="Delivered messages stay in their chats.")
+                controls = [("Refresh", "broadcast/status")]
+                if not self.cancel.is_set():
+                    controls.append(("Stop sending", "stop"))
+                rows = [controls, _HOME]
             else:
-                html = "<h3>Broadcast</h3><p>Select recipients. Blocked and inactive chats are excluded.</p>"
-                rows = [[(f"{label} · {len(state.audience(key))}", f"compose/{key}")]
-                        for key, label in _AUDIENCES.items()] + [_BACK]
-        elif action.startswith("compose/"):
+                html = _page("Broadcast · Audience", note, "Choose who will receive the message.",
+                             f"<b>Last broadcast</b><br/>{self.result}" if self.result else "",
+                             footer="Only active, unblocked chats are included.")
+                rows = [[(f"{label} · {len(state.audience(key)):,}", f"compose/{key}")]
+                        for key, label in _AUDIENCES.items()] + [_HOME]
+        elif route == "compose":
+            audience = state.audience(value)
+            if not audience:
+                return await self.show(bot, "broadcast", "No eligible chats in that audience.")
             self.waiting = action
-            html = ("<h3>Compose · " + _AUDIENCES[action.split("/")[1]] + "</h3>" + note +
-                    "<p>Reply to this panel with up to 3,000 characters. Review the preview before sending.</p>")
-            rows = [_BACK]
+            html = _page("Broadcast · Compose", note, f"<b>{_AUDIENCES[value]}</b> · {len(audience):,}",
+                         "Reply to this panel with the message you want to send.",
+                         footer="Up to 3,000 characters. You’ll review it before sending.")
+            rows = [[("Change audience", "broadcast")], _BACK]
         else:
             return
         await self.render(bot, html, rows)
@@ -188,23 +253,33 @@ class Panel:
         if not action:
             return
         verb, target = action.split("/")
+        if verb == "set":
+            if re.fullmatch(r"[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}", text):
+                text = text.replace(",", "")
+            if not re.fullmatch(r"[1-9][0-9]{0,6}", text) or int(text) > 1_000_000:
+                return await self.show(bot, action, "That limit is invalid.")
+            await self.state.change(target, int(text))
+            return await self.show(bot, "limits", f"{_SCOPES[target]} limit set to <b>{int(text):,}</b>.")
         if verb == "compose":
             audience = self.state.audience(target)
             if not audience:
-                return await self.show(bot, "home", "<p>No eligible recipients.</p>")
+                return await self.show(bot, "broadcast", "No eligible chats in that audience.")
             html = "<p>" + escape(text).replace("\n", "<br>") + "</p>"
             if not 0 < len(text) <= 3000 or not is_valid_rich_html(html):
-                return await self.show(bot, action, "<p>Send a shorter text message.</p>")
+                return await self.show(bot, action, "Send a text message of 1 to 3,000 characters.")
             self.draft = (html, audience)
             self.waiting = ""
-            return await self.render(bot, f"<h3>Preview · {_AUDIENCES[target]}</h3>{html}"
-                                     f"<footer>{len(audience)} recipients</footer>",
-                                     [[(f"Send to {len(audience)}", "confirm")], _BACK])
+            preview = (f"<h3>Broadcast · Review</h3>{html}"
+                       f"<footer>{_AUDIENCES[target]} · {_quantity(len(audience), 'recipient')}</footer>")
+            return await self.render(bot, preview, [
+                [(f"Send to {len(audience):,}", "confirm")],
+                [("Replace text", action), ("Cancel", "home")],
+            ])
         if (not re.fullmatch(r"-?[1-9][0-9]{0,15}", text) or (target == "group") != text.startswith("-")
                 or abs(int(text)) >= 2**52 or int(text) in {self.state.owner, self.state.bot_id}):
-            return await self.show(bot, action, "<p>That ID is invalid or reserved.</p>")
+            return await self.show(bot, action, "That ID is invalid or reserved.")
         await self.state.change(verb, int(text))
-        await self.show(bot, "access", f"<p>Access {'blocked' if verb == 'ban' else 'restored'} for <code>{text}</code>.</p>")
+        await self.show(bot, "access", f"Access {'blocked' if verb == 'ban' else 'restored'} for <code>{text}</code>.")
 
     async def click(self, bot, query):
         action = (query.data or "").split(":")[-1]
@@ -226,10 +301,11 @@ class Panel:
             action = "limits"
         elif action == "stop":
             self.cancel.set()
-            action = "home"
+            action = "broadcast"
         elif action == "confirm" and self.draft and (not self.task or self.task.done()):
             draft, self.draft = self.draft, None
             self.result = ""
+            self.progress = f"0 of {len(draft[1]):,} processed"
             self.cancel.clear()
             self.task = asyncio.create_task(self.broadcast(bot, *draft))
             action = "broadcast"
@@ -237,7 +313,7 @@ class Panel:
 
     async def broadcast(self, bot, html, audience):
         sent = failed = 0
-        for cid in audience:
+        for index, cid in enumerate(audience, 1):
             if self.cancel.is_set():
                 break
             for attempt in range(2):
@@ -264,11 +340,18 @@ class Panel:
                     # A timeout may mean delivery succeeded. Never retry it.
                     failed += 1
                 break
+            self.progress = (f"<b>{index:,} of {len(audience):,}</b> processed<br/>"
+                             f"{sent:,} sent · {failed:,} failed or unconfirmed")
             await asyncio.sleep(0.07)
-        self.result = (f"<p><b>Broadcast</b> · {sent} sent · {failed} failed or unconfirmed · "
-                       f"{len(audience)-sent-failed} skipped</p>")
+        self.result = (f"{sent:,} sent · {len(audience) - sent - failed:,} skipped"
+                       f"<br/>{failed:,} failed or unconfirmed")
+        summary = _page("Broadcast stopped" if self.cancel.is_set() else "Broadcast complete", self.result)
         try:
-            await _send(bot, self.state.owner, self.result)
+            async with self.lock:
+                # Leave any new owner workflow alone if they navigated away during delivery.
+                if "broadcast/status" in self.actions:
+                    return await self.render(bot, summary, [[("New broadcast", "broadcast")], _HOME])
+            await _send(bot, self.state.owner, summary)
         except Exception as error:
             logger.warning("Owner summary unavailable (%s).", type(error).__name__)
 

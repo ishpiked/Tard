@@ -13,7 +13,7 @@ from bot import command_menu
 from handlers.owner import Panel, guard
 from services.budget import RequestBudgets
 from services.control import Control
-from services.messaging import is_valid_rich_html
+from services.messaging import is_valid_rich_html, plain_text
 
 
 class OwnerTests(unittest.IsolatedAsyncioTestCase):
@@ -53,11 +53,111 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
             await guard(self.update(**kwargs), self.ctx)
         self.bot.send_message.assert_not_awaited()
 
-    def button(self, action):
+    def screen(self):
         payload = self.bot.do_api_request.await_args.args[1]
-        self.assertTrue(is_valid_rich_html(payload["rich_message"]["html"]))
+        html = payload["rich_message"]["html"]
+        self.assertTrue(is_valid_rich_html(html))
+        self.assertNotIn("<table", html)
+        for row in payload["reply_markup"]["inline_keyboard"]:
+            for item in row:
+                self.assertLessEqual(len(item["callback_data"].encode()), 64)
+        return plain_text(html)
+
+    def button(self, action):
+        self.screen()
+        payload = self.bot.do_api_request.await_args.args[1]
         return next(b["callback_data"] for row in payload["reply_markup"]["inline_keyboard"]
                     for b in row if b["callback_data"].endswith(":" + action))
+
+    async def test_dashboard_separates_known_chats_reach_and_activity(self):
+        self.state.register(13, None, False)
+        self.state.register(-25, None, True)
+        self.state.totals.update({"text in": 1520, "text out": 1470, "video in": 110,
+                                  "transcripts": 24, "voice notes": 15, "songs matched": 7})
+        await self.admin()
+        self.assertIn("Users 2 · Groups 1", self.screen())
+        self.assertIn("Broadcast reach · 2 chats", self.screen())
+        self.assertIn("Text replies 1,470", self.screen())
+        self.assertIn("No token reports yet", self.screen())
+        await self.admin(button=self.button("activity"))
+        screen = self.screen()
+        for value in ("1,520 received · 1,470 sent", "Videos received · 110", "Transcripts · 24",
+                      "Voice notes generated · 15", "Songs identified · 7", "1 private chat · 1 group"):
+            self.assertIn(value, screen)
+        await self.admin(button=self.button("home"))
+        await self.admin(button=self.button("usage/0"))
+        self.assertIn("first API call", self.screen())
+
+    async def test_usage_breakdowns_preserve_missing_reports_and_page_details(self):
+        for model, mode in (("a", "chat"), ("b", "chat"), ("a", "intent")):
+            self.state.api("nvidia", model, mode, {"input_tokens": 400, "output_tokens": 20})
+        self.state.api("nvidia", "b", "intent")
+        self.state.api("munito", "c", "chat", {"total_tokens": 210})
+        self.state.api("munito", "c", "research", {"total_tokens": 100})
+        self.state.api("groq", "tts", "speech")
+        await self.admin()
+        self.assertIn("Reported tokens 1,570", self.screen())
+        await self.admin(button=self.button("usage/0"))
+        self.assertIn("NVIDIA\n1,260 tokens\nUsage from 3 of 4 calls\n1,200 in · 60 out", self.screen())
+        self.assertIn("Groq\nNo token data · 1 call", self.screen())
+        await self.admin(button=self.button("modes/0"))
+        self.assertIn("Chat\n1,050 tokens · 3 calls", self.screen())
+        self.assertIn("800 in · 40 out (partial)", self.screen())
+        await self.admin(button=self.button("details/0"))
+        self.assertIn("NVIDIA · Chat\n840 tokens · 2 calls", self.screen())
+        self.assertIn("Page 1 of 2", self.screen())
+        await self.admin(button=self.button("details/4"))
+        self.assertIn("Groq · Voice generation", self.screen())
+        self.assertIn("Page 2 of 2", self.screen())
+        await self.admin(button=self.button("details/0"))
+        self.button("home")
+
+    async def test_all_blocked_ids_reachable_and_exact_limits_persist(self):
+        self.state.bans.update(range(101, 115))
+        self.state.bans.add(-27)
+        await self.admin()
+        await self.admin(button=self.button("access"))
+        self.assertIn("14 users · 1 group", self.screen())
+        await self.admin(button=self.button("access/8"))
+        self.assertIn("Group · -27", self.screen())
+        await self.admin(button=self.button("access/0"))
+        self.assertIn("User · 101", self.screen())
+        await self.admin(button=self.button("home"))
+        await self.admin(button=self.button("limits"))
+        original = self.state.budgets.limits
+        await self.admin(button=self.button("set/chat"))
+        for value in ("1.5", "0", "1000001", "-3", "1,25"):
+            await self.admin(text=value, reply=True)
+            self.assertEqual(self.state.budgets.limits, original)
+            self.assertEqual(self.panel.waiting, "set/chat")
+        await self.admin(text="1,250", reply=True)
+        self.assertIn("Chat limit set to 1,250", self.screen())
+        self.assertEqual(self.state.budgets.limits, dict(original, chat=1250))
+        self.assertFalse(self.panel.waiting)
+        await self.admin(button=self.button("set/global"))
+        await self.admin(button=self.button("limits"))
+        self.assertFalse(self.panel.waiting)
+        saved = Control(self.path, 90, 12, RequestBudgets())
+        await asyncio.to_thread(saved._load)
+        self.assertEqual(saved.budgets.limits["chat"], 1250)
+
+    async def test_broadcast_replacement_requires_new_confirmation(self):
+        await self.admin()
+        await self.admin(button=self.button("broadcast"))
+        await self.admin(button=self.button("compose/groups"))
+        self.assertIn("No eligible chats", self.screen())
+        await self.admin(button=self.button("compose/users"))
+        await self.admin(text="first", reply=True)
+        stale = self.button("confirm")
+        await self.admin(button=self.button("compose/users"))
+        self.assertIsNone(self.panel.draft)
+        await self.admin(text="revised\n<message>", reply=True)
+        await self.admin(button=stale)
+        self.assertIsNone(self.panel.task)
+        self.assertIn("revised\n<message>", self.screen())
+        self.assertIn("1 recipient", self.screen())
+        await self.admin(button=self.button("home"))
+        self.assertIsNone(self.panel.draft)
 
     async def test_private_only_hidden_replay_protected_controls(self):
         self.assertNotIn("owner", dict(command_menu()))
@@ -105,12 +205,48 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.state.register(15, None, True)
         await self.admin(button=confirm)
         await self.panel.task
+        self.assertIn("Broadcast complete", self.screen())
+        self.assertIn("1 sent · 1 skipped", self.screen())
+        self.button("broadcast")
         await self.admin(button=confirm)
         posts = [call.args[1]["chat_id"] for call in self.bot.do_api_request.await_args_list
                  if call.args[0] == "sendRichMessage"
                  and "hello &lt;world&gt;" in call.args[1]["rich_message"]["html"]]
         self.assertEqual(posts, [12])
         self.assertIn("1 skipped", self.panel.result)
+
+    async def test_stop_broadcast_preserves_another_open_workflow(self):
+        for cid in (-5, -6):
+            self.state.register(cid, None, True)
+        await self.admin()
+        await self.admin(button=self.button("broadcast"))
+        await self.admin(button=self.button("compose/groups"))
+        await self.admin(text="Update", reply=True)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def send(method, params):
+            if method == "sendRichMessage" and params["chat_id"] == -5:
+                started.set()
+                await release.wait()
+            return {"message_id": 22}
+
+        self.bot.do_api_request.side_effect = send
+        await self.admin(button=self.button("confirm"))
+        await asyncio.wait_for(started.wait(), 1)
+        await self.admin(button=f"op:{self.panel.nonce}:broadcast/status")
+        self.assertIn("0 of 2 processed", self.screen())
+        await self.admin(button=self.button("stop"))
+        self.assertIn("Stopping broadcast", self.screen())
+        await self.admin(button=self.button("home"))
+        await self.admin(button=self.button("limits"))
+        await self.admin(button=self.button("set/user"))
+        release.set()
+        await asyncio.wait_for(self.panel.task, 2)
+        self.assertEqual(self.panel.waiting, "set/user")
+        method, payload = self.bot.do_api_request.await_args.args
+        self.assertEqual((method, payload["chat_id"]), ("sendRichMessage", 12))
+        self.assertIn("Broadcast stopped", payload["rich_message"]["html"])
+        self.assertIn("1 sent · 1 skipped", self.panel.result)
 
     async def test_forbidden_inactive_timeout_no_duplicate(self):
         for cid in (42, 43):
