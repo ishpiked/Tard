@@ -224,7 +224,7 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
             if literal is not None:
                 if getattr(parent, "has_protected_content", False):
                     raise MediaError("I can't read protected content aloud.")
-                prepared.reading = literal or selected_quote(message) or message_text(parent)
+                prepared.reading = literal or selected_quote(message) or message_text(parent, full=True)
                 if not prepared.reading:
                     raise MediaError("Send me the text to read aloud or reply to it.")
     return decision, prepared
@@ -264,7 +264,7 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
             raise MediaError("I can't read protected content aloud.")
         if reading and not re.fullmatch(r"\[[^\]]+\]", reading):
             return Prepared(reading=reading)
-        quoted = selected_quote(message) or message_text(parent)
+        quoted = selected_quote(message) or message_text(parent, full=True)
         if not item or selected_quote(message) or (target is parent and quoted and not _EXTRACT.fullmatch(args)):
             if not quoted:
                 raise MediaError("Send me the text to read aloud or reply to it.")

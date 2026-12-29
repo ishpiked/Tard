@@ -33,6 +33,19 @@ def _quantity(number, unit):
     return f"{number:,} {unit}" + ("" if number == 1 else "s")
 
 
+def _meter(value, total):
+    """Pair a compact bar with a percentage for narrow screens."""
+    if not total:
+        return ""
+    filled = round(12 * value / total)
+    percent = f"{100 * value / total:.1f}".removesuffix(".0")
+    if value and percent == "0":
+        percent = "&lt;0.1"
+    elif value < total and percent == "100":
+        percent = "&gt;99.9"
+    return f"<code>{'█' * filled}{'░' * (12 - filled)}</code>  {percent}%"
+
+
 def _pagination(route, offset, size, count):
     nav = []
     if offset:
@@ -44,23 +57,35 @@ def _pagination(route, offset, size, count):
     return f"Page {offset // size + 1} of {(count + size - 1) // size}", [nav]
 
 
-def _summary(state, sending=False):
+def _summary(state, progress=""):
     users = sum(cid > 0 for cid in state.contacts)
     groups = len(state.contacts) - users
+    reach = len(state.audience("all"))
+    totals = state.totals
     tokens = sum(row[-1] for row in state.usage.values())
     token_line = f"Reported tokens <b>{tokens:,}</b>" if tokens else "No token reports yet"
-    return _page(
-        "Tard · Dashboard",
-        f"Users <b>{users:,}</b> · Groups <b>{groups:,}</b><br/>"
-        f"Broadcast reach · {_quantity(len(state.audience('all')), 'chat')}",
-        f"Text replies <b>{state.totals['text out']:,}</b><br/>{token_line}",
-        "Broadcast in progress" if sending else "",
-        footer=f"Group welcomes {'on' if state.welcomes else 'off'} · {len(state.bans):,} blocked",
+    coverage = _meter(reach, len(state.contacts))
+    highlight = f"<blockquote><b>Broadcast in progress</b><br/>{progress}</blockquote>" if progress else ""
+    return (
+        "<h2>Tard · Owner dashboard</h2>"
+        f"<p>Users <b>{users:,}</b> · Groups <b>{groups:,}</b></p>"
+        f"<blockquote><b>Broadcast reach</b> · {_quantity(reach, 'chat')}"
+        + (f"<br/>{coverage} eligible" if coverage else "")
+        + "</blockquote>"
+        "<p><b>Activity · All time</b><br/>"
+        f"Text replies <b>{totals['text out']:,}</b> · Voice notes <b>{totals['voice notes']:,}</b><br/>"
+        f"{token_line}</p>"
+        f"{highlight}"
+        f"<footer>Group welcomes {'on' if state.welcomes else 'off'} · {len(state.bans):,} blocked"
+        f'<br/>Updated <tg-time unix="{int(time.time())}" format="t">just now</tg-time></footer>'
     )
 
 
 def _activity(state):
     totals = state.totals
+    active = len(state.audience("all"))
+    inactive = sum(not available for _, available in state.contacts.values())
+    excluded = len(state.contacts) - active - inactive
     return _page(
         "Activity",
         f"<b>Text</b><br/>{totals['text in']:,} received · {totals['text out']:,} sent",
@@ -68,7 +93,8 @@ def _activity(state):
         f"Transcripts · {totals['transcripts']:,}<br/>Voice notes generated · {totals['voice notes']:,}<br/>"
         f"Songs identified · {totals['songs matched']:,}",
         f"<b>Broadcast audience</b><br/>{_quantity(len(state.audience('users')), 'private chat')} · "
-        f"{_quantity(len(state.audience('groups')), 'group')}",
+        f"{_quantity(len(state.audience('groups')), 'group')}<br/>"
+        f"{inactive:,} inactive · {excluded:,} excluded by bans",
         footer="Totals since tracking began. Text received includes captions.",
     )
 
@@ -80,6 +106,7 @@ def _usage(state, view, offset):
         existing = combined.get(key, (0, 0, 0, 0, 0))
         combined[key] = tuple(a + b for a, b in zip(existing, values))
     records = sorted(combined.items(), key=lambda pair: (-pair[1][-1], pair[0]))
+    overall = sum(row[-1] for _, row in records)
     size = 4
     blocks = []
     for key, (calls, reported, inputs, outputs, total) in records[offset:offset + size]:
@@ -93,11 +120,15 @@ def _usage(state, view, offset):
         if inputs or outputs:
             partial = " (partial)" if inputs + outputs < total else ""
             lines.append(f"{inputs:,} in · {outputs:,} out{partial}")
+        if total and len(records) > 1:
+            lines.append(_meter(total, overall))
         blocks.append("<br/>".join(lines))
     footer, nav = _pagination(view, offset, size, len(records))
     if not blocks:
         blocks.append("Usage will appear after the first API call.")
     title = {"usage": "Tokens by API", "modes": "Tokens by mode", "details": "Tokens by API and mode"}[view]
+    if overall:
+        footer = " · ".join(part for part in (f"Share of {overall:,} reported tokens", footer) if part)
     switch = [(label, f"{key}/0") for key, label in _USAGE_VIEWS.items() if key != view]
     return _page(title, *blocks, footer=footer), nav + [switch, _HOME]
 
@@ -184,11 +215,12 @@ class Panel:
         sending = self.task is not None and not self.task.done()
         route, _, value = action.partition("/")
         if action == "home":
-            html = _summary(state, sending)
+            html = _summary(state, self.progress if sending else "")
             label = "Disable welcomes" if state.welcomes else "Enable welcomes"
+            broadcast = "View progress" if sending else "Broadcast"
             rows = [[("Activity", "activity"), ("Token usage", "usage/0")],
                     [("Access", "access"), ("Rate limits", "limits")],
-                    [("Broadcast", "broadcast"), (label, "toggle")],
+                    [(broadcast, "broadcast"), (label, "toggle")],
                     [("Refresh", "home"), ("Close", "close")]]
         elif action == "activity":
             html, rows = _activity(state), [[("Refresh", "activity")], _HOME]
@@ -305,7 +337,8 @@ class Panel:
         elif action == "confirm" and self.draft and (not self.task or self.task.done()):
             draft, self.draft = self.draft, None
             self.result = ""
-            self.progress = f"0 of {len(draft[1]):,} processed"
+            count = len(draft[1])
+            self.progress = f"{_meter(0, count)}<br/>0 of {count:,} processed"
             self.cancel.clear()
             self.task = asyncio.create_task(self.broadcast(bot, *draft))
             action = "broadcast"
@@ -340,7 +373,7 @@ class Panel:
                     # A timeout may mean delivery succeeded. Never retry it.
                     failed += 1
                 break
-            self.progress = (f"<b>{index:,} of {len(audience):,}</b> processed<br/>"
+            self.progress = (f"{_meter(index, len(audience))}<br/><b>{index:,} of {len(audience):,}</b> processed<br/>"
                              f"{sent:,} sent · {failed:,} failed or unconfirmed")
             await asyncio.sleep(0.07)
         self.result = (f"{sent:,} sent · {len(audience) - sent - failed:,} skipped"

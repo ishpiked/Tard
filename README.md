@@ -179,7 +179,7 @@ phone prices in a table” asks for new evidence. A follow up like “and tomorr
 can reuse the location from the same speaker's previous weather request.
 When a reply selects part of a message, unrelated links outside the selection
 stay closed. A request to summarize the bot's last answer does not reopen
-its citations. Ask to summarize the linked article to read the source.
+the articles used for research. Supply a public link to request a page summary.
 
 The classifier can select a verbatim part of the question. Tard supplies the
 screened query for both automatic lookups and the optional `search_web` tool.
@@ -190,7 +190,7 @@ Tard checks whether the results address the question and come from distinct
 publishers. With fallbacks enabled, a single thin result can trigger further
 lookups through public feeds, specialist APIs and the configured SearXNG
 instance. With crawling enabled, Tard can also send a screened public topic
-to Mwmbl for discovery. It must read a matching page before citing a Mwmbl
+to Mwmbl for discovery. It must read a matching page before relying on a Mwmbl
 result. Supplied URLs go through the separate document reader.
 
 A follow up such as “Who scored the most?” can inherit the competition
@@ -280,13 +280,19 @@ and thread. Guest Mode uses only the context supplied with the update.
 
 The model receives untrusted excerpts and available dates for the current
 turn only. It answers the original question, qualifies missing details and
-cannot treat an undated report as proof of recency. The bot turns valid
-numeric citations into links to the matching sources. If retrieval fails
-entirely, the bot reports the failure.
+cannot treat an undated report as proof of recency. Source IDs stay internal.
+Telegram research replies omit citation numbers, links and source lists,
+including when audio delivery falls back to text. If writing a daily briefing
+fails after retrieval, the bot can still return distinct recent headlines
+from dated articles it opened. When retrieval itself fails, the response
+explains what could not be checked and suggests a next step.
 
-In private chats, search progress is shown in the existing rich draft and
-replaced by streamed answer text. Member groups use typing plus the final
-answer. Telegram restricts the native thinking animation to private
+In private chats, a rich draft shows search progress and streams the answer.
+Research previews wait for a complete sentence or line and filter references
+and unfinished links. Ordinary drafts flush the last word when generation
+pauses. Groups keep the typing indicator during generation and receive the
+final answer. When making voice notes, the bot switches to a recording
+indicator. Telegram restricts the native thinking animation to private
 [rich drafts](https://core.telegram.org/bots/api#sendrichmessagedraft).
 Guest Mode edits a single inline message. While waiting, its status dots
 cycle every 1.5 seconds. The first answer text replaces that status, and
@@ -341,7 +347,9 @@ with BotFather's `/setprivacy` and add the bot back to existing groups.
 Tell members about the change before enabling wider delivery.
 Guest Mode has no access to general chat history. It
 uses only context Telegram supplies with the guest update, such as a reply or
-quote.
+quote. A bare tag or a question like “What does this mean?” with no visible
+subject gets one short clarification without opening a stream or calling the
+model.
 
 Automatic group welcomes and group start replies are off by default.
 When enabled, group arrival events use `my_chat_member` updates. New people are detected
@@ -392,16 +400,19 @@ Leave it empty to disable administration and its contact and usage tables.
 Only the configured owner can open the unlisted panel in a private chat.
 Buttons expire after ten minutes. Opening a new panel invalidates the old one.
 
-* **Dashboard** shows known users and groups, eligible broadcast chats,
-  text replies, reported tokens, the number of bans and welcome status. The
+* **Dashboard** shows known users and groups, broadcast reach, text replies,
+  voice notes, reported tokens, the number of bans and welcome status. It
+  includes the update time and a shortcut to any active broadcast. The
   welcome switch controls group arrivals and group start replies independently
   of the log channel.
 * **Activity** shows accepted text requests including captions, successful
   text responses, videos, transcripts, generated voice notes, song matches and
-  the eligible audience by chat type. Totals start when tracking is enabled.
+  the eligible audience by chat type, with inactive and banned contacts
+  accounted for separately. Totals start when tracking is enabled.
   Administrative traffic and broadcasts do not count as AI responses.
 * **Token usage** groups calls by API, by mode or by both. The largest totals
-  appear first. When only some calls report tokens, the panel shows how many.
+  appear first, with each category's share of reported usage across all pages.
+  When only some calls report tokens, the panel shows how many.
   Missing counts are excluded. Speech can use several API calls per note.
 * **Access** lists blocked IDs in pages of eight. Reply to the panel with a
   positive user ID or negative group ID to ban or unban it. Bans prevent bot
@@ -602,24 +613,30 @@ to 20 MB here. Images use the smaller limit described above.
 * Try “speak something” or “send a vn” for a short voice note. Say
   “Read this aloud: Welcome home!” or reply to text with “read this aloud”
   for a literal reading. “Reply in voice and tell me a short story” requests
-  a spoken answer. For short sourced answers, links go in the caption.
+  a spoken answer. Spoken responses use a separate prompt for natural pacing,
+  phrasing and transitions. News briefings lead with what changed and why it
+  matters. Voice notes have no source captions.
   “Read out loud the top headline of today” looks up a current article
   and reads its title. Quoted scripts and “say this” still use the words
-  supplied. If voice delivery fails, the sourced answer is sent as text.
+  supplied. Tard skips old citation markers and reads the full message
+  independently of the shorter conversation context.
   The default `VOICE_REPLY_MODE=auto` also allows short spoken
   demonstrations such as pronunciation or acting a line. Use `explicit`
   for speech only on request. Set it to `voice_notes` to
-  prefer speech for short, suitable replies to incoming voice notes.
-  Explicit text instructions take priority. Long or structured answers,
-  errors and Guest Mode use text.
+  prefer speech for suitable replies to incoming voice notes.
+  Explicit text instructions take priority. Code, tables, errors and Guest
+  Mode use text.
 * “Record a VN for me” asks for a script. Send the text within two minutes
   in the same chat or topic, or say “cancel”. In groups keep addressing
   the bot. “Say this: Welcome home” and “gimme a voice note saying this”
   as a reply read the supplied words directly. A selected quote takes priority.
 * All synthesis uses Daniel on [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus).
-  Readings are limited to 1,000 characters. Tard joins chunks of up to
-  200 characters into a single Ogg Opus voice note. If synthesis or a send
-  fails, Tard sends the text. It never retries an ambiguous voice delivery.
+  Tard automatically continues long scripts in ordered voice notes of up
+  to 4,096 characters each. Within each note, it prefers sentence breaks
+  and combines clips of up to 200 characters into one Ogg Opus file.
+  Longer readings use more API requests and can hit provider quotas.
+  If synthesis or delivery fails, Tard returns the remaining text and
+  never retries an ambiguous Telegram upload.
 
 Uploads go to the provider handling the requested feature. Groq receives
 recordings for transcription, including video files for dialogue requests,

@@ -11,11 +11,14 @@ import openai
 
 from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
 from services.intent import acknowledgement, local_task, mask_quotes
-from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable
+from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable, _retry_after
+from services.search import without_sources
 
 logger = logging.getLogger(__name__)
 ORPHEUS = SPEECH_MODEL
 WHISPER = ("whisper-large-v3-turbo", "whisper-large-v3")
+_NOTE_CHARS = 4096
+_CLIP_CHARS = 200
 _READ = re.compile(
     r"^(?:(?:please|can you|could you)\s+)*(?:read|say|speak)\s+"
     r"(?:(?:this|it|that|the message|the quote)\s+)?(?:out loud|aloud)"
@@ -73,7 +76,7 @@ _REQUEST = re.compile(
 _TEXT = re.compile(r"\b(?:text only|in text|as text|text instead|prefer text|just text|"
                    r"(?:no|without|not (?:in|as)) (?:an? )?(?:audio|voice|vn)|"
                    r"(?:don['’]?t|do not|never) (?:speak|read|send|reply|use|record|give|drop))\b", re.I)
-_STRUCTURE = re.compile(r"(?im)https?://|[|<\x60]|:::+|\[\d+\]|^\s*(?:[-*#]|\d+\.)\s|[{}]|=>")
+_STRUCTURE = re.compile(r"(?im)https?://|[|<\x60]|:::|~~~|[{}]|=>")
 _FAILURE = re.compile(r"\b(?:couldn['’]?t (?:verify|read|run|find|access|check|finish|generate)|"
                       r"can['’]?t (?:verify|access)|timed out|try again|something went wrong|"
                       r"search failed|unavailable right now|no response received)\b", re.I)
@@ -195,18 +198,34 @@ def voice_request(text, *, incoming_voice=False, decision=None):
 
 
 def spoken_answer(request, answer, *, failed=False, literal=False):
+    """Prepare the script locally. Never ask a model to paraphrase a literal reading."""
     if failed or not answer or (not literal and (answer == BUDGET_LIMIT_MESSAGE or _FAILURE.search(answer))):
         return ""
-    text = answer.strip()
-    if not literal and (len(text) > 580 or len(text.splitlines()) > 4
-                        or re.search(r"\b(?:code|json|csv|table|spreadsheet|source links?|commands?)\b", request, re.I)):
+    if not literal and re.search(r"\b(?:code|json|csv|table|spreadsheet|source links?|commands?)\b", request, re.I):
         return ""
-    if _STRUCTURE.search(text) or len(text) > 1000 or not any(c.isalnum() for c in text):
+    text = without_sources(answer)
+    text = re.sub(r"(?im)^:::(?:note|warning|details|footer)?[ \t]*", "", text)
+    text = re.sub(r"(?i)</?(?:b|strong|i|em|u|blockquote|h[1-6]|p)>|<br\s*/?>",
+                  lambda m: "\n" if re.match(r"<(?:/h|/p|br)", m[0], re.I) else "", text)
+    if _STRUCTURE.search(text) or not any(c.isalnum() for c in text):
         return ""
     if (not literal and sum(c.isalpha() for c in text) < 4
             and (not direct_voice(request) or acknowledgement(text) or not any(c.isalpha() for c in text))):
         return ""
-    text = text.replace("**", "").replace("==", "")
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        item = re.match(r"^(?:#{1,6}|[-*•>]|\d+[.)])\s+", line)
+        if item:
+            line = line[item.end():].strip()
+        line = line.replace("**", "").replace("==", "")
+        line = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", line).strip()
+        if not line:
+            continue
+        if (item or raw.strip().endswith("**")) and line[-1] not in ".!?:…":
+            line += "."
+        lines.append(line)
+    text = " ".join(lines)
     if not literal:
         text = re.sub(r"\[[^\]\n]{1,45}\]", "", text).strip()
         if re.search(r"\bwhisper\b", request, re.I):
@@ -218,44 +237,25 @@ def spoken_answer(request, answer, *, failed=False, literal=False):
     return text
 
 
-def voice_sources(answer, outcome):
-    """Move only links resolved against this turn's evidence into a plain caption."""
-    if not outcome or outcome.status != "ok":
-        return answer, ""
-    lines = []
-    body = answer
-    for i, result in enumerate(outcome.results, 1):
-        sid = str(result.source_id or i)
-        marker = f"[{sid}]({result.url})"
-        if sid.isdecimal() and marker in body:
-            lines.append(f"[{sid}] {result.url}")
-            body = body.replace(marker, "")
-    caption = "\n".join(lines)
-    if not caption or len(caption.encode("utf-16-le")) > 2048:
-        return answer, ""
-    body = re.sub(r"\s*:::footer\s+Sources:[\s·]*:::\s*$", "", body)
-    # A short cited roundup may still arrive as bullets despite the speech prompt.
-    items = [line.strip() for line in body.splitlines() if line.strip()]
-    if 1 <= len(items) <= 4 and all(re.match(r"^(?:[-*•]|\d+[.)])\s+", line) for line in items):
-        spoken = [re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line).replace("**", "").strip() for line in items]
-        body = " ".join(item if item.endswith((".", "?", "!")) else item + "." for item in spoken if item)
-    return re.sub(r"\s+([.,?!])", r"\1", body).strip(), caption
-
-
-async def deliver_voice(message, clients, text, *, caption=""):
-    """One send attempt. The caller retains the original text until success."""
-    stage = "synthesis" if getattr(clients, "groq", None) else "configuration"
-    try:
-        voice = await asyncio.wait_for(speak(clients, text), 45)
-        stage = "telegram"
-        sent = await message.reply_voice(voice=voice, filename="voice.ogg",
-                                         caption=caption or None, parse_mode=None,
-                                         do_quote=True, write_timeout=20, read_timeout=15)
-        return (sent.message_id,) if getattr(sent, "message_id", None) else ()
-    except Exception as error:
-        logger.warning("Voice reply unavailable (stage=%s, reason=%s, status=%s).",
-                       stage, type(error).__name__, getattr(error, "status_code", None))
-        return None
+async def deliver_voice(message, clients, text):
+    """Send ordered notes. Return acknowledged IDs and only the undelivered script."""
+    parts = list(_chunks(text, _NOTE_CHARS))
+    ids = []
+    for index, part in enumerate(parts):
+        stage = "synthesis" if getattr(clients, "groq", None) else "configuration"
+        try:
+            voice = await asyncio.wait_for(speak(clients, part), 180)
+            stage = "telegram"
+            sent = await message.reply_voice(voice=voice, filename="voice.ogg", do_quote=True,
+                                             write_timeout=30, read_timeout=20)
+            if getattr(sent, "message_id", None):
+                ids.append(sent.message_id)
+        except Exception as error:
+            # A timeout may mean Telegram accepted the note. Never retry the upload.
+            logger.warning("Voice reply unavailable (stage=%s, reason=%s, status=%s).",
+                           stage, type(error).__name__, getattr(error, "status_code", None))
+            return tuple(ids), " ".join(parts[index:])
+    return tuple(ids), ""
 
 
 class SpeechError(Exception):
@@ -285,66 +285,102 @@ async def transcribe(clients, data, extension, *, full=False):
     raise SpeechError("I couldn't transcribe that recording. Try a shorter, clearer clip.")
 
 
-def _chunks(text):
-    # A bracketed direction belongs to the word that follows it.
-    if not text or len(text) > 1000:
-        raise SpeechError("Please send up to 1,000 characters to read aloud.")
-    chunk = ""
-    for part in re.findall(r"(?:\[[^\]\n]+\]\s*)*\S+", text):
-        if len(part) > 200:
-            raise SpeechError("Please shorten any single word or voice direction over 200 characters.")
-        if chunk and len(chunk) + 1 + len(part) > 200:
-            yield chunk
-            chunk = ""
-        chunk = (chunk + " " + part).strip()
-    if chunk:
-        yield chunk
+def _chunks(text, limit=_CLIP_CHARS):
+    """Prefer a sentence or clause boundary, keeping directions with their words."""
+    text = " ".join(text.split())
+    start = 0
+    while len(text) - start > limit:
+        window = text[start:start + limit + 1]
+        cuts = [m.start() for m in re.finditer(r"(?<!\]) ", window)]
+        cut = cuts[-1] if cuts else limit
+        for marks, minimum in ((".!?…", limit * 0.55), (",;:", limit * 0.8)):
+            boundary = next((i for i in reversed(cuts) if i >= minimum
+                             and window[:i].rstrip("\"”’')").endswith(tuple(marks))), None)
+            if boundary:
+                cut = boundary
+                break
+        yield window[:cut]
+        start += cut
+        if text[start] == " ":
+            start += 1
+    if start < len(text):
+        yield text[start:]
 
 
-def _opus(clips):
+def _encode_clip(clip, stream, target, samples):
+    if not isinstance(clip, bytes) or not clip.startswith(b"RIFF") or len(clip) > 8 * 1024 * 1024:
+        raise SpeechError("The speech service returned invalid audio.")
+    start = samples
+    with av.open(io.BytesIO(clip), format="wav") as source:
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+        for frame in chain(source.decode(audio=0), (None,)):
+            for converted in resampler.resample(frame):
+                converted.pts = samples
+                samples += converted.samples
+                if samples - start > 48000 * 90:
+                    raise SpeechError("The speech service returned an oversized clip.")
+                for packet in stream.encode(converted):
+                    target.mux(packet)
+    if samples == start:
+        raise SpeechError("The voice service returned empty audio.")
+    return samples
+
+
+async def _clip(clients, chunk):
+    async def synthesize(slot):
+        response = await slot.audio.speech.create(
+            input=chunk, model=SPEECH_MODEL, voice=SPEECH_VOICE, response_format="wav",
+        )
+        return response.content
+
+    try:
+        clip = await clients.request("groq", ORPHEUS, synthesize, 20)
+    except openai.RateLimitError as error:
+        # The shared client has already tried available backups. Respect a short explicit cooldown.
+        delay = _retry_after(error)
+        if not 0 < delay <= 60:
+            raise
+        # A timer can wake up one clock tick early. Recheck the same clock
+        # used by ModelClients before spending the single retry.
+        ready_at = time.monotonic() + delay
+        while (remaining := ready_at - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
+        clip = await clients.request("groq", ORPHEUS, synthesize, 20)
+    if getattr(clients, "usage", None):
+        clients.usage.api("groq", ORPHEUS, "speech")
+    return clip
+
+
+async def speak(clients, text):
+    if not getattr(clients, "groq", None):
+        raise SpeechError("Voice generation needs a Groq API key on the bot.")
+    chunks = list(_chunks(text))
+    if not chunks:
+        raise SpeechError("Send some words to read aloud.")
     output = io.BytesIO()
     samples = 0
     with av.open(output, mode="w", format="ogg") as target:
         stream = target.add_stream("libopus", rate=48000)
         stream.layout = "mono"
         stream.bit_rate = 48000
-        for clip in clips:
-            if not clip.startswith(b"RIFF") or len(clip) > 8 * 1024 * 1024:
-                raise SpeechError("The speech service returned invalid audio.")
-            with av.open(io.BytesIO(clip), format="wav") as source:
-                resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
-                for frame in chain(source.decode(audio=0), (None,)):
-                    for converted in resampler.resample(frame):
-                        converted.pts = samples
-                        samples += converted.samples
-                        if samples > 48000 * 180:
-                            raise SpeechError("That voice note would be too long. Try a shorter passage.")
-                        for packet in stream.encode(converted):
-                            target.mux(packet)
+        # Check the first clip before concurrent work. Keep only one pair of WAVs in flight.
+        index = 0
+        while index < len(chunks):
+            batch = chunks[index:index + (2 if index else 1)]
+            clips = await asyncio.gather(*(_clip(clients, chunk) for chunk in batch), return_exceptions=True)
+            for clip in clips:
+                if isinstance(clip, BaseException):
+                    raise clip
+                encoding = asyncio.create_task(asyncio.to_thread(_encode_clip, clip, stream, target, samples))
+                try:
+                    samples = await asyncio.shield(encoding)
+                except asyncio.CancelledError:
+                    # Never close the PyAV container while the encoder is still writing to it.
+                    await asyncio.gather(encoding, return_exceptions=True)
+                    raise
+            index += len(batch)
         for packet in stream.encode():
             target.mux(packet)
-    if not samples:
-        raise SpeechError("The voice service returned empty audio.")
-    return output.getvalue()
-
-
-async def speak(clients, text):
-    if not getattr(clients, "groq", None):
-        raise SpeechError("Voice generation needs a Groq API key on the bot.")
-    chunks = list(_chunks(text.strip()))
-    if len(chunks) > 8:
-        raise SpeechError("Please split that passage into shorter sentences.")
-    clips = []
-    for chunk in chunks:
-        async def synthesize(slot):
-            response = await slot.audio.speech.create(
-                input=chunk, model=SPEECH_MODEL, voice=SPEECH_VOICE, response_format="wav",
-            )
-            return response.content
-        clips.append(await clients.request("groq", ORPHEUS, synthesize, 20))
-        if getattr(clients, "usage", None):
-            clients.usage.api("groq", ORPHEUS, "speech")
-    voice = await asyncio.to_thread(_opus, clips)
     if getattr(clients, "usage", None):
         clients.usage.totals["voice notes"] += 1
-    return voice
+    return output.getvalue()

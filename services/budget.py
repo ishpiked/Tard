@@ -45,8 +45,8 @@ ESTIMATED_CHARS_PER_TOKEN = 4
 IMAGE_TOKEN_ESTIMATE = 1600
 MAX_ESTIMATED_INPUT_TOKENS = _int_env("MAX_ESTIMATED_INPUT_TOKENS", 12000, 256)
 
-BUDGET_EXCEEDED_MESSAGE = "I'm getting too many requests right now. Please try again in a minute."
-INPUT_TOO_LARGE_MESSAGE = "That request is too large for me to process safely. Please shorten it and try again."
+BUDGET_EXCEEDED_MESSAGE = "A few requests came in at once. Give me a moment, then try again."
+INPUT_TOO_LARGE_MESSAGE = "I can’t fit all of that in one turn. Quote the section you want me to start with."
 
 
 class InputBudgetExceeded(ValueError):

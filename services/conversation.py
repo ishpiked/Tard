@@ -42,6 +42,12 @@ def _rich_text(value, *, separator="\n"):
             return _rich_text(button.get("text"), separator="") if isinstance(button, dict) else ""
         if kind in {"anchor", "thinking"}:
             return ""
+        if kind == "paragraph" and value.get("text"):
+            return _rich_text(value["text"], separator="")
+        if kind == "url" and value.get("url"):
+            # Preserve a numeric reference as a marker, not a number to read aloud.
+            label = _rich_text(value.get("text"), separator="")
+            return f"[{label}]" if re.fullmatch(r"\d{1,3}", label) else label
         if kind in {"anchor_link", "reference_link"}:
             return _rich_text(value.get("text"), separator="")
         if kind in {
@@ -113,9 +119,12 @@ def _parent_text(message):
             or _rich_text(rich_message(message)))
 
 
-def message_text(message):
+def message_text(message, *, full=False):
+    text = _parent_text(message).strip()
+    if full:
+        return text
     return _truncate(
-        _parent_text(message).strip(),
+        text,
         MAX_REPLY_CONTEXT_CHARS,
         "\n[Earlier reply content truncated]",
     )

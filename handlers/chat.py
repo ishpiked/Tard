@@ -8,7 +8,7 @@ from telegram.constants import ChatAction, ChatType
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
-from config.settings import SYSTEM_PROMPT
+from config.settings import SYSTEM_PROMPT, VOICE_PROMPT
 from services.addressing import is_addressed
 from services.budget import (
     BUDGET_EXCEEDED_MESSAGE,
@@ -19,6 +19,7 @@ from services.budget import (
     remaining_input_chars,
 )
 from services.conversation import (
+    MAX_LATEST_REQUEST_CHARS,
     conversation_version,
     conversation_history,
     conversation_lock,
@@ -31,6 +32,7 @@ from services.conversation import (
     remember_group_activity,
     scope_key,
     speaker_key,
+    strip_bot_triggers,
 )
 from services.images import ImageUnavailable, pending_image, request_image
 from services.group_memory import (
@@ -46,7 +48,7 @@ from services.messaging import (
     send_answer,
     unregister_rich_draft,
 )
-from services.model import generate_answer, log_generation_error
+from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, generation_failure, log_generation_error
 from services.media import MediaError, Prepared, attachment, media_slot, route_turn
 from services.control import count, count_input
 from services.profile import (
@@ -57,9 +59,9 @@ from services.profile import (
 )
 from services.planner import plan_request
 from services.rich import presentation_guidance
-from services.search import WEB_SEARCH_TOOL, WebLookup
+from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.slang import add_slang_hint
-from services.speech import deliver_voice, direct_voice, recording_turn, spoken_answer, voice_request, voice_sources
+from services.speech import deliver_voice, direct_voice, reading_request, recording_turn, spoken_answer, voice_request
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -80,12 +82,13 @@ def _observe_background_task(task):
         )
 
 
-async def _show_typing(context, chat_id):
+async def _show_typing(context, chat_id, thread_id, action):
     started = time.perf_counter()
     try:
         await context.bot.send_chat_action(
             chat_id=chat_id,
-            action=ChatAction.TYPING,
+            action=action,
+            **({"message_thread_id": thread_id} if thread_id else {}),
         )
     except TelegramError as error:
         logger.debug(
@@ -102,13 +105,24 @@ async def _show_typing(context, chat_id):
             )
 
 
-async def _keep_typing(context, chat_id, answer_started):
+async def _keep_typing(context, chat_id, answer_started, thread_id=0, action=ChatAction.TYPING):
     while not answer_started.is_set():
-        await _show_typing(context, chat_id)
+        await _show_typing(context, chat_id, thread_id, action)
         try:
             await asyncio.wait_for(answer_started.wait(), timeout=4)
         except asyncio.TimeoutError:
             pass
+
+
+async def _record_voice(context, scope, message, spoken):
+    done = asyncio.Event()
+    activity = asyncio.create_task(_keep_typing(context, scope[0], done, scope[1], ChatAction.RECORD_VOICE))
+    try:
+        return await deliver_voice(message, context.application.bot_data.get("model_client"), spoken)
+    finally:
+        done.set()
+        activity.cancel()
+        activity.add_done_callback(_observe_background_task)
 
 
 async def chat(
@@ -202,7 +216,7 @@ async def chat(
         if control and control.blocked(update):
             return
         current_text = (update.effective_message.text or update.effective_message.caption
-                        or message_text(update.effective_message))
+                        or message_text(update.effective_message, full=True))
         if not current_text.strip() and subtitle_file(update.effective_message):
             current_text = "Summarize the attached captions."
         chat_started = _received_at
@@ -235,13 +249,16 @@ async def chat(
             model_timings = {}
             answer_started = asyncio.Event()
             typing_task = asyncio.create_task(
-                _keep_typing(context, update.effective_chat.id, answer_started)
+                _keep_typing(context, scope[0], answer_started, scope[1])
             )
+            lookup = None
             try:
                 history = conversation_history(context, update)
                 history_version = conversation_version(context, update)
-                request = latest_request_text(current_text, getattr(context.bot, "username", None))
-                intent_text = "" if request == "(The latest message only mentions the bot.)" else request
+                username = getattr(context.bot, "username", None)
+                intent_text = strip_bot_triggers(current_text, username)
+                if intent_text == "(The latest message only mentions the bot.)":
+                    intent_text = ""
                 prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
                 scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
                 recording = recording_turn(
@@ -252,6 +269,8 @@ async def chat(
                 if recording:
                     decision, prepared = None, Prepared(**{recording[0]: recording[1]})
                 else:
+                    if len(intent_text) > MAX_LATEST_REQUEST_CHARS and reading_request(intent_text) is None:
+                        intent_text = latest_request_text(current_text, username)
                     decision, prepared = await route_turn(
                         message, intent_text, context.bot, context.application.bot_data.get("model_client"),
                         images=media, prior_messages=scoped, group=group,
@@ -265,11 +284,17 @@ async def chat(
                         return
                     if prepared.reading:
                         spoken = spoken_answer(intent_text, prepared.reading, literal=True)
-                        if spoken and await deliver_voice(message, context.application.bot_data.get("model_client"), spoken) is not None:
-                            return
-                        prepared.direct = ("Please split the text into parts of up to 1,000 characters."
-                                           if len(prepared.reading) > 1000 else
-                                           "I couldn't send a voice note. Here's the text.\n\n" + prepared.reading)
+                        if spoken:
+                            answer_started.set()
+                            typing_task.cancel()
+                            sent, remaining = await _record_voice(context, scope, message, spoken)
+                            if not remaining:
+                                return
+                            notice = ("I couldn't finish the recording. Here's the rest." if sent else
+                                      "I couldn't send a voice note. Here's the text.")
+                            prepared.direct = notice + "\n\n" + remaining
+                        else:
+                            prepared.direct = "I couldn't read that as audio.\n\n" + without_sources(prepared.reading)
                     if prepared.direct:
                         if len(prepared.direct.encode("utf-16-le")) <= 8000:
                             await message.reply_text(prepared.direct, parse_mode=None, disable_web_page_preview=True)
@@ -305,7 +330,7 @@ async def chat(
                 messages = [
                     {
                         "role": "system",
-                        "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
+                        "content": VOICE_PROMPT if wants_voice else SYSTEM_PROMPT + "\n\n" + presentation_guidance(
                             intent_text,
                             update.effective_chat.type,
                         ),
@@ -392,8 +417,8 @@ async def chat(
                     )
                     if not plan.offline:
                         search_request = plan.search_request
-                lookup = video or WebLookup(search_client, search_request, on_search_event)
-                if search_request is not None:
+                lookup = video or WebLookup(search_client, search_request, on_search_event, spoken=wants_voice)
+                if search_request is not None and not wants_voice:
                     messages[0]["content"] = (
                         SYSTEM_PROMPT
                         + "\n\n"
@@ -404,23 +429,15 @@ async def chat(
                         )
                     )
 
-                if wants_voice:
-                    messages[0]["content"] += (
-                        "\nWrite the actual words to speak. Keep it short, conversational and easy to say. "
-                        "Answer the question first. For news, use only dated evidence and keep the requested "
-                        "number of stories. Use plain sentences without headings, bullets or tables. "
-                        "If they just want to hear you, riff on this moment in one line. No introduction, "
-                        "stage directions, claims of sending audio or challenges to the user. "
-                        "Keep required source markers. The app handles audio and citations."
-                    )
-
                 async def on_text_delta(text):
-                    if getattr(lookup, "background_only", False):
+                    if preview is None or getattr(lookup, "background_only", False):
+                        return
+                    if not video and lookup.outcome is not None and lookup.outcome.status != "ok":
                         return
                     if text.strip():
                         answer_started.set()
-                    if preview is not None:
-                        await preview.add_text(text)
+                    preview.research = not video and lookup.outcome is not None
+                    await preview.add_text(text)
 
                 async def on_text_reset():
                     nonlocal typing_task
@@ -442,11 +459,7 @@ async def chat(
                             ):
                                 pass
                         typing_task = asyncio.create_task(
-                            _keep_typing(
-                                context,
-                                update.effective_chat.id,
-                                answer_started,
-                            )
+                            _keep_typing(context, scope[0], answer_started, scope[1])
                         )
 
                 try:
@@ -454,7 +467,7 @@ async def chat(
                         add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
                     answer = await lookup.prefetch(messages)
                     if answer and not video:
-                        await on_text_delta(answer)
+                        answer = without_sources(answer)
                     if draft_session["stopped"]:
                         return
                     tool_handler = None
@@ -551,6 +564,8 @@ async def chat(
                                 return
                             raise
                         answer = lookup.resolve(answer)
+                        if not video and lookup.outcome is not None:
+                            answer = without_sources(answer)
                 finally:
                     unregister_rich_draft(context.application, draft_key)
                     answer_started.set()
@@ -570,34 +585,46 @@ async def chat(
                 return
             except Exception as error:
                 log_generation_error(error)
-                await update.message.reply_text("Something went wrong. Try again.")
-                return
+                answer = lookup.recovered_briefing() if isinstance(lookup, WebLookup) else ""
+                if not answer:
+                    await update.message.reply_text(generation_failure(error))
+                    return
             finally:
                 answer_started.set()
                 typing_task.cancel()
                 typing_task.add_done_callback(_observe_background_task)
 
-            if not answer.strip():
-                await update.message.reply_text("No response received.")
-                return
+            if not isinstance(answer, str) or not answer.strip() or answer == BUDGET_LIMIT_MESSAGE:
+                recovered = lookup.recovered_briefing() if isinstance(lookup, WebLookup) else ""
+                if not recovered:
+                    await message.reply_text(BUDGET_LIMIT_MESSAGE if answer == BUDGET_LIMIT_MESSAGE else generation_failure())
+                    return
+                answer = recovered
 
             try:
                 delivery_started = time.perf_counter()
                 delivered = None
+                fallback = answer
+                voice_ids = ()
                 notify = wants_voice and direct_voice(intent_text)
                 if wants_voice and not getattr(message, "has_protected_content", False):
                     outcome = getattr(lookup, "outcome", None)
-                    body, caption = voice_sources(answer, outcome)
                     spoken = spoken_answer(
-                        intent_text, body, failed=bool(outcome and getattr(outcome, "status", None) != "ok"),
+                        intent_text, answer, failed=bool(outcome and getattr(outcome, "status", None) != "ok"),
                     )
                     if spoken:
-                        delivered = await deliver_voice(message, context.application.bot_data.get("model_client"),
-                                                        spoken, caption=caption)
+                        voice_ids, remaining = await _record_voice(context, scope, message, spoken)
+                        if not remaining:
+                            delivered = voice_ids
+                        elif voice_ids:
+                            fallback = remaining
                         notify = notify or search_request is not None
                 if delivered is None:
-                    notice = "I couldn't send that as audio.\n\n" if notify else ""
-                    delivered = await send_answer(update.message, notice + answer, context.bot)
+                    notice = "I couldn't finish the recording. Here's the rest.\n\n" if voice_ids else (
+                        "I couldn't send that as audio.\n\n" if notify else "")
+                    delivered = await send_answer(update.message, notice + fallback, context.bot)
+                    if voice_ids:
+                        delivered = voice_ids + tuple(delivered or ())
                     count(context, "text out")
                 answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()
                 logger.info(

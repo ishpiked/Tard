@@ -101,6 +101,32 @@ def text_events(text):
 
 
 class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_tool_response_recovers_before_any_tool_execution(self):
+        from services.search import WEB_SEARCH_TOOL
+
+        for args in ("", '{"query":', "[]"):
+            partial = [{"choices": [{"delta": {"content": "Checking.", "tool_calls": [
+                {"id": "c1", "index": 0, "type": "function", "function": {"name": "search_web", "arguments": args}}
+            ]}, "finish_reason": "length"}]}]
+            client = FakeClient([partial, text_events("A complete answer.")])
+            tool, reset = AsyncMock(), AsyncMock()
+            answer = await generate_answer([{"role": "user", "content": "What is a ferry?"}], client,
+                                           tool_schemas=[WEB_SEARCH_TOOL], tool_handler=tool, on_text_reset=reset)
+            self.assertEqual(answer, "A complete answer.")
+            self.assertEqual(len(client.payloads), 2)
+            reset.assert_awaited_once()
+            tool.assert_not_awaited()
+
+    async def test_hidden_only_stream_retries_without_exposing_or_reusing_hidden_text(self):
+        client = FakeClient([text_events("<think>internal note</think>"), text_events("Done.")])
+        deltas = []
+        answer = await generate_answer([{"role": "user", "content": "Ready?"}], client,
+                                       on_text_delta=AsyncMock(side_effect=deltas.append))
+        self.assertEqual(answer, "Done.")
+        self.assertEqual("".join(deltas), answer)
+        self.assertEqual(len(client.payloads), 2)
+        self.assertNotIn("internal note", str(client.payloads))
+
     async def test_private_narration_and_hidden_blocks_never_reach_draft(self):
         from config.settings import SYSTEM_PROMPT
         for source in ("<think>hidden plan</think>Here it is.",
@@ -849,10 +875,8 @@ class ChatHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Sunday departure", second["messages"][-1]["content"])
                 delivery = guest_send if guest else send
                 delivery.assert_awaited_once()
-                self.assertEqual(
-                    delivery.await_args.args[2 if guest else 1],
-                    "Yes, at noon. [1](https://test.example/ferry)\n\n:::footer\nSources: [1](https://test.example/ferry)\n:::",
-                )
+                self.assertEqual(delivery.await_args.args[2 if guest else 1], "Yes, at noon.")
+                self.assertNotIn("https://test.example/ferry", str(context.chat_data))
                 self.assertNotIn("Sunday departure", str(context.chat_data))
 
 

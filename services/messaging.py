@@ -14,6 +14,7 @@ from telegram import MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import _balance_streaming_html, clean_user_text, format_answer
+from services.search import strip_leaked_tool_calls, without_sources
 from services.rich import (
     RICH_HTML_ATTRIBUTES,
     RICH_HTML_TAGS,
@@ -411,6 +412,9 @@ class _RichHTMLValidator(HTMLParser):
             raise ValueError("Rich message markup exceeds the local safety bound.")
         self.feed(text)
         self.close()
+        # HTMLParser reports trailing entities separately from handle_data.
+        if self.character_count > MAX_RICH_MESSAGE_LENGTH:
+            raise ValueError("Rich message text limit exceeded.")
         if self.stack:
             raise ValueError("Unclosed rich HTML tag.")
         if self.tables or self._details_summary_counts:
@@ -535,6 +539,7 @@ class _PlainTextExtractor(HTMLParser):
         self.parts = []
         self._link_hrefs = []
         self.code_depth = 0
+        self._lists = []
 
     def handle_starttag(self, tag, attrs):
         if tag in {"code", "pre"}:
@@ -563,7 +568,17 @@ class _PlainTextExtractor(HTMLParser):
         if tag in {"td", "th"}:
             if self.parts and not self.parts[-1].endswith("\n"):
                 self.parts.append(" | ")
-        if tag in _BLOCK_TAGS or tag in {"br", "summary"}:
+        if tag in {"ul", "ol"}:
+            start = dict(attrs).get("start") or "1"
+            self._lists.append(int(start) if tag == "ol" and re.fullmatch(r"\d{1,9}", start) else None)
+        if tag == "li" and self._lists:
+            if self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append("\n")
+            number = self._lists[-1]
+            self.parts.append("  " * (len(self._lists) - 1) + ("• " if number is None else f"{number}. "))
+            if number is not None:
+                self._lists[-1] += 1
+        elif tag in _BLOCK_TAGS or tag in {"br", "summary"}:
             self.parts.append("\n")
 
     def handle_startendtag(self, tag, attrs):
@@ -577,6 +592,8 @@ class _PlainTextExtractor(HTMLParser):
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
+        if tag in {"ol", "ul"} and self._lists:
+            self._lists.pop()
         if tag == "a":
             href = self._link_hrefs.pop() if self._link_hrefs else None
             if href and not href.startswith("#"):
@@ -727,7 +744,7 @@ async def reply_plain_answer(
         text = plain_text(text)
         mention_spans = []
     if not text:
-        text = "I could not format a readable response. Please try again."
+        text = "That reply came through empty. Can you send the question again?"
     chunks = []
     remaining = text
     cursor = 0
@@ -918,6 +935,7 @@ def _split_rich_answer(text):
         if current and (
             current_chars + block_chars > MAX_RICH_MESSAGE_LENGTH
             or current_blocks + block_count > RICH_LIMITS["blocks"]
+            or len(current) + len(block) > MAX_RICH_MARKUP_LENGTH
         ):
             chunks.append(current)
             current = ""
@@ -931,6 +949,43 @@ def _split_rich_answer(text):
     return chunks or None
 
 
+def _split_large_block(block):
+    """Keep long paragraphs and code rich without slicing a tag or entity."""
+    if len(block) <= MAX_RICH_MESSAGE_LENGTH:
+        return []
+    match = re.fullmatch(r'(<p>|<pre>(?:<code(?: class="language-[\w+-]+")?>)?)([^<]+)(</p>|(?:</code>)?</pre>)',
+                         block)
+    if not match:
+        return []
+    opening, body, closing = match.groups()
+    body = unescape(body)
+    markup_room = MAX_RICH_MARKUP_LENGTH - len(opening) - len(closing)
+    chunks = []
+    offset = 0
+    while offset < len(body):
+        window = body[offset:offset + MAX_RICH_MESSAGE_LENGTH]
+        end = len(window)
+        # Only shrink for actual entity expansion. A conservative fixed width
+        # can pack two halves of a paragraph back into one message as two blocks.
+        if len(escape(window)) > markup_room:
+            low = markup_room // 6
+            while low < end:
+                mid = (low + end + 1) // 2
+                if len(escape(window[:mid])) > markup_room:
+                    end = mid - 1
+                else:
+                    low = mid
+        if offset + end < len(body):
+            end = (window.rfind("\n", end // 2, end) + 1
+                   or window.rfind(" ", end // 2, end) + 1 or end)
+        chunk = opening + escape(window[:end]) + closing
+        if not is_valid_rich_html(chunk):
+            return []
+        chunks.append(chunk)
+        offset += end
+    return chunks
+
+
 def recover_rich_blocks(text):
     blocks = _top_level_blocks(text)
     if not blocks:
@@ -941,12 +996,16 @@ def recover_rich_blocks(text):
         if is_valid_rich_html(block):
             recovered.append(block)
             continue
+        pieces = _split_large_block(block)
+        if pieces:
+            recovered.extend(pieces)
+            continue
         repaired = _balance_streaming_html(block)
-        if (
-            repaired != block
-            and repaired.lstrip().startswith("<p>")
-            and is_valid_rich_html(repaired)
-        ):
+        # Only restore a block with an identifiable opening. A stray inline
+        # fragment with a mismatched closing tag has no reliable structure.
+        opening = _BLOCK_TAG_PATTERN.match(repaired.lstrip())
+        if (repaired != block and opening and not opening["end"]
+                and opening["tag"].lower() in _BLOCK_TAGS and is_valid_rich_html(repaired)):
             recovered.append(repaired)
             continue
         readable = plain_text(block)
@@ -968,9 +1027,24 @@ def _preview_rich_message(text):
 
 
 def preview_boundary(text):
-    matches = re.finditer(r"\s+|[,;:.!?。！？](?=\s|$)", text)
+    matches = re.finditer(r"\s+|[,;:.!?](?=\s|$)|[。！？]", text)
     end = max((match.end() for match in matches), default=0)
     return text[:end] if len(text) - end < 32 else text
+
+
+def research_preview(text):
+    """Release complete thoughts only. Never expose an unfinished link or source block."""
+    footer = re.search(r"(?im)^[ \t]*(?::::footer|<footer>|(?:#{1,6} +)?(?:\*\*)?(?:sources?|references?|citations?):)", text)
+    if footer:
+        text = text[:footer.start()]
+    unfinished = re.search(r"(?i)\[[^\]\n]*(?:\]\([^\n)]*)?$|<[^>\n]*$|https?://\S*$", text)
+    if unfinished:
+        text = text[:unfinished.start()]
+    end = max((m.end() for m in re.finditer(r'\n|[.!?][”"’)]*(?=\s|$)|[。！？]', text)), default=0)
+    if not end:
+        return ""
+    clean = without_sources(strip_leaked_tool_calls(text[:end]))
+    return "" if re.search(r"(?i)https?://|\[\d{1,3}\]|<a\s|:::footer", clean) else clean
 
 
 def retry_seconds(error):
@@ -1027,13 +1101,14 @@ class RichMessageDraft:
         self.draft_id = secrets.randbelow(2**31 - 1) + 1
         self.first_preview_sent_ms = None
         self._text = ""
+        self.research = False
         self._last_preview = None
         self._status = ""
         self._status_sent = ""
         self._phase_started_at = time.perf_counter()
         self._revision = 0
         self._thinking_sent = False
-        self._has_answer_preview = False
+        self._last_answer_at = 0.0
         self._changed = asyncio.Event()
         self._finished = False
         self._disabled = False
@@ -1048,13 +1123,14 @@ class RichMessageDraft:
 
     async def reset(self):
         self._text = ""
+        self.research = False
         self._last_preview = None
         self._status = ""
         self._status_sent = ""
         self._phase_started_at = time.perf_counter()
         self._revision += 1
         self._thinking_sent = False
-        self._has_answer_preview = False
+        self._last_answer_at = 0.0
         self.first_preview_sent_ms = None
         self._changed.set()
 
@@ -1086,11 +1162,6 @@ class RichMessageDraft:
                 type(error).__name__,
             )
 
-    def _boundary_text(self):
-        if self._finished:
-            return self._text
-        return preview_boundary(self._text)
-
     async def _send(self, rich_message, revision, answer_preview=False):
         parameters = {
             "chat_id": self.message.chat_id,
@@ -1101,6 +1172,7 @@ class RichMessageDraft:
         }
         if self.message.message_thread_id is not None:
             parameters["message_thread_id"] = self.message.message_thread_id
+        started = time.monotonic()
         try:
             await self.bot.do_api_request(
                 "sendRichMessageDraft",
@@ -1129,7 +1201,7 @@ class RichMessageDraft:
         if not answer_preview:
             self._status_sent = self._status
             return
-        self._has_answer_preview = True
+        self._last_answer_at = started
         if self.first_preview_sent_ms is None:
             self.first_preview_sent_ms = (
                 time.perf_counter() - self.started_at
@@ -1164,15 +1236,30 @@ class RichMessageDraft:
 
             if not self._finished:
                 await self._changed.wait()
-                if self._has_answer_preview:
-                    delay = self.UPDATE_INTERVAL_SECONDS
-                    if len(self._text) > 2000:
-                        delay *= 2
-                    await asyncio.sleep(delay)
+                if self._last_answer_at:
+                    interval = self.UPDATE_INTERVAL_SECONDS * (2 if len(self._text) > 2000 else 1)
+                    remaining = self._last_answer_at + interval - time.monotonic()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
             self._changed.clear()
             if not self._text and self._finished:
                 return
-            source = self._boundary_text()
+            revision = self._revision
+            if self.research:
+                source = research_preview(self._text)
+            elif self._finished:
+                source = self._text
+            else:
+                source = preview_boundary(self._text)
+                if source != self._text:
+                    # Flush a paused word even when there is no next token to wake the draft.
+                    try:
+                        await asyncio.wait_for(self._changed.wait(), 0.06)
+                        source = preview_boundary(self._text)
+                    except asyncio.TimeoutError:
+                        source = self._text
+                    if revision != self._revision:
+                        continue
             if not source:
                 if self._finished:
                     return
@@ -1185,6 +1272,8 @@ class RichMessageDraft:
                     self.bot,
                 )
                 rich_message = rich_message_payload(verified_html)
+            if revision != self._revision:
+                continue
             if rich_message is not None and rich_message != self._last_preview:
                 await self._send(
                     rich_message,
@@ -1271,12 +1360,8 @@ async def reply_answer(
         sent = await bot.do_api_request("sendRichMessage", parameters)
         mid = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
         return [mid] if isinstance(mid, int) else []
-    except BadRequest as error:
-        reason = re.sub(r"[\r\n]+", " ", str(error))[:80]
-        logger.warning(
-            "Rich fallback (reason=telegram_rejected, detail=%s); sending plain text.",
-            reason or "bad_request",
-        )
+    except BadRequest:
+        logger.warning("Rich fallback (reason=telegram_rejected). Sending plain text.")
         return await reply_plain_answer(
             message,
             text,

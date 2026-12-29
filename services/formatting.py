@@ -1,5 +1,5 @@
 import re
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
@@ -40,7 +40,7 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<paren_math>\\\((?P<paren_math_text>[^)\n]+?)\\\))"
     r"|(?P<math>\$(?P<math_text>(?!\s)(?:[^$\n]*[=^_{}\\+\-*/<>][^$\n]*|[^\s$\n]{1,3})(?<!\s))\$)"
     r"|(?P<plain_emphasis>"
-    r"(?<!\*)\*(?P<plain_star>[^*\n]+?)\*(?!\*)"
+    r"(?<![\w*])\*(?!\s)(?P<plain_star>[^*\n]+?)(?<!\s)\*(?![\w*])"
     r"|(?<!\w)_(?P<plain_under>[^_\n]+?)_(?!\w))"
 , re.IGNORECASE
 )
@@ -115,7 +115,7 @@ def clean_user_text(text):
     dashes = r"[\u2012\u2013\u2014\u2015\u2212]"
     text = re.sub(rf"\s+{dashes}(?=\s|$)", ",", text)
     text = re.sub(rf"\s+{dashes}\s+", ", ", text)
-    text = re.sub(rf"(?<=\w){dashes}(?=\w)", ", ", text)
+    text = re.sub(rf"(?<!\d)(?<=\w){dashes}(?=\w)", ", ", text)
     text = re.sub(r"(?<=\w\w)[ \t]+-[ \t]+(?=[^\W\d_])", ", ", text)
     text = re.sub(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)", ",", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
@@ -151,13 +151,17 @@ def _is_likely_math(expr):
     return True
 
 
+def _prose(text):
+    # A model can mix escaped HTML with Markdown. Decode once, then escape as text.
+    text = re.sub(r"&(?:amp|lt|gt|quot|apos|#39|#x27);", lambda m: unescape(m[0]), text)
+    return escape(clean_user_text(text))
+
+
 def _inline(text):
     output = []
     position = 0
     for match in _INLINE_PATTERN.finditer(text):
-        output.append(escape(clean_user_text(
-            text[position:match.start()]
-        )))
+        output.append(_prose(text[position:match.start()]))
         groups = match.groupdict()
 
         if groups["code"] is not None:
@@ -189,7 +193,12 @@ def _inline(text):
         elif groups["image"] is not None:
             label = groups["image_text"]
             url = groups["image_url"]
-            parsed = urlsplit(url)
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                output.append(escape(label))
+                position = match.end()
+                continue
             if parsed.scheme == "tg" and parsed.netloc == "emoji":
                 emoji_id = parse_qs(parsed.query).get("id", [""])[0]
                 if re.fullmatch(r"\d{1,24}", emoji_id):
@@ -242,12 +251,13 @@ def _inline(text):
 
         position = match.end()
 
-    output.append(escape(clean_user_text(text[position:])))
+    output.append(_prose(text[position:]))
     return "".join(output)
 
 
 def _table_cells(line):
-    escaped = line.strip().replace(r"\|", _PROTECTED_PLACEHOLDER)
+    escaped = re.sub(r"`[^`\n]+`|\\\|", lambda m: m[0].replace(r"\|", "|").replace("|", _PROTECTED_PLACEHOLDER),
+                     line.strip())
     if escaped.startswith("|"):
         escaped = escaped[1:]
     if escaped.endswith("|"):

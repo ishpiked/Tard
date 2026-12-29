@@ -1,7 +1,9 @@
 import asyncio
+import logging
 
 from telegram import Update
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT
@@ -9,8 +11,17 @@ from services.addressing import is_addressed
 from services.budget import BUDGET_EXCEEDED_MESSAGE, INPUT_TOO_LARGE_MESSAGE, InputBudgetExceeded
 from services.messaging import send_answer
 from services.control import count, count_input
-from services.model import generate_answer, log_generation_error
+from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, log_generation_error
 from services.user import user_message
+
+logger = logging.getLogger(__name__)
+
+
+async def _typing(bot, chat_id):
+    try:
+        await asyncio.wait_for(bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING), 1)
+    except (TelegramError, asyncio.TimeoutError) as error:
+        logger.debug("Welcome indicator skipped (%s).", type(error).__name__)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=False, _dedupe_claim=None):
@@ -83,10 +94,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
         try:
             count_input(context, update.message)
             _, message_context = await asyncio.gather(
-                context.bot.send_chat_action(
-                    chat_id=update.effective_chat.id,
-                    action=ChatAction.TYPING,
-                ),
+                _typing(context.bot, update.effective_chat.id),
                 user_message(
                     update,
                     context,
@@ -101,23 +109,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
                 {"role": "system", "content": SYSTEM_PROMPT},
                 message_context,
             ], context.application.bot_data["model_client"])
-            if not answer.strip():
-                await update.message.reply_text(
-                    "I could not generate a welcome message. Please try again."
-                )
-                return
-
-            await send_answer(update.message, answer, context.bot)
-            count(context, "text out")
         except InputBudgetExceeded:
             await update.message.reply_text(INPUT_TOO_LARGE_MESSAGE)
+            return
         except Exception as error:
             log_generation_error(error)
-            await update.message.reply_text("Something went wrong. Try again.")
+            answer = None
+        if not isinstance(answer, str) or not answer.strip() or answer == BUDGET_LIMIT_MESSAGE:
+            answer = "I'm here. I'm having trouble answering right now, so give me a moment and send your question."
+        try:
+            await send_answer(update.message, answer, context.bot)
+        except (TelegramError, asyncio.TimeoutError) as error:
+            # The greeting may already be visible. Never send a second message on timeout.
+            logger.warning("Welcome delivery unconfirmed (%s).", type(error).__name__)
+        else:
+            count(context, "text out")
     except BaseException:
         if own_claim is not None:
             own_claim.release()
+            own_claim = None
         raise
-    else:
+    finally:
         if own_claim is not None:
             own_claim.commit()

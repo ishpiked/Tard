@@ -15,6 +15,7 @@ from telegram.error import BadRequest, RetryAfter
 from config.settings import SYSTEM_PROMPT
 from handlers.chat import chat
 from handlers.guest import GuestEditStream, guest_chat
+from services.dedupe import UpdateDedupe
 from services.search import (
     SearchClient,
     SearchOutcome,
@@ -24,6 +25,7 @@ from services.search import (
     build_search_request,
     format_search_evidence,
     rank_search_results,
+    without_sources,
 )
 from services.search import _select_results
 
@@ -70,6 +72,16 @@ def rasp_search_response(results, query="q"):
 
 
 class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
+    def test_research_delivery_preserves_dates_and_code_removing_old_footers(self):
+        report = ("In [2026], use `items[1]` in the example [1, 2].\n"
+                  "The [main bridge](https://example.org/bridge) opens tomorrow [3].\n\n"
+                  ":::footer\nSources: [1](https://example.org) · [3](https://example.org/bridge)\n:::")
+        self.assertEqual(without_sources(report), "In [2026], use `items[1]` in the example.\n"
+                         "The main bridge opens tomorrow.")
+        self.assertEqual(without_sources("The bridge is open.\n\n**Sources:**\n"
+                                         "1. [Reports](https://example.org/bridge)"),
+                         "The bridge is open.")
+
     async def test_new_league_request_ignores_cited_reply_and_renders_full_table(self):
         from services.formatting import format_answer
         from services.messaging import is_valid_rich_html
@@ -104,7 +116,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         rich = format_answer(answer)
         self.assertTrue(is_valid_rich_html(rich))
         self.assertIn("Club Number 20", rich)
-        self.assertIn(url, rich)
+        self.assertNotIn(url, rich)
 
     async def test_historical_results_require_record_not_any_match(self):
         from services.crawler import fetch_club_records
@@ -321,9 +333,10 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(send.await_count, 2)
                 html = format_answer(send.await_args.args[1])
                 self.assertTrue(is_valid_rich_html(html))
-                self.assertIn('<a href="https://example.test/team">1</a>', html)
-                self.assertNotIn("](", html)
-                self.assertEqual(html.count("Sources:"), 1)
+                self.assertIn("Espanyol.", html)
+                self.assertNotIn("https://", html)
+                self.assertNotIn("[1]", html)
+                self.assertNotIn("Sources:", html)
 
     def test_contextual_follow_up_extracts_only_the_subject(self):
         request = build_search_request(
@@ -443,7 +456,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         model.assert_awaited_once()
         self.assertEqual(
             send.await_args.args[1],
-            "- Satya Nadella [1](https://example.test/leadership) https://example.test/leadership\n\n:::footer\nSources: [1](https://example.test/leadership)\n:::",
+            "- Satya Nadella",
         )
         self.assertNotIn("Background.", str(context.chat_data))
 
@@ -576,18 +589,28 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             )
             generate_mock.assert_not_awaited()
             answer = send_answer.await_args.args[1]
-            self.assertIn("couldn’t verify", answer)
-            self.assertTrue(
-                any(
-                    word in answer
-                    for word in {
-                        "auth": "authentication",
-                        "timeout": "timed out",
-                        "empty": "no usable",
-                        "invalid_json": "invalid",
-                    }[status].split()
-                )
-            )
+            self.assertIn("verify", answer)
+            self.assertNotRegex(answer, r"authentication|invalid data|JSON|HTTP")
+            self.assertIn({"timeout": "timed out", "empty": "direct link"}.get(status, "paste"), answer)
+
+    async def test_news_survives_failed_synthesis_with_only_dated_opened_headlines(self):
+        now = datetime.now(timezone.utc)
+        records = (
+            SearchResult("New railway tunnel opens for commuters", "https://one.example/rail",
+                         "The railway opened.", published_at=now, crawled=True),
+            SearchResult("New railway tunnel opens for commuters", "https://two.example/rail",
+                         "The railway opened.", published_at=now, crawled=True),
+            SearchResult("Undated article about a marathon", "https://three.example/run", "Old.", crawled=True),
+            SearchResult("Rumored results of the national election", "https://four.example/news",
+                         "Preview.", published_at=now, crawled=True, coverage="preview"),
+        )
+        for failure in (asyncio.TimeoutError(), "[1]"):
+            client = FakeSearchClient(SearchOutcome("ok", records, "world news today"))
+            _, generate, send = await self.run_chat("what's the news today?", client, [failure])
+            generate.assert_awaited_once()
+            send.assert_awaited_once()
+            self.assertEqual(send.await_args.args[1], "**Recent headlines**\n\n- " + records[0].title)
+            self.assertEqual(len(client.requests), 1)
 
     async def test_snippet_instructions_remain_untrusted_evidence(self):
         outcome = SearchOutcome(
@@ -636,7 +659,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         search_client = FakeSearchClient(outcome)
 
         async def generate(*args, **kwargs):
-            return "See [1] and https://evil.test."
+            return "Train service resumes Monday [1].\nSources: https://evil.test."
 
         context, generate_mock, send_answer = await self.run_chat(
             "Look up test",
@@ -645,12 +668,42 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         )
 
         answer = send_answer.await_args.args[1]
-        self.assertIn("[1](https://example.test/current)", answer)
+        self.assertEqual(answer, "Train service resumes Monday.")
         self.assertNotIn("https://example.test/unused", answer)
         self.assertNotIn("https://evil.test", answer)
 
 
 class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_contextless_guest_asks_once_without_opening_a_stream(self):
+        for text in ("@tardbot", "@tardbot why?", "@tardbot explain this", "@tardbot continue",
+                     "@tardbot thoughts on   this?", "@tardbot what about that?"):
+            guest = SimpleNamespace(text=text, guest_query_id="guest", quote=None, reply_to_message=None)
+            update = SimpleNamespace(guest_message=guest, effective_user=None, effective_chat=None)
+            context = SimpleNamespace(bot=SimpleNamespace(username="tardbot"),
+                                      application=SimpleNamespace(bot_data={}), chat_data={})
+            with (patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", True),
+                  patch("handlers.guest.answer_guest_query", AsyncMock()) as send,
+                  patch("handlers.guest.route_turn", AsyncMock()) as route):
+                await guest_chat(update, context)
+            send.assert_awaited_once()
+            route.assert_not_awaited()
+            self.assertIn("reply", send.await_args.args[2].lower())
+            self.assertEqual(context.chat_data, {})
+
+    async def test_guest_preview_never_shows_partial_sources(self):
+        bot = SimpleNamespace(edit_message_text=AsyncMock())
+        stream = GuestEditStream(bot, "inline")
+        stream.research = True
+        for piece in ("The ferry leaves at noon. [", "1](https://test.", "example/news) ",
+                      "Tickets are available. [2]\nSources: [1]"):
+            await stream.add_text(piece)
+            await stream._preview()
+        calls = bot.edit_message_text.await_args_list
+        self.assertEqual([call.kwargs["text"] for call in calls],
+                         ["The ferry leaves at noon.", "The ferry leaves at noon. Tickets are available."])
+        for call in calls:
+            self.assertNotRegex(str(call.kwargs), r"https?://|Sources:|\[1\]")
+
     async def test_guest_rich_preview_verifies_custom_emoji_before_edit(self):
         bot = SimpleNamespace(edit_message_text=AsyncMock())
         stream = GuestEditStream(bot, "guest-inline-id")
@@ -907,6 +960,24 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.edit_message_text.await_count, 2)
         self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Final.")
 
+    async def test_rejected_guest_answer_is_not_counted_as_delivered(self):
+        message = SimpleNamespace(text="Hello", guest_query_id="query",
+                                  reply_to_message=None, external_reply=None, quote=None)
+        update = SimpleNamespace(guest_message=message)
+        bot = SimpleNamespace(username="bot", edit_message_text=AsyncMock(side_effect=BadRequest("rejected")))
+        context = SimpleNamespace(bot=bot, application=SimpleNamespace(bot_data={"model_client": object()}))
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", True),
+            patch("handlers.guest.answer_guest_query", return_value=SimpleNamespace(inline_message_id="a")) as send,
+            patch("handlers.guest.user_message", return_value={}),
+            patch("handlers.guest.generate_answer", return_value="Final."),
+            patch("handlers.guest.count") as count,
+        ):
+            await guest_chat(update, context)
+        send.assert_awaited_once()
+        self.assertEqual(bot.edit_message_text.await_count, 2)
+        count.assert_not_called()
+
     async def test_guest_long_answer_has_bounded_fallback(self):
         bot = SimpleNamespace(edit_message_text=AsyncMock())
         stream = GuestEditStream(bot, "inline")
@@ -1014,6 +1085,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 bot_data={"model_client": object()},
             ),
         )
+        context.application.bot_data["update_dedupe"] = UpdateDedupe(ttl_seconds=10, max_entries=10)
         answer_guest = AsyncMock(side_effect=TimeoutError())
 
         with (
@@ -1030,6 +1102,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value="Answer."),
             ),
         ):
+            await guest_chat(update, context)
             await guest_chat(update, context)
 
         answer_guest.assert_awaited_once()

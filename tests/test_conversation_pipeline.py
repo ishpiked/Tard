@@ -409,6 +409,18 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Option | Cost", plain_text(comparison))
         self.assertEqual(steps, "<ol><li>First</li><li>Second</li></ol>")
 
+    def test_mixed_markup_and_plain_fallback_preserve_meaning(self):
+        self.assertEqual(plain_text(format_answer("<p>Fish &amp; chips. 3 &lt; 5.</p>")), "Fish & chips. 3 < 5.")
+        self.assertEqual(plain_text(format_answer("2 * 4 * 8 = 64")), "2 * 4 * 8 = 64")
+        self.assertEqual(plain_text(format_answer("Pages 2–4")), "Pages 2–4")
+        self.assertEqual(plain_text(format_answer("![Missing](https://[)")), "Missing")
+        self.assertEqual(plain_text(format_answer("3. First\n4. Next")), "3. First\n4. Next")
+        self.assertEqual(plain_text(format_answer("- First\n- Next")), "• First\n• Next")
+        table = format_answer("| Input | Output |\n| --- | --- |\n| `a|b` | Yes |")
+        self.assertTrue(is_valid_rich_html(table))
+        self.assertIn("<table>", table)
+        self.assertIn("<code>a|b</code>", table)
+
     def test_partial_structured_content_keeps_rich_formatting(self):
         code = _preview_rich_message("Intro\n\n```python\nprint('<tag>')")
         table = _preview_rich_message(
@@ -467,6 +479,16 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("<p>Keep this paragraph.</p>", recovered)
         self.assertIn("<p>unfinished</p>", recovered)
         self.assertIn("<h2>Keep this heading</h2>", recovered)
+
+    def test_long_paragraphs_keep_their_text_and_trailing_entity(self):
+        from services.messaging import MAX_RICH_MESSAGE_LENGTH, _split_rich_answer
+
+        for body in ("x" * 70000, "x" * MAX_RICH_MESSAGE_LENGTH + "&amp;", "&amp;" * 40000):
+            source = "<p>" + body + "</p>"
+            self.assertFalse(is_valid_rich_html(source))
+            chunks = _split_rich_answer(recover_rich_blocks(source))
+            self.assertTrue(all(is_valid_rich_html(chunk) for chunk in chunks))
+            self.assertEqual("".join(plain_text(chunk) for chunk in chunks), plain_text(source))
 
     def test_malformed_table_degrades_to_bullets_without_guessing(self):
         source = format_answer(
@@ -2695,6 +2717,35 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             message.reply_options[0]["reply_parameters"].message_id,
             message.message_id,
         )
+
+    async def test_paused_draft_flushes_first_word_then_research_without_sources(self):
+        sent = asyncio.Queue()
+        async def send(method, params):
+            await sent.put(params["rich_message"]["html"])
+        draft = RichMessageDraft(FakeMessage("hi"), SimpleNamespace(do_api_request=send), time.perf_counter())
+        draft.UPDATE_INTERVAL_SECONDS = 0.01
+        await draft.add_text("Hello")
+        task = asyncio.create_task(draft.run())
+        try:
+            self.assertEqual(await asyncio.wait_for(sent.get(), 1), "<p>Hello</p>")
+            await draft.reset()
+            draft.research = True
+            await draft.add_text("Confirmed. [1](https://exam")
+            self.assertEqual(await asyncio.wait_for(sent.get(), 1), "<p>Confirmed.</p>")
+        finally:
+            await draft.finish()
+            await asyncio.wait_for(task, 1)
+
+    async def test_long_code_keeps_rich_blocks_and_every_character(self):
+        from html import unescape
+        code = ("result = a < b and b > c\n" * 1500).strip()
+        await send_answer(FakeMessage("code"), "~~~python\n" + code + "\n~~~", self.bot)
+        chunks = [json.loads(call["parameters"]["rich_message"])["html"] for call in self.request.calls
+                  if call["url"].endswith("/sendRichMessage")]
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(is_valid_rich_html(block) for block in chunks))
+        self.assertEqual("".join(unescape(block.removeprefix('<pre><code class="language-python">')
+                                           .removesuffix("</code></pre>")) for block in chunks), code)
 
     async def test_long_answer_splits_at_complete_block_boundaries(self):
         message = FakeMessage("large response")

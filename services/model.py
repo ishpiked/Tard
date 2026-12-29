@@ -1,4 +1,5 @@
 ﻿import asyncio
+import json
 import logging
 import math
 import os
@@ -30,6 +31,7 @@ from config.settings import (
     REQUEST_DEADLINE_SECONDS,
     STEP5_MODEL,
     SYSTEM_PROMPT,
+    VOICE_PROMPT,
     TEMPERATURE,
     TOP_P,
     VIDEO_MODEL,
@@ -50,16 +52,13 @@ _IMAGE_REJECTIONS = {400, 413, 415, 422}
 
 # Check verbatim prompt echoes before forwarding any matching span to Telegram.
 _ECHO_SIZE = 48
-_PROMPT_LOWER = SYSTEM_PROMPT.lower()
+_PROMPT_LOWER = (SYSTEM_PROMPT + "\n" + VOICE_PROMPT).lower()
 _PROMPT_SPANS = frozenset(
-    SYSTEM_PROMPT[i:i + _ECHO_SIZE].lower()
-    for i in range(len(SYSTEM_PROMPT) - _ECHO_SIZE + 1)
+    _PROMPT_LOWER[i:i + _ECHO_SIZE]
+    for i in range(len(_PROMPT_LOWER) - _ECHO_SIZE + 1)
 )
 
-BUDGET_LIMIT_MESSAGE = (
-    "I couldn't finish that response within the current limits. "
-    "Please try a shorter or more specific request."
-)
+BUDGET_LIMIT_MESSAGE = "I ran out of room to finish that answer. Which part should I tackle first?"
 
 
 _TOOL_TAGS = (
@@ -383,6 +382,16 @@ def _request_settings(model, provider, *, max_tokens=None):
     return settings
 
 
+def _complete_tool_call(call):
+    function = call["function"]
+    if not call["id"].strip() or not function["name"].strip():
+        return False
+    try:
+        return isinstance(json.loads(function["arguments"]), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 async def _stream_completion(
     messages,
     client,
@@ -393,6 +402,7 @@ async def _stream_completion(
     budget=None,
     usage=None,
     mode="chat",
+    on_text_reset=None,
 ):
     if budget is None:
         budget = GenerationBudget()
@@ -416,6 +426,12 @@ async def _stream_completion(
             last_error = error
             continue
         answer, tool_calls, _ = result
+        if tool_calls and not all(_complete_tool_call(call) for call in tool_calls):
+            # No tool has run yet. Discard any draft before requesting a complete turn.
+            if answer and on_text_reset is not None:
+                await on_text_reset()
+            last_error = EmptyStreamError("Incomplete tool response.")
+            continue
         # A lookup already ran. Retry synthesis only, under the same time and token budgets.
         if (attempt == 0 and not tool_calls and budget.can_attempt()
                 and not any(t["function"]["name"] == "search_web" for t in tools or ())
@@ -430,7 +446,9 @@ async def _stream_completion(
             if check_input_budget(messages)[0]:
                 tools = None
                 continue
-        if answer.strip() or tool_calls:
+        # Preserve pseudo search tags for the screened recovery path. Hidden
+        # reasoning alone is an empty response, even if the raw stream was long.
+        if tool_calls or strip_leaked_tool_calls(answer) or has_leaked_search_tool_call(answer):
             return result
         last_error = EmptyStreamError("Chat API stream completed without content.")
     if isinstance(last_error, Exception):
@@ -478,7 +496,7 @@ async def _stream_once(
     # Chat and Guest Mode append per-request presentation guidance.
     guard = any(
         m.get("role") == "system" and isinstance(m.get("content"), str)
-        and m["content"].startswith(SYSTEM_PROMPT)
+        and m["content"].startswith((SYSTEM_PROMPT, VOICE_PROMPT))
         for m in messages
     )
     pending = ""
@@ -768,6 +786,7 @@ async def _run_attempts(
                     budget,
                     usage=client.usage if isinstance(client, ModelClients) else None,
                     mode=mode,
+                    on_text_reset=on_text_reset,
                 )
 
             if isinstance(client, ModelClients):
@@ -1012,11 +1031,6 @@ async def generate_answer(
             return "I could only check still frames from the video.\n\n" + cleaned
         return cleaned
 
-    for call in tool_calls:
-        function = call["function"]
-        if not call["id"] or not function["name"] or not function["arguments"]:
-            raise ValueError("Model returned an incomplete function call.")
-
     if not budget.can_attempt():
         logger.info("Generation budget exhausted before tool follow-up.")
         return BUDGET_LIMIT_MESSAGE
@@ -1103,6 +1117,19 @@ async def generate_answer(
         logger.warning("Follow-up model call emitted only a pseudo search_web tag.")
         return "I couldn't finish pulling a readable answer from the lookup. Try asking more specifically."
     return cleaned_followup
+
+
+def generation_failure(error=None):
+    """Return a safe recovery step without exposing provider errors or the prompt."""
+    if isinstance(error, (asyncio.TimeoutError, openai.APITimeoutError)):
+        return "I ran out of time before I could finish. Try sending the question again."
+    if isinstance(error, ProviderUnavailable) or getattr(error, "status_code", None) == 429:
+        return "I'm at capacity right now. Give me a minute and try again."
+    if error is None or isinstance(error, EmptyStreamError):
+        return "I didn’t get a complete answer. Can you send that once more?"
+    if isinstance(error, openai.APIConnectionError):
+        return "I lost the connection while answering. Try again in a moment."
+    return "I couldn’t finish that reply. Please send the question again."
 
 
 def log_generation_error(error):

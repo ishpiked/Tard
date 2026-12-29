@@ -14,6 +14,7 @@ import av
 import httpx
 import openai
 from PIL import Image
+from telegram.constants import ChatAction
 from telegram.error import TimedOut
 
 from handlers.chat import chat
@@ -29,7 +30,7 @@ from services.routing import Decision, decide
 from services.songs import SongError, Songs, song_request
 from services.search import SearchClient, SearchOutcome, SearchResult, resolve_search_citations
 from services.speech import (ORPHEUS, WHISPER, _chunks, reading_request, recording_turn, speak,
-                             spoken_answer, voice_request, voice_sources)
+                             spoken_answer, voice_request)
 
 
 def _wav():
@@ -326,7 +327,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 search.assert_not_awaited()
             else:
                 self.assertEqual(search.await_args.args[0].query, "world news today")
-                self.assertIn("example.org/news", send.await_args.args[1])
+                self.assertEqual(send.await_args.args[1], "A festival began.")
             self.assertNotIn("trending", str(context.chat_data))
 
     async def test_router_rejects_manufactured_words_and_falls_back_on_failure(self):
@@ -362,7 +363,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             with patch("handlers.chat.send_answer", AsyncMock()) as send:
                 await chat(update, context)
                 send.assert_not_awaited()
-            context.bot.send_chat_action.assert_awaited_once()
+            actions = [call.kwargs["action"] for call in context.bot.send_chat_action.await_args_list]
+            expected = [ChatAction.TYPING] if message is voice else [ChatAction.TYPING, ChatAction.RECORD_VOICE]
+            self.assertEqual(actions, expected)
         self.assertEqual([r.url.host for r in self.calls], ["groq.test"] * 4)
         voice.reply_text.assert_awaited_once()
         voice.reply_voice.assert_not_awaited()
@@ -432,9 +435,10 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(voice_request("Good morning")[1])
         with patch("services.speech.VOICE_REPLY_MODE", "explicit"):
             self.assertFalse(voice_request("What's new?", incoming_voice=True)[1])
-        for answer in ("", "OK", "I couldn't verify that.", "1. First\n2. Second",
-                       "| A | B |", "https://site.example", "Hello! " * 100):
+        for answer in ("", "OK", "I couldn't verify that.", "| A | B |", "https://site.example"):
             self.assertFalse(spoken_answer("reply in voice", answer), answer)
+        self.assertEqual(spoken_answer("reply in voice", "1. First\n2. Second"), "First. Second.")
+        self.assertEqual(spoken_answer("reply in voice", "Hello! " * 250), ("Hello! " * 250).strip())
         self.assertFalse(spoken_answer("give me code", "An example."))
         self.assertFalse(spoken_answer("reply in voice", "Sorry about that", failed=True))
         self.assertEqual(spoken_answer("whisper", "**Good morning.**"), "[whisper] Good morning.")
@@ -462,14 +466,12 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(voice_request("Don't read the latest news aloud")[1])
         self.assertFalse(voice_request("Read the latest news and write a summary")[1])
 
-    def test_short_cited_roundup_keeps_links_in_caption_and_reads_the_stories(self):
+    def test_old_cited_roundup_reads_only_the_stories(self):
         results = tuple(SearchResult(title, f"https://site{i}.example/report", title, source="bbc_rss")
                         for i, title in enumerate(("Harbor bridge reopens", "Rail fares fall"), 1))
         outcome = SearchOutcome("ok", results, "top two headlines")
         answer = resolve_search_citations("- **Harbor bridge reopens** [1]\n- Rail fares fall. [2]", outcome)
-        body, caption = voice_sources(answer, outcome)
-        self.assertEqual(spoken_answer(outcome.query, body), "Harbor bridge reopens. Rail fares fall.")
-        self.assertEqual(caption, "[1] https://site1.example/report\n[2] https://site2.example/report")
+        self.assertEqual(spoken_answer(outcome.query, answer), "Harbor bridge reopens. Rail fares fall.")
 
     async def test_read_out_loud_gets_current_headline_before_synthesis(self):
         headline = "New rail tunnel opens to passengers this morning"
@@ -510,12 +512,12 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         message.reply_voice.assert_awaited_once()
         payload = message.reply_voice.await_args.kwargs
         self.assertIn(b"OpusHead", payload["voice"])
-        self.assertEqual(payload["caption"], "[1] " + url)
+        self.assertNotIn("caption", payload)
         message.reply_text.assert_not_awaited()
         model.assert_not_awaited()
         send.assert_not_awaited()
 
-    async def test_unavailable_voice_returns_a_sourced_headline_and_no_search_returns_no_audio(self):
+    async def test_unavailable_voice_returns_headline_without_links_and_no_search_returns_no_audio(self):
         headline = "New rail tunnel opens to passengers this morning"
         url = "https://paper.example/transit"
         clients = self.clients(lambda r: httpx.Response(503), "munito", backup=False)
@@ -537,7 +539,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("the top headline of today", answer)
             self.assertIn(headline if status == "ok" else "verify", answer)
             if status == "ok":
-                self.assertIn(url, answer)
+                self.assertNotIn(url, answer)
                 self.assertIn("couldn't send that as audio", answer)
             else:
                 self.assertNotIn("send that as audio", answer)
@@ -590,7 +592,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             await chat(update, context)
         search.assert_awaited_once()
         message.reply_voice.assert_awaited_once()
-        self.assertEqual(message.reply_voice.await_args.kwargs["caption"], "[1] https://ferry.example/times")
+        self.assertNotIn("caption", message.reply_voice.await_args.kwargs)
         send.assert_not_called()
 
     async def test_missing_groq_does_not_silently_claim_voice_delivery(self):
@@ -810,8 +812,112 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(data["input"]), 200)
         self.assertIn("[cheerful]", json.loads(self.calls[0].content)["input"])
 
+    async def test_reading_obeys_a_short_provider_cooldown(self):
+        def handle(request):
+            if len(self.calls) == 1:
+                return httpx.Response(429, headers={"retry-after": "0.01"}, json={})
+            return httpx.Response(200, content=_wav())
+        clients = self.clients(handle, "groq", backup=False)
+        self.assertIn(b"OpusHead", await speak(clients, "Try this line again."))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0].content, self.calls[1].content)
+
+    async def test_early_timer_wakeup_does_not_waste_the_voice_retry(self):
+        from services.speech import _clip
+
+        error = openai.RateLimitError("busy", body={}, response=httpx.Response(
+            429, headers={"Retry-After": "1"}, request=httpx.Request("POST", "https://groq.test"),
+        ))
+        clients = NS(request=AsyncMock(side_effect=[error, b"audio"]))
+        with (patch("services.speech.time") as clock, patch("services.speech.asyncio") as timers):
+            clock.monotonic.side_effect = [10, 10, 10.75, 11]
+            timers.sleep = AsyncMock()
+            self.assertEqual(await _clip(clients, "Hello"), b"audio")
+        self.assertEqual([call.args[0] for call in timers.sleep.await_args_list], [1, 0.25])
+        self.assertEqual(clients.request.await_count, 2)
+
     def test_exact_speech_limit_does_not_emit_empty_chunk(self):
         self.assertEqual(list(_chunks("x" * 200)), ["x" * 200])
+
+    def test_speech_splits_on_sentences_and_handles_long_tokens(self):
+        lead = "The tunnel is open again. " * 5
+        chunks = list(_chunks(lead + "The " + "next " * 22 + "train is on its way."))
+        self.assertEqual(chunks[0], lead.strip())
+        self.assertEqual(list(_chunks("x" * 401)), ["x" * 200, "x" * 200, "x"])
+        self.assertTrue(list(_chunks("z" * 190 + " [whisper] a quiet word"))[1].startswith("[whisper] a"))
+
+    async def test_long_replied_reading_uses_the_entire_rich_message_in_order(self):
+        lines = [f"Story {n} starts at the harbor and ends with the last ferry home." for n in range(140)]
+        parent = _message(api_kwargs={"rich_message": {"blocks": [
+            {"type": "paragraph", "text": [
+                {"type": "plain", "text": line[:-1]},
+                {"type": "url", "url": "https://example.org/report", "text": "1"},
+                {"type": "plain", "text": "."},
+            ]} for line in lines
+        ]}})
+        message = _message(text="read it out loud", reply_to_message=parent)
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        clients.usage = Control(None, 99, 7, RequestBudgets())
+        update, context = self.conversation(message, clients)
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.generate_answer", AsyncMock()) as generate):
+            await chat(update, context)
+        generate.assert_not_awaited()
+        chunks = [json.loads(r.content)["input"] for r in self.calls]
+        self.assertEqual(" ".join(chunks), " ".join(lines))
+        self.assertTrue(all(0 < len(chunk) <= 200 for chunk in chunks))
+        self.assertGreater(message.reply_voice.await_count, 1)
+        samples = 0
+        for call in message.reply_voice.await_args_list:
+            self.assertNotIn("caption", call.kwargs)
+            with av.open(io.BytesIO(call.kwargs["voice"])) as audio:
+                samples += sum(frame.samples for frame in audio.decode(audio=0))
+        self.assertEqual(samples, len(chunks) * 4800)
+        self.assertEqual(clients.usage.totals["voice notes"], message.reply_voice.await_count)
+        self.assertEqual(clients.usage.usage["groq", ORPHEUS, "speech"][0], len(chunks))
+        message.reply_text.assert_not_awaited()
+        message.reply_document.assert_not_awaited()
+
+    async def test_spoken_news_has_its_own_prompt_and_no_links_or_length_veto(self):
+        story = "The ferry service is back, and the first crossing since the storm left at dawn."
+        report = "\n".join(f"**Update {n}**\n{story} [1]" for n in range(18))
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        message = _message(text="read out loud news of today")
+        update, context = self.conversation(message, clients)
+        search = context.application.bot_data["search_client"].search
+        search.return_value = SearchOutcome("ok", (
+            SearchResult("Ferry news", "https://ferry.example/item", story, crawled=True,
+                         published_at=datetime.now(timezone.utc)),
+        ), "world news today")
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.generate_answer", AsyncMock(return_value=report)) as model,
+              patch("handlers.chat.send_answer", AsyncMock()) as send):
+            await chat(update, context)
+        search.assert_awaited_once()
+        messages = model.await_args.args[0]
+        self.assertIn("Voice note for one listener", messages[0]["content"])
+        self.assertNotIn("Telegram rich formatting", messages[0]["content"])
+        self.assertIn("Write for listening", messages[-1]["content"])
+        self.assertNotIn("bullet headlines", messages[-1]["content"])
+        message.reply_voice.assert_awaited_once()
+        self.assertNotIn("caption", message.reply_voice.await_args.kwargs)
+        send.assert_not_awaited()
+        self.assertGreater(len(self.calls), 8)
+        read = " ".join(json.loads(req.content)["input"] for req in self.calls)
+        self.assertEqual(read, " ".join(f"Update {n}. {story}" for n in range(18)))
+
+    async def test_long_script_partial_delivery_only_returns_the_remaining_text(self):
+        script = " ".join(f"Line {n} stays intact." for n in range(320))
+        message = _message(text="say this: " + script)
+        message.reply_voice.side_effect = [NS(message_id=42), TimedOut()]
+        update, context = self.conversation(message, NS(groq=object()))
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("services.speech.speak", AsyncMock(return_value=b"voice")) as synth):
+            await chat(update, context)
+        self.assertEqual(message.reply_voice.await_count, 2)
+        first = synth.await_args_list[0].args[1]
+        rest = message.reply_text.await_args.args[0].split("\n\n", 1)[1]
+        self.assertEqual(first + " " + rest, script)
 
     async def test_natural_group_request_forwards_one_opus_note(self):
         clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq")

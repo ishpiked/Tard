@@ -27,12 +27,14 @@ from services.conversation import (
     latest_request_text,
     message_text,
     reply_context,
+    strip_bot_triggers,
 )
 from services.images import ImageUnavailable, request_image
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
     _preview_rich_message,
     preview_boundary,
+    research_preview,
     retry_seconds,
     is_valid_rich_html,
     plain_text,
@@ -43,13 +45,13 @@ from services.messaging import (
     verify_custom_emoji,
 )
 from services.formatting import clean_user_text, format_answer
-from services.model import generate_answer, log_generation_error
+from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, generation_failure, log_generation_error
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.media import MediaError, attachment, media_slot, route_turn
 from services.control import count, count_input
-from services.search import WEB_SEARCH_TOOL, WebLookup
+from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.slang import add_slang_hint
 from services.user import user_message
 from services.youtube import subtitle_file, video_lookup
@@ -70,7 +72,7 @@ async def _prepare_guest_answer(text, bot):
         html = recover_rich_blocks(html)
     fallback = _bounded_plain(plain_text(html))
     if not fallback:
-        fallback = "I could not format a readable response. Please try again."
+        fallback = generation_failure()
     return html, fallback, is_valid_rich_html(html)
 
 
@@ -82,6 +84,43 @@ def guest_request_text(message):
     )
     # A bare mention identifies a reply subject, never a command from its author.
     return text
+
+
+_MISSING_SUBJECT = re.compile(
+    r"(?:this|that|it|why|how so|thoughts|what do you think|what happened|"
+    r"(?:what about|thoughts on|what do you think (?:of|about)) (?:this|that|it)|"
+    r"(?:is|was) (?:this|that|it) (?:true|real|right|correct)|"
+    r"what(?:'s| is) (?:this|that|it)|what does (?:this|that|it) mean|"
+    r"(?:explain|translate|summari[sz]e|check|rewrite|fix|clarify|answer|read)"
+    r"(?: (?:this|that|it|the above))?|(?:try )?again|continue|go on|more|"
+    r"what (?:did|does) (?:he|she|they) (?:say|mean))", re.I,
+)
+
+
+def _guest_clarification(message, text, username):
+    """Handle missing referents before opening a stream or involving any external service."""
+    body = " ".join(strip_bot_triggers(text, username).split()).strip(" !?.,:…").replace("’", "'")
+    if body and not _MISSING_SUBJECT.fullmatch(body):
+        return ""
+    parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
+    if request_image(message) or attachment(message) or attachment(parent) or subtitle_file(message):
+        return ""
+    fields = reply_context(message)
+    if fields.get("selected_quote") or fields.get("parent_message"):
+        return ""
+    if parent:
+        return "I can't see the original message. Can you quote the part you mean?"
+    if body:
+        return "Which message do you mean? Reply to it and tag me so I can see it."
+    return "What do you want me to look at? Send a question or tag me in a reply."
+
+
+def _allowed(update, context):
+    budgets = context.application.bot_data.get("request_budgets")
+    return budgets is None or budgets.allow(
+        user_id=getattr(update.effective_user, "id", None),
+        chat_id=getattr(update.effective_chat, "id", None),
+    )
 
 
 async def answer_guest_query(
@@ -184,6 +223,7 @@ class GuestEditStream:
         self.bot = bot
         self.inline_message_id = inline_message_id
         self._text = ""
+        self.research = False
         # The initial guest answer already displays Thinking...
         self._status = "Thinking..."
         self._frame = 0
@@ -213,6 +253,7 @@ class GuestEditStream:
 
     async def reset(self):
         self._text = ""
+        self.research = False
         self._status = "Thinking"
         self._frame = 3
         self._changed.set()
@@ -252,17 +293,17 @@ class GuestEditStream:
         remaining = self._retry_at - time.monotonic()
         if remaining > 30:
             logger.error("Guest final blocked by prolonged rate limit.")
-            return
+            return False
         if remaining > 0:
             await asyncio.sleep(remaining)
-        await self._edit_final()
+        return await self._edit_final()
 
     async def _preview(self):
         if self._text:
             if len(self._text) > MAX_RICH_MESSAGE_LENGTH:
                 return
-            source = preview_boundary(self._text)
-            if source != self._text and not self._text.endswith(" "):
+            source = research_preview(self._text) if self.research else preview_boundary(self._text)
+            if not self.research and source != self._text and not self._text.endswith(" "):
                 # Flush the last word when generation pauses.
                 try:
                     await asyncio.wait_for(self._changed.wait(), 0.04)
@@ -309,7 +350,7 @@ class GuestEditStream:
             self._final_answer,
             self.bot,
         )
-        await self._edit(
+        return await self._edit(
             plain,
             rich_message_payload(html) if safe else None,
             final=True,
@@ -331,7 +372,7 @@ class GuestEditStream:
                     return
                 if retried or delay > 30:
                     logger.error("Guest final edit rate limited.")
-                    return
+                    return False
                 retried = True
                 await asyncio.sleep(delay)
                 continue
@@ -345,15 +386,11 @@ class GuestEditStream:
                             if self._finished:
                                 return
                         else:
-                            reason = re.sub(r"[\r\n]+", " ", str(error))[:80]
-                            logger.warning(
-                                "Guest rich final rejected (detail=%s); falling back to plain.",
-                                reason or "bad_request",
-                            )
+                            logger.warning("Guest rich final rejected. Retrying this edit as plain text.")
                         rich = None
                         continue
                     logger.warning("Guest plain edit rejected (final=%s).", final)
-                    return
+                    return False
             except (TelegramError, asyncio.TimeoutError) as error:
                 if final and not retried:
                     # Editing the same inline ID cannot create a duplicate answer.
@@ -362,8 +399,9 @@ class GuestEditStream:
                     continue
                 logger.warning("Guest edit failed (final=%s, reason=%s).",
                                final, type(error).__name__)
-                return
+                return False
             self._last_edit = (text, rich)
+        return True
 
 
 async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -398,21 +436,17 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not request_text.strip() and subtitle_file(guest_message):
             request_text = "Summarize the attached captions."
-        if not request_text.strip() and (request_image(guest_message) or attachment(guest_message)):
-            request_text = "(The latest message only mentions the bot.)"
-        if not request_text.strip() and not any(reply_context(guest_message).values()):
-            logger.warning("Guest update did not contain usable text.")
+        clarification = _guest_clarification(guest_message, request_text, getattr(context.bot, "username", None))
+        if clarification:
+            if _allowed(update, context):
+                count_input(context, guest_message)
+            else:
+                clarification = BUDGET_EXCEEDED_MESSAGE
             try:
-                await answer_guest_query(
-                    update,
-                    context,
-                    "I could not read a text message to answer.",
-                )
-            except Exception:
-                if claim is not None:
-                    claim.release()
-                    owned = False
-                return
+                await answer_guest_query(update, context, clarification, plain=True)
+                count(context, "text out")
+            except (TelegramError, asyncio.TimeoutError) as error:
+                logger.warning("Guest clarification unconfirmed (reason=%s).", type(error).__name__)
             return
 
         edit_stream = None
@@ -436,17 +470,15 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "Guest placeholder unconfirmed (reason=%s, cause=%s).",
                     type(error).__name__, type(error.__cause__).__name__,
                 )
-                if claim is not None:
-                    claim.release()
-                    owned = False
+                # Telegram may have accepted the answer. Retain the duplicate guard.
                 return
             else:
+                if claim is not None:
+                    claim.commit()
+                    owned = False
                 inline_id = getattr(sent_guest, "inline_message_id", None)
                 if not inline_id:
                     logger.error("Guest reply acknowledged without an editable ID.")
-                    if claim is not None:
-                        claim.release()
-                        owned = False
                     return
                 edit_stream = GuestEditStream(context.bot, inline_id)
                 edit_task = asyncio.create_task(edit_stream.run())
@@ -460,44 +492,24 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 async with media_slot(context, guest_message):
                     await _generate_guest(update, context, request_text, edit_stream, edit_task)
+            except (TelegramError, asyncio.TimeoutError) as error:
+                # Direct media and budget replies can also time out after acceptance.
+                logger.warning("Guest delivery unconfirmed (reason=%s).", type(error).__name__)
             finally:
                 await stop_edit_stream()
 
-        # Guest queries must be acknowledged before they wait in the per-user queue.
-        # Without an editable placeholder, answer the still-open query immediately.
+        # Once Telegram accepts the placeholder only edits to that message are safe.
         request_queue = context.application.bot_data.get("user_request_queue")
         user_id = getattr(getattr(update, "effective_user", None), "id", None)
         if request_queue is not None and user_id is not None:
             if edit_stream is not None:
-                async def _queued_generation():
-                    try:
-                        await run_generation()
-                    except BaseException:
-                        if claim is not None:
-                            claim.release()
-                        raise
-                    else:
-                        if claim is not None:
-                            claim.commit()
-
-                async def _cancel_generation():
-                    try:
-                        await stop_edit_stream()
-                    finally:
-                        if claim is not None:
-                            claim.release()
-
                 queued = await request_queue.submit(
                     user_id,
-                    _queued_generation,
-                    on_cancel=_cancel_generation,
+                    run_generation,
+                    on_cancel=stop_edit_stream,
                 )
                 if queued:
-                    owned = False
                     return
-                if claim is not None:
-                    claim.commit()
-                    owned = False
                 await edit_stream.finish(
                     "I'm busy right now. Please try again in a moment."
                 )
@@ -554,11 +566,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         else:
             await answer_guest_query(update, context, answer, plain=True)
         return
-    budgets = context.application.bot_data.get("request_budgets")
-    if budgets is not None and not budgets.allow(
-        user_id=getattr(update.effective_user, "id", None),
-        chat_id=getattr(update.effective_chat, "id", None),
-    ):
+    if not _allowed(update, context):
         if edit_stream is not None:
             await edit_stream.finish(BUDGET_EXCEEDED_MESSAGE)
             await edit_task
@@ -595,7 +603,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     if prepared and prepared.formatted:
         if edit_stream is not None:
             await edit_stream.finish(prepared.formatted)
-            await edit_task
+            if not await edit_task:
+                return
         else:
             await answer_guest_query(update, context, prepared.formatted)
         count(context, "text out")
@@ -604,11 +613,13 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         plain = _bounded_plain(prepared.direct)
         if edit_stream is not None:
             await edit_stream.finish("<pre>" + html.escape(plain) + "</pre>")
-            await edit_task
+            if not await edit_task:
+                return
         else:
             await answer_guest_query(update, context, plain, plain=True)
         count(context, "text out")
         return
+    lookup = None
     try:
         if prepared:
             request_text = intent_text = prepared.request
@@ -652,6 +663,9 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
 
             async def on_text_delta(text):
                 if edit_stream is not None and not getattr(lookup, "background_only", False):
+                    if not video and lookup.outcome is not None and lookup.outcome.status != "ok":
+                        return
+                    edit_stream.research = not video and lookup.outcome is not None
                     await edit_stream.add_text(text)
 
             async def on_text_reset():
@@ -676,21 +690,26 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 **options,
             )
             answer = lookup.resolve(answer)
+        if not video and lookup.outcome is not None:
+            answer = without_sources(answer)
     except InputBudgetExceeded:
         answer = INPUT_TOO_LARGE_MESSAGE
     except (ImageUnavailable, MediaError) as error:
         answer = str(error)
     except Exception as error:
         log_generation_error(error)
-        answer = "I could not generate a response. Please try again."
+        answer = lookup.recovered_briefing() if isinstance(lookup, WebLookup) else ""
+        answer = answer or generation_failure(error)
 
-    if not answer.strip():
-        answer = "I could not generate a response. Please try again."
+    if not isinstance(answer, str) or not answer.strip() or answer == BUDGET_LIMIT_MESSAGE:
+        recovered = lookup.recovered_briefing() if isinstance(lookup, WebLookup) else ""
+        answer = recovered or (BUDGET_LIMIT_MESSAGE if answer == BUDGET_LIMIT_MESSAGE else generation_failure())
 
     try:
         if edit_stream is not None:
             await edit_stream.finish(answer)
-            await edit_task
+            if not await edit_task:
+                return
         else:
             await answer_guest_query(update, context, answer)
         count(context, "text out")

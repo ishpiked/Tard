@@ -9,7 +9,7 @@ from handlers.start import start
 from handlers.reset import reset
 from handlers.memory import memory_command, ingest_group_message
 from handlers.guest import guest_chat
-from handlers.group import bot_added, member_status_changed, new_members
+from handlers.group import bot_added, new_members
 
 
 class UpdateDedupeTests(unittest.IsolatedAsyncioTestCase):
@@ -260,6 +260,22 @@ class HandlerDedupeTests(unittest.IsolatedAsyncioTestCase):
             await start(update, context)
         self.assertEqual(gen.await_count, 1)
 
+    async def test_failed_typing_does_not_block_start_or_retry_a_timed_out_delivery(self):
+        update = _chat_update(update_id=912, text="/start")
+        context = _context()
+        context.bot.send_chat_action.side_effect = asyncio.TimeoutError()
+        with (
+            patch("handlers.start.is_addressed", AsyncMock(return_value=True)),
+            patch("handlers.start.user_message", return_value={"role": "user", "content": "hello"}),
+            patch("handlers.start.generate_answer", return_value="Good to see you.") as gen,
+            patch("handlers.start.send_answer", side_effect=asyncio.TimeoutError()) as send,
+        ):
+            await start(update, context)
+            await start(update, context)
+        gen.assert_awaited_once()
+        send.assert_awaited_once_with(update.message, "Good to see you.", context.bot)
+        update.message.reply_text.assert_not_awaited()
+
     async def test_reset_duplicate_suppressed(self):
         update = _chat_update(update_id=901, text="/reset", chat_id=10)
         update.effective_chat = SimpleNamespace(id=10, type="private")
@@ -308,6 +324,20 @@ class HandlerDedupeTests(unittest.IsolatedAsyncioTestCase):
             await guest_chat(update, context)
             await guest_chat(update, context)
         self.assertEqual(gen.await_count, 1)
+        answer.assert_not_awaited()
+
+    async def test_guest_direct_timeout_keeps_the_duplicate_guard(self):
+        update = SimpleNamespace(update_id=701, guest_message=SimpleNamespace(
+            guest_query_id="gq2", text="hello", caption=None,
+        ))
+        context = _context()
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+            patch("handlers.guest._generate_guest", side_effect=asyncio.TimeoutError()) as gen,
+        ):
+            await guest_chat(update, context)
+            await guest_chat(update, context)
+        gen.assert_awaited_once()
 
     async def test_group_event_duplicate_suppressed(self):
         context = _context()
