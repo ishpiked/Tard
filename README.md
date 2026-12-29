@@ -676,40 +676,32 @@ up to 512 KB. An upload with no caption requests a summary in private chat.
 
 ## Rich formatting
 
-The assistant chooses formatting from the request and response structure.
-Short answers stay conversational. Procedures use numbered steps, independent
-points use bullets, comparisons use compact tables when useful, and longer
-answers can use headings and optional details. Code, quotations, equations,
-links, timestamps, and spoilers use their semantic formats.
+Tard keeps short answers conversational. It uses numbered steps for
+procedures, tables for comparisons and collapsible sections for extra detail.
+In private chats you can stop a reply while the draft is streaming.
 
-`services/rich.py` contains the versioned Telegram Bot API capability registry
-and request level formatting guidance. `services/formatting.py` converts the
-supported Rich Markdown subset and documented Rich HTML into Telegram Rich
-HTML. `services/messaging.py` validates output, verifies custom emoji when
-used, streams private chat drafts, and falls back to readable Telegram text.
-This is not a general Markdown parser or a browser HTML renderer.
+| Content | Rendering |
+| --- | --- |
+| Text | Headings, lists, checklists, quotations, spoilers and inline styles |
+| Code and math | Inline code, fenced blocks and equations |
+| Links and dates | Links, validated anchors and timestamps |
+| Tables | Up to 20 columns, with alignment and merged cells. Cells accept inline content only. |
+| Custom emoji | Tard checks IDs with `getCustomEmojiStickers` and uses alternative text for unavailable emoji. |
 
-| Capability | Telegram Bot API 10.5 | Tard implementation | Regression coverage | Live delivery | Limits |
-| --- | --- | --- | --- | --- | --- |
-| Rich HTML message | Supported | Validated HTML output | Yes | Not checked | One HTML representation is sent per message |
-| Rich Markdown | Supported | Common semantic syntax is rendered to HTML | Yes | Not checked | Not all Markdown extensions are parsed |
-| Structured blocks | Supported | Registered; incoming blocks are extracted, outgoing content uses validated HTML | Yes | Not checked | Tard does not serialize generated block trees |
-| Inline style, links and code | Supported | Bold, italic, underline, strike, mark, spoiler, code, links, subscript and superscript | Yes | Not checked | Unsupported tags and attributes are rejected |
-| Time, math and anchors | Supported | Time and math markup; anchors and references are checked | Yes | Not checked | Timestamps and reference targets must be valid |
-| Lists and quotations | Supported | Nested lists, ordered labels, checklists, quotes and expandable details | Yes | Not checked | Native rendering varies by Telegram client |
-| Tables | Supported | Alignment, merged cells and dimensions are validated | Yes | Not checked | Maximum 20 columns; inline cell content only |
-| Custom emoji | Supported | IDs checked with `getCustomEmojiStickers`; unknown IDs use alternative text | Yes | Not checked | Requires an eligible ID and API access |
-| Media and maps | Supported | Schema is validated; output is removed without an explicit trusted resolver allowlist | Yes | Not checked | No resolver or media download pipeline is configured |
-| Buttons | Supported | URL, copy text and disabled actions | Yes | Not checked | Callback, login, Web App and switch actions are unavailable |
-| Draft streaming and stop | Supported | Thinking status, rich previews and stop cancellation in private chats | Yes | Not checked | PTB 22.8 stop updates are read from retained `api_kwargs` |
-| HTML widgets | Separate API | Not implemented | Capability boundary covered | Not checked | Kept separate; production support is private chat only |
+[`services/formatting.py`](services/formatting.py) converts supported Markdown
+and Rich HTML to Telegram Rich HTML. [`services/messaging.py`](services/messaging.py)
+validates each reply against the [Bot API 10.5 limits](services/rich.py).
+Long replies split at block boundaries. Oversized paragraphs and code blocks
+can continue in a new message. If a block can't be repaired, Tard keeps its
+readable text and preserves the surrounding formatting.
 
-Rich output is bounded by Telegram's documented text, block, depth, media,
-table and button limits. Invalid blocks degrade to readable text, while valid
-blocks remain intact. Long answers split at complete block boundaries.
-`skip_entity_detection` is available through the transport payload helper but
-is not enabled by default, so Telegram can still recognize ordinary entities.
-No Telegram message has been sent for live visual verification.
+The renderer reads incoming structured blocks and sends HTML. It filters
+unapproved media and maps. The rich format supports URL, copy and disabled
+buttons. The owner panel uses a separate inline keyboard for callbacks.
+HTML widgets are unsupported.
+
+The regression suite checks outgoing payloads. Appearance on live Telegram
+clients remains unverified.
 
 ## Model and request behavior
 
@@ -785,10 +777,17 @@ Run the isolated regression suite with bytecode generation disabled:
 python -B -m unittest discover -s tests -v
 ```
 
-The optional live probe reads public pages without messaging Telegram or
-calling a chat model. Run `python -B -m unittest discover -s tests -p benchmark.py`
-with `PYTHONDONTWRITEBYTECODE=1`. See [the audit](AUDIT.md) for the
-measurement definitions, test coverage and remaining limits.
+To test retrieval against public pages, set `PYTHONDONTWRITEBYTECODE=1`
+and run the optional benchmark. It skips Telegram and chat model calls.
+
+```sh
+python -B -m unittest discover -s tests -p benchmark.py
+```
+
+Each case starts with a fresh client. `cold_ms` includes retrieval and
+answer preparation. `repeat_ms` measures a cached search when available.
+Direct links bypass the search cache. Topic checks use patterns and
+structured fields, so a match alone cannot establish factual accuracy.
 
 ## License
 
