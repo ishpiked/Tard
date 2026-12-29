@@ -24,6 +24,18 @@ _READ = re.compile(
 _NOTE = r"(?:v\.?n\.?|voice\s*note|(?:voice|audio) (?:reply|message|note))"
 _PREFIX = r"(?:(?:please|pls|plz|hey|yo|bro|can (?:you|u)|could you|would you)[,\s]+)*"
 _RECORD = rf"(?:send|give|gimme|drop|make|record)(?: me)? (?:an? |one |your )?{_NOTE}(?: for me)?"
+_SPOKEN_TASK = re.compile(
+    rf"^{_PREFIX}(?:(?:read|say|speak)(?: to me| me)? (?:out loud|aloud)[, ]+|"
+    rf"read (?:me |to me |(?=.+ (?:out loud|aloud)\b))|{_RECORD} (?:of|about|with) )(?P<task>.+?)"
+    rf"(?: (?:out loud|aloud))?(?: please| pls)?[.!?]*$", re.I,
+)
+_INFORMATION = re.compile(
+    r"^(?:(?:what|who|where|when|how|why|which)\b|(?:find|look up|check|search for|tell me)\s+|"
+    r"(?:(?:the|a|one|single|today['’]?s|this morning['’]?s|latest|current|top|biggest|breaking|"
+    r"recent|live|main|world|global|tech|business|sports?|\d+)\s+(?:[\w'’]+ ){0,4})?"
+    r"(?:news|headlines?|top stor(?:y|ies)|weather|forecast|temperature|scores?|results?|"
+    r"fixtures?|standings|prices?|exchange rate|updates?)\b)", re.I,
+)
 _TARGET = r"(?:it|this|that|the above|your (?:last |previous )?(?:answer|reply|message))"
 _SCRIPT = re.compile(
     rf"^{_PREFIX}(?:(?:say|speak|read) (?:this|that|it)\s*[:：]\s*|"
@@ -75,8 +87,22 @@ def _text_only(text):
     ))
 
 
+def spoken_query(text):
+    """Separate a request for information from words supplied for narration."""
+    match = _SPOKEN_TASK.fullmatch(text.strip())
+    if not match or _text_only(text):
+        return ""
+    task = match["task"].strip()
+    if (not task or task[0] in "\"'“‘:：" or re.match(
+            r"^(?:this(?! morning)|that|it|these|those|my|our|your|the following|exactly|verbatim)\b", task, re.I)):
+        return ""
+    return task if _INFORMATION.match(task) else ""
+
+
 def reading_request(text, decision=None):
     """Return None for conversation or the literal text to read (possibly a reply)."""
+    if spoken_query(text):
+        return None
     match = _SCRIPT.fullmatch(text.strip())
     if match:
         script = match[1].strip()
@@ -124,7 +150,7 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
             pending.pop(next(iter(pending)))
         pending[key] = now + 120
         return ("direct", "Send me the words you want me to record. You can also reply to a message with “read this aloud”.")
-    if waiting and reading is None:
+    if waiting and reading is None and not spoken_query(text):
         if re.fullmatch(r"(?:cancel|stop|never ?mind|nvm|forget it)[.!]?", text, re.I):
             return ("direct", "Recording cancelled.")
         if not (text.endswith("?") or text.startswith("/") or _text_only(text) or _REQUEST.search(text)
@@ -139,6 +165,8 @@ def direct_voice(text):
 
 
 def voice_request(text, *, incoming_voice=False, decision=None):
+    if query := spoken_query(text):
+        return query, True
     if direct_voice(text) or reading_request(text) is not None:
         return text, True
     if _text_only(text):
@@ -206,19 +234,27 @@ def voice_sources(answer, outcome):
     if not caption or len(caption.encode("utf-16-le")) > 2048:
         return answer, ""
     body = re.sub(r"\s*:::footer\s+Sources:[\s·]*:::\s*$", "", body)
+    # A short cited roundup may still arrive as bullets despite the speech prompt.
+    items = [line.strip() for line in body.splitlines() if line.strip()]
+    if 1 <= len(items) <= 4 and all(re.match(r"^(?:[-*•]|\d+[.)])\s+", line) for line in items):
+        spoken = [re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line).replace("**", "").strip() for line in items]
+        body = " ".join(item if item.endswith((".", "?", "!")) else item + "." for item in spoken if item)
     return re.sub(r"\s+([.,?!])", r"\1", body).strip(), caption
 
 
 async def deliver_voice(message, clients, text, *, caption=""):
     """One send attempt. The caller retains the original text until success."""
+    stage = "synthesis" if getattr(clients, "groq", None) else "configuration"
     try:
         voice = await asyncio.wait_for(speak(clients, text), 45)
+        stage = "telegram"
         sent = await message.reply_voice(voice=voice, filename="voice.ogg",
                                          caption=caption or None, parse_mode=None,
                                          do_quote=True, write_timeout=20, read_timeout=15)
         return (sent.message_id,) if getattr(sent, "message_id", None) else ()
     except Exception as error:
-        logger.warning("Voice reply unavailable (reason=%s).", type(error).__name__)
+        logger.warning("Voice reply unavailable (stage=%s, reason=%s, status=%s).",
+                       stage, type(error).__name__, getattr(error, "status_code", None))
         return None
 
 

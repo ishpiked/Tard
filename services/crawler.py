@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
+from itertools import zip_longest
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
@@ -1158,6 +1159,25 @@ def _document_text(text):
     return gap.join((text[:size], text[middle:middle + size], text[-size:])), True
 
 
+def _bounded_sections(sections):
+    """Keep a wider search window than the summary, even for one huge paragraph."""
+    sections = tuple(dict.fromkeys(sections))
+    total = sum(len(s.text) for s in sections)
+    if total <= 3 * _DOCUMENT_CHARS:
+        return sections
+    starts = (0, (total - _DOCUMENT_CHARS) // 2, total - _DOCUMENT_CHARS)
+    kept = []
+    offset = 0
+    for section in sections:
+        end = offset + len(section.text)
+        for start in starts:
+            left, right = max(offset, start), min(end, start + _DOCUMENT_CHARS)
+            if left < right:
+                kept.append(replace(section, text=section.text[left - offset:right - offset]))
+        offset = end
+    return tuple(kept)
+
+
 def _passages(text, size):
     """Prefer whole sentences and rows when splitting a long section."""
     start = 0
@@ -1182,6 +1202,7 @@ class _StructuredHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.relaxed = relaxed
         self.title = ""
+        self.headline = ""
         self.meta: dict[str, str] = {}
         self.canonical_url = ""
         self.meta_refresh = ""
@@ -1316,9 +1337,6 @@ class _StructuredHTMLParser(HTMLParser):
                 self.canonical_url = href
             return
 
-        if tag == "time" and attrs_dict.get("datetime"):
-            self.time_candidates.append(attrs_dict["datetime"])
-
         if tag == "script":
             stype = (attrs_dict.get("type") or "").lower()
             sid = (attrs_dict.get("id") or "").lower()
@@ -1357,6 +1375,14 @@ class _StructuredHTMLParser(HTMLParser):
         if tag in {"article", "main"} or attrs_dict.get("role", "").lower() == "main":
             self._seen_main = True
             self._in_main_depth += 1
+
+        if tag == "time" and attrs_dict.get("datetime"):
+            value = attrs_dict["datetime"]
+            role = (attrs_dict.get("itemprop") or "").lower()
+            if role in {"datepublished", "datemodified"}:
+                self.meta.setdefault(role, value)
+            elif not role and len(self.time_candidates) < 6:
+                self.time_candidates.append(value)
 
         if tag == "a":
             href = (attrs_dict.get("href") or "").strip()
@@ -1496,6 +1522,8 @@ class _StructuredHTMLParser(HTMLParser):
             self._heading_level = 0
             if heading:
                 self._current_heading = heading
+                if tag == "h1" and self._in_main_depth and not self.headline:
+                    self.headline = heading
             return
 
         if tag in {"ul", "ol"} and self._list_stack:
@@ -1673,6 +1701,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         or parser.meta.get("dc.title")
         or next_info["title"]
         or _clean_ws(parser.title)
+        or parser.headline
     )[:240]
     description = (
         ld["description"]
@@ -1732,12 +1761,14 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
 
     combined_parts = []
     seen_paragraphs = set()
+    seen_headings = set()
     if description:
         combined_parts.append(description)
         seen_paragraphs.add(description.casefold())
     for sec in sections:
-        if sec.heading and f"## {sec.heading}" not in combined_parts:
+        if sec.heading and sec.heading not in seen_headings:
             combined_parts.append(f"## {sec.heading}")
+            seen_headings.add(sec.heading)
         norm_sec = sec.text.casefold()
         if norm_sec and norm_sec in seen_paragraphs:
             continue
@@ -1811,7 +1842,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         site_name=site_name,
         author=author,
         text=full_text,
-        sections=tuple(sections),
+        sections=_bounded_sections(sections),
         tables=tuple(parser.tables[:3]),
         faqs=tuple(ld["faqs"][:5]),
         facts=tuple(facts[:8]),
@@ -2344,6 +2375,8 @@ _GENERIC_NEWS_TOKENS = frozenset({
     "news", "headline", "headlines", "story", "stories", "daily", "feed",
     "latest", "most", "very", "today", "todays",
     "day", "current", "currently", "recent", "recently", "breaking", "top",
+    "this", "morning", "biggest", "main", "single", "one", "two", "three",
+    "four", "five", "six", "seven", "eight", "nine", "ten",
     "big", "major", "update", "updates", "world", "global", "international",
     "globe", "around", "across", "roundup", "recap", "summary", "summarize",
     "overview", "gimme", "give", "tell", "show", "get", "fetch", "grab",
@@ -2383,7 +2416,7 @@ def condense_search_query(
             t.lower()
             for t in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", raw))
         }
-        if raw_tokens and raw_tokens.issubset(_GENERIC_NEWS_TOKENS):
+        if raw_tokens and all(t in _GENERIC_NEWS_TOKENS or (t.isdecimal() and len(t) <= 2) for t in raw_tokens):
             section = detect_news_section(raw)
             return _NEWS_SECTION_QUERY.get(section, "top world news today")
 
@@ -3224,36 +3257,49 @@ class _NullCtx:
 # Open, keyless, zero-CAPTCHA fallback providers (official APIs & RSS feeds)
 # ---------------------------------------------------------------------------
 
+async def _provider_bytes(client, url, params, timeout, *, max_bytes, json_response):
+    """Give the entire provider read one deadline, including redirects and slow bodies."""
+    async def read():
+        target = url
+        for hop in range(4 if json_response else 5):
+            if not is_safe_public_url(target):
+                return None
+            async with client.stream("GET", target, params=params if not hop else None,
+                                     follow_redirects=False, timeout=timeout) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        return None
+                    target = urljoin(target, location)
+                    continue
+                if response.status_code != 200:
+                    return None
+                data = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=16384):
+                    room = max_bytes - len(data)
+                    if len(chunk) > room:
+                        if json_response:
+                            return None
+                        data.extend(chunk[:room])
+                        break
+                    data.extend(chunk)
+                return bytes(data), response.encoding
+        return None
+
+    try:
+        return await asyncio.wait_for(read(), timeout)
+    except (asyncio.TimeoutError, httpx.RequestError, httpx.InvalidURL, ValueError):
+        return None
+
+
 async def _safe_get_json(client: httpx.AsyncClient, url: str, params: dict | None, timeout: float):
-    current_url = url
-    current_params = params
-    for _ in range(4):
-        if not is_safe_public_url(current_url):
-            return None
-        try:
-            resp = await asyncio.wait_for(
-                client.get(current_url, params=current_params, timeout=timeout),
-                timeout=timeout,
-            )
-        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
-            return None
-        if 300 <= resp.status_code < 400:
-            location = resp.headers.get("location")
-            if not location:
-                return None
-            next_url = urljoin(current_url, location)
-            if not is_safe_public_url(next_url):
-                return None
-            current_url = next_url
-            current_params = None
-            continue
-        if resp.status_code != 200:
-            return None
-        try:
-            return resp.json()
-        except (ValueError, RecursionError):
-            return None
-    return None
+    response = await _provider_bytes(client, url, params, timeout, max_bytes=_MAX_PAGE_BYTES, json_response=True)
+    if response is None:
+        return None
+    try:
+        return json.loads(response[0])
+    except (ValueError, RecursionError):
+        return None
 
 
 async def _safe_get_text(
@@ -3264,44 +3310,11 @@ async def _safe_get_text(
     *,
     max_bytes: int = _MAX_PAGE_BYTES,
 ):
-    current_url = url
-    current_params = params
-    for _ in range(5):
-        if not is_safe_public_url(current_url):
-            return None
-        try:
-            async with asyncio.timeout(timeout) if hasattr(asyncio, "timeout") else _NullCtx():
-                async with client.stream("GET", current_url, params=current_params, timeout=timeout) as resp:
-                    if 300 <= resp.status_code < 400:
-                        location = resp.headers.get("location")
-                        if not location:
-                            return None
-                        next_url = urljoin(current_url, location)
-                        if not is_safe_public_url(next_url):
-                            return None
-                        current_url = next_url
-                        current_params = None
-                        continue
-                    if resp.status_code != 200:
-                        return None
-                    chunks = []
-                    total = 0
-                    async for chunk in resp.aiter_bytes(chunk_size=16384):
-                        total += len(chunk)
-                        if total > max_bytes:
-                            rem = max_bytes - (total - len(chunk))
-                            if rem > 0:
-                                chunks.append(chunk[:rem])
-                            break
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                    ctype = resp.headers.get("content-type") or ""
-                    m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ctype, re.IGNORECASE)
-                    enc = m.group(1) if m else (resp.encoding if resp.encoding and resp.encoding.lower() != "iso-8859-1" else None)
-                    return _decode_bytes(raw, enc)
-        except (asyncio.TimeoutError, httpx.TimeoutException, httpx.RequestError):
-            return None
-    return None
+    response = await _provider_bytes(client, url, params, timeout, max_bytes=max_bytes, json_response=False)
+    if response is None:
+        return None
+    raw, encoding = response
+    return _decode_bytes(raw, encoding)
 
 
 async def fetch_weather_fallback(
@@ -4775,8 +4788,13 @@ async def fetch_publisher_rss_fallback(
             for item in items[:10]:
                 t = _clean_ws(item.findtext("title", ""))
                 link = _clean_ws(item.findtext("link", ""))
+                if not link:
+                    guid = item.find("guid")
+                    if guid is not None and guid.get("isPermaLink", "true").lower() == "true":
+                        link = _clean_ws(guid.text or "")
                 desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
-                pub = _parse_date(item.findtext("pubDate", ""))
+                pub = (_parse_date(item.findtext("pubDate", ""))
+                       or _parse_date(item.findtext("{http://purl.org/dc/elements/1.1/}date", "")))
                 if t and link and is_safe_public_url(link):
                     out.append(FallbackHit(
                         title=t[:240],
@@ -4790,8 +4808,14 @@ async def fetch_publisher_rss_fallback(
             ns = {"atom": "http://www.w3.org/2005/Atom"}
             for entry in root.findall("atom:entry", ns)[:10]:
                 t = _clean_ws(entry.findtext("atom:title", "", ns))
-                link_el = entry.find("atom:link", ns)
-                link = _clean_ws(link_el.get("href", "")) if link_el is not None else ""
+                link = next((el.get("href") for el in entry.findall("atom:link", ns)
+                             if el.get("rel", "alternate") == "alternate" and el.get("href")
+                             and el.get("type", "text/html") in {"text/html", "application/xhtml+xml"}), "")
+                if link:
+                    try:
+                        link = urljoin(feed_url, link.strip())
+                    except ValueError:
+                        continue
                 desc = _clean_ws(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns)))
                 pub = _parse_date(entry.findtext("atom:published", "", ns) or entry.findtext("atom:updated", "", ns))
                 if t and link and is_safe_public_url(link):
@@ -4806,15 +4830,15 @@ async def fetch_publisher_rss_fallback(
         return out
 
     batches = await asyncio.gather(*(load_feed(n, u) for n, u in feeds), return_exceptions=True)
-    combined = [h for b in batches if isinstance(b, list) for h in b]
+    # Take each publisher's lead story before its second item. Flattening
+    # entire batches first lets a single busy feed exhaust the result limit.
+    feeds_with_hits = [batch for batch in batches if isinstance(batch, list)]
+    combined = [hit for row in zip_longest(*feeds_with_hits) for hit in row if hit]
     if query:
         q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology", "sport", "sports", "football", "world", "business", "science", "related"}
         if q_terms:
             combined.sort(
-                key=lambda h: (
-                    len(q_terms & set(_tokenize(f"{h.title} {h.content}"))),
-                    h.published_at.timestamp() if h.published_at else 0.0,
-                ),
+                key=lambda h: len(q_terms & set(_tokenize(f"{h.title} {h.content}"))),
                 reverse=True,
             )
     return combined[:limit]

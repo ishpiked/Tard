@@ -11,7 +11,7 @@ from config.settings import MUNITO_TOOL_MODELS, NVIDIA_MODEL
 from services.intent import acknowledgement, greeting_or_math, local_task, simple_conversation
 from services.model import ModelClients, ProviderUnavailable
 from services.search import prior_lookup
-from services.speech import direct_voice
+from services.speech import direct_voice, spoken_query
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,8 @@ like location or date. Never reuse a prior topic when the speaker changes subjec
 even in a reply. Without a clear subject, choose chat so the assistant can clarify.
 extract for a verbatim copy of an attachment or transcription only. analyze for questions,
 translation or summaries about the file. read for literal speech of supplied words or a
-replied text. Never treat a question asking for a spoken answer as literal reading.
+replied text. A request to read today's headline, weather, price or score requires a
+lookup with voice delivery. Only read literally when the actual words are supplied.
 An impatient correction can change only the output format. "I told you to record a VN"
 or "gimme a voice note saying this" in reply means read with voice and empty focus.
 Preserve the supplied script without commentary. A question about how to record a
@@ -85,6 +86,9 @@ def _parse(raw, text):
 
 
 async def decide(clients, text, *, media="", prior_messages=None, group=False, reply=""):
+    if text and not media and spoken_query(text):
+        # Let the normal planner screen the actual question, including offline requests.
+        return Decision(delivery="voice")
     if text and not media and direct_voice(text):
         return Decision("chat", "voice")
     if (not isinstance(clients, ModelClients) or not text or len(text) > 1200

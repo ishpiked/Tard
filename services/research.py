@@ -452,15 +452,15 @@ def plan_research_angles(
         # Preserve actual topic query words when present; keep empty only for generic roundups.
         feed_q = entity or ""
         search_q = entity or core
+        add("news_feed", feed_q, "bbc", recent=True, section=section)
+        add("publisher_feed", feed_q, "publisher_rss", recent=True, section=section)
         if include_rasp:
             add("web_core", core, "rasp")
-            if requires_multiple and related_queries:
-                add("news_context", related_queries[0], "rasp")
-        add("news_feed", feed_q, "bbc", recent=True, section=section)
         add("gnews_feed", feed_q, "gnews", recent=True, section=section)
         add("bing_feed", search_q, "bing_news", recent=True)
-        add("publisher_feed", feed_q, "publisher_rss", recent=True, section=section)
         add("yahoo_feed", search_q, "yahoo_news", recent=True)
+        if include_rasp and requires_multiple and related_queries:
+            add("news_context", related_queries[0], "rasp")
         if section == "technology":
             add("tech_rss", entity or "", "tech_rss", recent=True, section=section)
             add("live_discussion", entity if entity else "technology", "hn", recent=False)
@@ -754,6 +754,19 @@ def recovery_angles(request, seen, *, searxng=False):
     """Try different provider and query pairs, using only screened public terms."""
     info = request.understanding
     subject = request.entity.strip()
+    if (not subject and not request.urls and request.intent == "news"
+            and request.categories == "news" and request.time_range == "day"):
+        # Generic briefings have no entity. Keep retries in the same section
+        # and use fixed public terms, never text mined from a failed page.
+        section = detect_news_section(request.query)
+        query = f"breaking {section} news today"
+        pairs = [("publisher_rss", ""), ("bbc", ""), ("bing_news", query), ("yahoo_news", query)]
+        if searxng:
+            pairs.insert(2, ("searxng", query))
+        return tuple(
+            ResearchAngle(f"recovery_{i}", q, kind, recent=True, section=section)
+            for i, (kind, q) in enumerate(pairs) if (kind, q.lower()) not in seen
+        )[:4]
     if (not info or request.urls or not subject or request.intent in {"market", "weather", "url", "research_followup"}
             or re.search(r"@|https?://|www\.|[\r\n]", subject, re.I)):
         return ()
@@ -905,6 +918,7 @@ async def run_swarm_wave_detailed(
     searxng_runner=None,
     stop_on_schedule=False,
     standings_ready=None,
+    headlines_ready=None,
     max_concurrent: int = 8,
 ) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
     """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
@@ -1026,6 +1040,20 @@ async def run_swarm_wave_detailed(
     tasks = [asyncio.create_task(run_one(a)) for a in angles]
     try:
         loop = asyncio.get_running_loop()
+        if headlines_ready:
+            pending = set(tasks)
+            hits = []
+            while pending and loop.time() < deadline:
+                done, pending = await asyncio.wait(
+                    pending, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if not task.cancelled():
+                        hits.extend(task.result()[1])
+                if pending and headlines_ready(hits):
+                    # Keep the remaining time for opening the articles.
+                    deadline = min(deadline, loop.time() + 0.15)
+                    break
         if standings_ready:
             table = next((t for t, a in zip(tasks, angles) if a.kind == "standings"), None)
             if table:

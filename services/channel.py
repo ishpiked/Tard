@@ -21,20 +21,26 @@ def _label(value):
 
 def event_html(event, actor, date, group=None):
     stamp = date.astimezone(timezone.utc)
-    lines = [
-        f"<h3>{event}</h3>",
-        f"<p><b>Name</b> {_label(actor.full_name)}</p>",
-        f"<p><b>User ID</b> <code>{actor.id}</code></p>",
-    ]
-    if actor.username:
-        lines.append(f"<p><b>Username</b> @{_label(actor.username)}</p>")
-    if group is not None:
-        lines.append(f"<p><b>Group</b> {_label(group.title)} (<code>{group.id}</code>)</p>")
-    lines.append(
+    user_id = int(actor.id)
+    person = f"<b>{_label(actor.full_name)}</b>"
+    if re.fullmatch(r"[A-Za-z0-9_]+", actor.username or ""):
+        # Bind the handle to the account that triggered the event, even after a rename.
+        person += f' · <a href="tg://user?id={user_id}">@{actor.username}</a>'
+    person += f"<br/>User ID · <code>{user_id}</code>"
+    if group is None:
+        body = f"<blockquote>{person}</blockquote>"
+    else:
+        action = "Added by" if event == "Bot added to group" else "Removed by"
+        body = (
+            f"<blockquote><b>{_label(group.title)}</b>"
+            f"<br/>Group ID · <code>{int(group.id)}</code></blockquote>"
+            f"<p>{action} {person}</p>"
+        )
+    return (
+        f"<h3>{escape(event)}</h3>{body}"
         f'<footer><tg-time unix="{int(stamp.timestamp())}" format="DT">'
-        f'{stamp:%Y-%m-%d %H:%M:%S} UTC</tg-time></footer>'
+        f"{stamp:%d %b %Y} · {stamp:%H:%M:%S} UTC</tg-time></footer>"
     )
-    return "".join(lines)
 
 
 class LogChannel:

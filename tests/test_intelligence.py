@@ -8,14 +8,16 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from services.crawler import DocumentResult, WebCrawler
+from services.crawler import DocumentResult, FallbackHit, WebCrawler, condense_search_query
 from services.formatting import format_answer
 from services.messaging import is_valid_rich_html, reply_plain_answer
 from services.planner import plan_request
 from services.research import plan_research_angles
 from services.routing import Decision
-from services.search import (SearchClient, SearchOutcome, SearchResult, WebLookup, _merge_results,
-                             _shared_figures, build_search_request, resolve_search_citations)
+from services.speech import voice_request
+from services.search import (SearchClient, SearchOutcome, SearchRequest, SearchResult, WebLookup, _final_evidence,
+                             _merge_results, _shared_figures, build_search_request, format_search_evidence,
+                             resolve_search_citations)
 from services.understanding import publisher
 
 
@@ -504,6 +506,153 @@ class Retrieval(unittest.IsolatedAsyncioTestCase):
         text = "Independent editorial content repeated by syndicated sites. " * 5
         items = [SearchResult(str(i), f"https://site{i}.example/article", text) for i in range(2)]
         self.assertEqual(len(_merge_results(items, [])), 1)
+
+    def test_spoken_news_preserves_scope_and_keeps_story_counts_out_of_search(self):
+        for task, expected in (
+            ("read out loud the top 3 headlines of today", "top world news today"),
+            ("read me the top three tech headlines", "latest technology news today"),
+            ("read out loud this morning's top headline", "top world news today"),
+        ):
+            cleaned, voice = voice_request(task)
+            self.assertTrue(voice)
+            req = plan_request(None, cleaned).search_request
+            self.assertEqual((req.entity, req.categories), ("", "news"))
+            self.assertEqual(condense_search_query(req.query, req.entity, categories=req.categories), expected)
+        cleaned, _ = voice_request("read me the latest headlines without searching")
+        self.assertTrue(plan_request(None, cleaned).offline)
+
+    async def test_single_headline_prioritizes_independent_coverage_and_uses_the_right_citation(self):
+        now = datetime.now(timezone.utc)
+        rows = (
+            ("Unrelated celebrity story at the national awards", "one", now, True),
+            ("Harbor bridge opens after major repairs", "two", now, True),
+            ("Repairs complete as harbor bridge opens", "three", now, True),
+            ("Unrelated celebrity story at the national awards", "four", now - timedelta(days=1), True),
+            ("Unrelated celebrity story at the national awards", "five", None, True),
+            ("Unrelated celebrity story at the national awards", "six", now, False),
+            ("Unrelated celebrity story at the national awards", "seven", now + timedelta(days=1), True),
+        )
+        request = build_search_request("the top headline of today", decision=Decision("headlines", "voice"))
+        self.assertEqual(request.query, "the top headline of today")
+        results = tuple(SearchResult(title, f"https://{host}.example/news", f"{host} report", score=10 - i,
+                                     published_at=date, crawled=opened)
+                        for i, (title, host, date, opened) in enumerate(rows))
+        final = _final_evidence(results, request, 8)
+        self.assertEqual(len(final), 3)
+        client = SimpleNamespace(search=AsyncMock(return_value=SearchOutcome("ok", final, request.query)))
+        _, answer, _ = await self.answer(client, request)
+        self.assertIn(rows[1][0], answer)
+        self.assertIn("[2](https://two.example/news)", answer)
+        self.assertNotIn("one.example", answer)
+
+    async def test_blocked_and_undated_headlines_recover_inside_the_page_budget(self):
+        now = datetime.now(timezone.utc)
+        request = build_search_request("the top tech headline today")
+        leads = [FallbackHit(f"Technology report from {host}", f"https://{host}.example/report",
+                             f"Story by {host}", "publisher_rss") for host in ("blocked", "undated")]
+        title = "Researchers demonstrate a new optical chip"
+        fresh = FallbackHit(title, "https://fresh.example/news", "Engineers test a faster chip",
+                            "bing_news_rss", now)
+
+        def fetch(r):
+            if r.url.host == "blocked.example":
+                return httpx.Response(403)
+            if r.url.host == "fresh.example":
+                return article("A new optical computing chip passed its first test.", title)
+            return article("Old article with no date.", "Tech archives and yesterday's reviews")
+
+        client = self.client(fetch, max_crawl_pages=3, enable_research=True)
+        waves = [({"initial": leads}, ["initial"], 1), ({"retry": [fresh]}, ["retry"], 1)]
+        with (patch("services.search.plan_linked_angles", return_value=((), ())),
+              patch("services.search.run_swarm_wave_detailed", side_effect=waves) as run):
+            lookup, answer, _ = await self.answer(client, request)
+        self.assertEqual(lookup.outcome.status, "ok")
+        self.assertIn(title, answer)
+        self.assertEqual([r.url for r in lookup.outcome.results], [fresh.url])
+        self.assertEqual(len([url for url in self.urls if not url.endswith("robots.txt")]), 3)
+        retry = run.await_args.args[0]
+        self.assertTrue(retry)
+        self.assertTrue(all("technology" in angle.query for angle in retry))
+        self.assertFalse(any("undated" in angle.query for angle in retry))
+
+    def test_opened_page_beats_a_higher_scoring_snippet_for_the_same_url(self):
+        lead = SearchResult("Lead", "https://example.org/story?utm_source=feed", "Old headline.", score=40)
+        article = SearchResult("Report", "https://example.org/story", "The final result.", score=5, crawled=True)
+        guess = SearchResult("Unopened", "https://other.org/story", "", score=50, source="reference")
+        result = _final_evidence((lead, guess, article), SearchRequest("report"), 3)
+        self.assertEqual([r.content for r in result], ["The final result."])
+        self.assertEqual(result[0].source_id, "1")
+
+    def test_tight_evidence_budget_preserves_two_publishers_and_valid_source_ids(self):
+        results = (
+            SearchResult("One", "https://one.example/report", 'Our "first" study found more. ' * 200,
+                         source_id="3", tables=("large " * 500,), facts=("detail " * 28,) * 5, crawled=True),
+            SearchResult("Two", "https://two.example/report", "An independent report disagrees.",
+                         source_id="6", crawled=True),
+        )
+        outcome = SearchOutcome("ok", results, "report")
+        visible = set()
+        for budget in (2500, 1000):
+            evidence = format_search_evidence(outcome, request=SearchRequest("report"),
+                                              max_chars=budget, visible_sources=visible)
+            self.assertLessEqual(len(evidence), budget)
+            records = json.loads(evidence.splitlines()[-2])
+            self.assertEqual(visible, {"3", "6"})
+            self.assertEqual([r["source_id"] for r in records], ["3", "6"])
+            self.assertIn("disagrees", records[1]["excerpts"][0])
+
+    async def test_specific_question_about_long_direct_link_keeps_target_and_ending(self):
+        paragraphs = [f"<p>Section {i}. " + "Background on the original measurements. " * 8 + "</p>"
+                      for i in range(56)]
+        paragraphs[15] = "<p>Orchid battery recycling efficiency reached 97 percent.</p>"
+        paragraphs[-1] = "<p>The closing recommendations need further testing.</p>"
+        client = self.client(lambda r: html("".join(paragraphs)))
+        request = build_search_request("What was the Orchid battery recycling efficiency? https://lab.example/study")
+        outcome = await client.search(request)
+        self.assertEqual(outcome.status, "ok")
+        evidence = format_search_evidence(outcome, request=request, max_chars=4500)
+        self.assertIn("97 percent", evidence)
+        self.assertIn("closing recommendations", evidence)
+        self.assertEqual(self.urls, ["https://lab.example/robots.txt", "https://lab.example/study"])
+
+    def test_quoted_document_still_has_a_conclusion_after_json_encoding(self):
+        content = "Opening. " + 'Someone called it "amazing".\n' * 780 + "Conclusion."
+        result = SearchResult("Report", "https://lab.example/study", content, source="direct_url")
+        evidence = format_search_evidence(SearchOutcome("ok", (result,), "summarize"),
+                                          request=SearchRequest("summarize", intent="url"), max_chars=5000)
+        self.assertLessEqual(len(evidence), 5000)
+        excerpts = json.loads(evidence.splitlines()[-2])[0]["excerpts"]
+        self.assertIn("Opening.", excerpts[0])
+        self.assertIn("Conclusion.", excerpts[-1])
+
+    def test_skipped_record_does_not_renumber_visible_citations(self):
+        results = (
+            SearchResult("Table", "https://a.example/scores", "", source="espn_standings",
+                         tables=("A " * 3000,)),
+            SearchResult("Report", "https://b.example/scores", "Latest results from the tournament."),
+        )
+        lookup = WebLookup(None, SearchRequest("scores"), None)
+        lookup.outcome = SearchOutcome("ok", results, "scores")
+        format_search_evidence(lookup.outcome, request=lookup.request, max_chars=1000,
+                               visible_sources=lookup.visible_sources)
+        self.assertEqual(lookup.visible_sources, {"2"})
+        answer = lookup.resolve("Visible [2]. Unseen [1].")
+        self.assertIn("[2](https://b.example/scores)", answer)
+        self.assertNotIn("[1]", answer)
+
+    async def test_followup_keeps_full_coverage_after_canonical_redirect(self):
+        def get(request):
+            if request.url.path == "/old":
+                return httpx.Response(302, headers={"location": "/renamed"})
+            return article("The updated Orion report has arrived.")
+        client = self.client(get)
+        client.base_url = ""
+        outcome = await client.search(SearchRequest(
+            "more details", intent="research_followup", known_source_urls=("https://lab.example/old",),
+        ))
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.results[0].url, "https://lab.example/renamed")
+        self.assertFalse(outcome.partial)
 
     def test_numbers_require_matching_context_and_distinct_opened_sites(self):
         def record(i, site, text, coverage="full"):

@@ -109,6 +109,39 @@ class RedditClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_headline_stops_discovery_once_independent_publisher_leads_arrive(self):
+        waiting, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        now = datetime.now(timezone.utc)
+        leads = [FallbackHit(f"City {i} announces new transport project", f"https://paper{i}.org/news",
+                             f"Planning commission report {i}", "publisher_rss", now) for i in range(3)]
+
+        async def feeds(*args, **kwargs):
+            await waiting.wait()
+            return leads
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(404))) as http:
+            crawler = WebCrawler(http_client=http, verify_dns=False)
+            client = SearchClient(http_client=http, crawler=crawler, enable_research=True, enable_fallbacks=True,
+                                  enable_direct_crawl=True, max_research_angles=2, deadline_seconds=20)
+            pages = {hit.url: CrawledPage(hit.url, title=hit.title, text=hit.content, published_at=now)
+                     for hit in leads}
+            with (patch("services.research.fetch_bbc_rss_fallback", slow),
+                  patch("services.research.fetch_publisher_rss_fallback", feeds),
+                  patch.object(crawler, "crawl_many", return_value=pages) as crawl):
+                result = await asyncio.wait_for(client.search(build_search_request("today's top headline")), 2)
+        self.assertTrue(cancelled.is_set())
+        crawl.assert_awaited_once()
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(len(result.results), 3)
+
     async def test_plain_standings_cancel_slow_sources_after_validation(self):
         started, cancelled = asyncio.Event(), asyncio.Event()
 

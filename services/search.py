@@ -121,7 +121,7 @@ _TIME_SENSITIVE_NEWS = re.compile(
     re.IGNORECASE,
 )
 _NEWS_CATEGORY = re.compile(
-    r"\b(?:news|headlines?|top\s+stories|daily\s+brief(?:ing)?|today(?:'s)?\s+stories|"
+    r"\b(?:news|headlines?|top\s+stor(?:y|ies)|daily\s+brief(?:ing)?|today(?:'s)?\s+stories|"
     r"anything\s+happened|what\s+happened\s+in)\b",
     re.IGNORECASE,
 )
@@ -595,6 +595,8 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if purpose == "retry" or _RETRY.fullmatch(body):
         return prior_lookup(prior_messages)
     if purpose == "headlines" and body == masked:
+        if _NEWS_CATEGORY.search(body) and not re.search(r"\b(?:i|we|me|you|said|told)\b", body, re.I):
+            return _make_request(body, research=True)
         return _make_request("world news today", research=True)
     if purpose == "followup" and masked == body and len(body) <= 160 and not re.search(
             r"[\n:/]|\b(?:i|me|you|earlier|said|wrote)\b", body, re.I):
@@ -883,9 +885,19 @@ def _entity_from_query(query):
     if re.search(r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|dollars?|rupees?)\b", query, re.I):
         terms = {term for term in terms if not term.isnumeric()}
     if _NEWS_CATEGORY.search(query):
+        # A requested number of stories is an output constraint, not a topic.
+        counts = re.findall(
+            r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+            r"(?:(?:top|biggest|world|global|tech|technology|latest|business|sports?)\s+){0,2}"
+            r"(?:headlines?|stories|news)\b", query, re.I,
+        )
+        terms.difference_update(_fold(count) for count in counts)
+        if re.search(r"\bthis morning\b", query, re.I):
+            terms.discard("morning")
         terms -= {"world", "global", "international", "roundup", "across", "globe", "around",
                   "day", "summary", "tech", "technology", "science", "business", "sport", "sports",
-                  "story", "stories", "daily", "feed", "pull", "up", "fetch", "grab", "bring", "get"}
+                  "story", "stories", "daily", "feed", "pull", "up", "fetch", "grab", "bring", "get",
+                  "biggest", "main", "single"}
     if (detect_sports_league(query) is not None
             and (_SPORTS_SCORE_QUERY.search(query)
                  or re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I))):
@@ -1152,6 +1164,57 @@ def _outside_window(published_at, request):
     return not timedelta(0) <= datetime.now(timezone.utc) - published_at <= timedelta(days=1)
 
 
+def _single_headline(request):
+    return (request.intent == "news" and request.time_range == "day"
+            and bool(re.search(r"\bheadline\b", request.query, re.I))
+            and not _DETAIL_SEEKING.search(request.query)
+            and not re.search(r"\b(?:headlines|compare|summari[sz]e|summary|research|and|why|meaning|"
+                              r"translate|yesterday|history|fact.check|verify|true|false|mean|explain|"
+                              r"write|rewrite|sources|analysis)\b", request.query, re.I))
+
+
+def _fresh_story(result, request):
+    if not result.published_at or _outside_window(result.published_at, request):
+        return False
+    if re.search(r"\btoday\b|\bof the day\b|\bthis morning\b", request.query, re.I):
+        return result.published_at.astimezone().date() == datetime.now().astimezone().date()
+    return True
+
+
+def _headline(result, request):
+    """Only a dated, opened article can supply a headline for direct delivery."""
+    if (not result.crawled or result.coverage in {"preview", "snippet", "metadata_only"}
+            or not _fresh_story(result, request) or not is_safe_public_url(result.url)):
+        return ""
+    title = " ".join(result.title.split()).split(" | ", 1)[0].strip()
+    if (not 12 <= len(title) <= 200 or not any(c.isalpha() for c in title)
+            or re.search(r"[\x00-\x1f\x60<>{}\[\]|@\\\u202a-\u202e\u2066-\u2069]|"
+                         r"https?://|www\.|:::|\*\*|==|^(?:#|[-*]\s|\d+\.\s)|"
+                         r"\b(?:sign in|subscribe|access denied|enable javascript|just a moment)\b", title, re.I)):
+        return ""
+    return title
+
+
+def _headline_answer(request, outcome):
+    # Prefer a story covered by distinct publishers. Rank is the tie breaker.
+    choices = []
+    for i, result in enumerate(outcome.results, 1):
+        title = _headline(result, request)
+        if title:
+            terms = _query_terms(title) - _INTENT_WORDS - _CONVERSATIONAL_NOISE
+            choices.append((title, str(result.source_id or i), publisher(result.url), terms))
+    if not choices:
+        return ""
+
+    def coverage(choice):
+        _, _, site, terms = choice
+        return len({host for _, _, host, other in choices if host != site
+                    and len(terms & other) >= max(3, min(len(terms), len(other)) / 2)})
+
+    title, sid, _, _ = max(choices, key=coverage)
+    return resolve_search_citations(f"{title} [{sid}]", outcome)
+
+
 def _sentence_windows(content):
     sentences = [
         sentence.strip()
@@ -1303,8 +1366,11 @@ def _final_evidence(results, request, limit):
     standings = (request.intent == "sports" and re.search(r"\b(?:standings?|table)\b", request.query, re.I)
                  and any(r.source == "espn_standings" for r in results))
     articles = sum(r.crawled and r.source != "google_news_rss" for r in results) if request.categories == "news" else 0
+    single = _single_headline(request)
     ranked = []
     for result in results:
+        if single and not _headline(result, request):
+            continue
         if result.source in {"mwmbl", "package_docs", "reference"} and not result.crawled:
             continue
         text = f"{result.title} {result.content}"
@@ -1382,6 +1448,8 @@ def _final_evidence(results, request, limit):
                     continue
                 if result.published_at and datetime.now(timezone.utc) - result.published_at > timedelta(days=30):
                     continue
+        if single and result.source in {"bbc_rss", "publisher_rss"}:
+            bonus += 2
         if result.crawled:
             bonus += min(4, len(_ask_terms(request.query) & _query_terms(text)))
         ranked.append(replace(result, score=result.score + bonus))
@@ -2054,8 +2122,8 @@ class SearchClient:
                 continue
             if len(angles) >= cap:
                 drop = next((i for i in reversed(range(len(angles)))
-                             if angles[i].kind in {"wiki", "wikidata", "ddg", "yahoo_news",
-                                                   "publisher_rss", "bing_news", "devto"}), None)
+                             if angles[i].kind in {"wiki", "wikidata", "ddg", "yahoo_news", "bing_news", "devto"}
+                             or (angles[i].kind == "publisher_rss" and request.intent != "news")), None)
                 if drop is None:
                     break
                 angles = angles[:drop] + angles[drop + 1:]
@@ -2125,7 +2193,15 @@ class SearchClient:
             outcome = SearchOutcome("ok", selected, request.query)
             return outcome if _standings_answer(request, outcome) else None
 
+        def headlines_ready(hits):
+            # Only direct, dated publisher leads count towards early completion.
+            return len(_domains(
+                h for h in hits if h.source in {"bbc_rss", "publisher_rss"}
+                and _fresh_story(h, request) and self._can_read_page(h)
+            )) >= 3
+
         plain_table = _plain_standings(request)
+        single = _single_headline(request)
         by_angle1, ok1, count1 = await run_swarm_wave_detailed(
             angles,
             http_client=self.crawler.http_client,
@@ -2134,6 +2210,7 @@ class SearchClient:
             reddit_client=self.reddit_client,
             stop_on_schedule=request.intent == "sports" and wants_fixture(request.query) and not request.requires_multiple,
             standings_ready=standings_outcome if plain_table else None,
+            headlines_ready=headlines_ready if self.enable_direct_crawl and single and not request.entity else None,
             deadline=deadline - _deadline_remaining(deadline) * 0.5,
         )
         hits_by_angle.update(by_angle1)
@@ -2154,11 +2231,11 @@ class SearchClient:
         # A large batch of off-topic snippets is still a failed search.
         # Expand from surviving matches only, never from rejected titles.
         valid = self._hits_to_results(all_hits, request)
-        if self.enable_direct_crawl and _daily_briefing(request):
+        if self.enable_direct_crawl and (_daily_briefing(request) or single):
             # Go straight to the articles when discovery has filled the reading list.
-            fresh = [r for r in valid if r.published_at and not _outside_window(r.published_at, request)
-                     and self._can_read_page(r)]
-            sufficient = len(fresh) >= max(8, self.max_crawl_pages) and len(_domains(fresh)) >= 3
+            fresh = [r for r in valid if _fresh_story(r, request) and self._can_read_page(r)]
+            target = 3 if single else max(8, self.max_crawl_pages)
+            sufficient = len(fresh) >= target and len(_domains(fresh)) >= 3
         relevant_urls = {_canonical_url(result.url) for result in valid}
         relevant_hits = [hit for hit in all_hits if _canonical_url(hit.url) in relevant_urls]
         if request.understanding and request.understanding.relation:
@@ -2389,6 +2466,9 @@ class SearchClient:
         budget = max(0, self.max_crawl_pages - len(known_urls))
         if not budget or not self.enable_direct_crawl:
             return results
+        single = _single_headline(request)
+        if single:
+            candidates.sort(key=lambda r: not _fresh_story(r, request))
         # Don't spend the first wave on several articles behind the same
         # publisher's gate. Preserve rank within each pass.
         if self.enable_research and budget > 1:
@@ -2400,7 +2480,8 @@ class SearchClient:
                 seen_publishers.add(host)
             candidates = distinct + repeated
         reserve = min(3, max(1, budget // 3)) if self.enable_research and budget > 1 else 0
-        first = candidates[:budget - reserve]
+        first_limit = min(3, budget - reserve) if single and self.enable_research else budget - reserve
+        first = candidates[:first_limit]
         remaining = budget - len(first)
         follow = self.enable_research and remaining > 0
         first_deadline = deadline - _deadline_remaining(deadline) * 0.35 if follow else deadline
@@ -2413,6 +2494,10 @@ class SearchClient:
         # Use spare page slots for other publishers after blocks or relevance failures.
         evidence = [r for r in (*opened, *rest) if r.crawled or r.coverage == "abstract"
                     or r.source in _SPECIALIST_SOURCES]
+        if single:
+            evidence = [r for r in evidence if _headline(r, request)]
+            if len(_domains(evidence)) >= 2:
+                return (*opened, *rest)
         info = request.understanding
         if info and info.questions:
             if not all(any(_study_overlap(q, r.title + " " + r.content) for r in evidence) for q in info.questions):
@@ -2459,7 +2544,9 @@ class SearchClient:
         urls = links + [r.url for r in more]
         if not urls:
             return (*opened, *rest)
-        if _daily_briefing(request):
+        if single and evidence:
+            deadline = min(deadline, asyncio.get_running_loop().time() + 1.5)
+        elif _daily_briefing(request):
             # Only bound supplementary reads once several dated articles were actually opened.
             articles = [r for r in opened if r.crawled and r.published_at
                         and not _outside_window(r.published_at, request)]
@@ -2508,13 +2595,14 @@ class SearchClient:
                     ),
                 )
                 failures = {}
+                single = _single_headline(request)
                 pages = await self.crawler.crawl_many(
                     [r.url for r in crawl_candidates],
                     **({"failures": failures} if isinstance(self.crawler, WebCrawler) else {}),
                     deadline=deadline,
                     max_pages=self.max_crawl_pages,
-                    min_ready=min(5, len(crawl_candidates)),
-                    straggler_grace_seconds=1.8,
+                    min_ready=min(2 if single else 5, len(crawl_candidates)),
+                    straggler_grace_seconds=0.6 if single else 1.8,
                 )
                 # Only retry a readable, thin public page. Never retry an access restriction.
                 missed = [
@@ -3444,6 +3532,12 @@ class WebLookup:
                     return None
             return search_failure_message(self.outcome)
 
+        if _single_headline(self.request):
+            headline = _headline_answer(self.request, self.outcome)
+            if headline:
+                return headline
+            self.outcome = replace(self.outcome, status="empty", results=())
+            return "I couldn’t verify a recent headline from an accessible article."
         statistics = supported_answer(getattr(self.request, "understanding", None), self.outcome.results)
         if statistics:
             return resolve_search_citations(statistics, self.outcome)
@@ -3505,8 +3599,12 @@ class WebLookup:
                 return clean
         if self.outcome.status != "ok":
             return search_failure_message(self.outcome)
-        visible = tuple(r for i, r in enumerate(self.outcome.results, 1)
-                        if str(r.source_id or i) in self.visible_sources)
+        # Assign fallback IDs before filtering. A skipped record must leave a gap.
+        visible = tuple(
+            r if r.source_id else replace(r, source_id=str(i))
+            for i, r in enumerate(self.outcome.results, 1)
+            if str(r.source_id or i) in self.visible_sources
+        )
         return resolve_search_citations(answer, replace(self.outcome, results=visible))
 
 
@@ -3519,8 +3617,11 @@ def _build_direct_excerpt_list(result, per_result_budget: int, question="") -> l
     full = _strip_urls(result.content or "")
     if not full:
         return []
-    if len(full) <= per_result_budget:
+    # Quotes, newlines and backslashes take extra space in the evidence JSON.
+    encoded_size = len(json.dumps(full, ensure_ascii=False)) - 2
+    if encoded_size <= per_result_budget:
         return [full]
+    per_result_budget = per_result_budget * len(full) // encoded_size
     # Sample opening, middle, and ending paragraphs in order so conclusions are never lost.
     head_len = per_result_budget // 3
     tail_len = per_result_budget // 3
@@ -3552,7 +3653,7 @@ def _build_direct_excerpt_list(result, per_result_budget: int, question="") -> l
     return [head, f"[...{label}...] {mid}", f"[...{tail_label}...] {tail}"]
 
 
-def _fit_record(record, limit):
+def _fit_record(record, limit, *, direct=False):
     """Keep intact JSON and a useful excerpt within this source's share."""
     encoded = json.dumps(record, ensure_ascii=False)
     for field in ("comments", "faqs", "site_name", "author", "key_facts", "tables", "topic", "parent"):
@@ -3569,6 +3670,12 @@ def _fit_record(record, limit):
         return None
     record["title"] = record["title"][:80]
     excerpts = record["excerpts"]
+    if direct and len(excerpts) == 3:
+        # Escaping can be concentrated in one part of the document. Trim
+        # the opening before sacrificing the target passage or conclusion.
+        excess = len(json.dumps(record, ensure_ascii=False)) - limit
+        if excess > 0:
+            excerpts[0] = excerpts[0][:max(20, len(excerpts[0]) - excess)].rstrip()
     while len(excerpts) > 1 and len(json.dumps(record, ensure_ascii=False)) > limit:
         excerpts.pop()
     encoded = json.dumps(record, ensure_ascii=False)
@@ -3817,7 +3924,7 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
         ]
         if faqs:
             record["faqs"] = faqs
-        encoded = _fit_record(record, remaining if standings else share)
+        encoded = _fit_record(record, remaining if standings else share, direct=is_direct)
         if not encoded:
             continue
         used += len(encoded) + (2 if records else 0)

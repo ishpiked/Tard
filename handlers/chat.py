@@ -407,6 +407,8 @@ async def chat(
                 if wants_voice:
                     messages[0]["content"] += (
                         "\nWrite the actual words to speak. Keep it short, conversational and easy to say. "
+                        "Answer the question first. For news, use only dated evidence and keep the requested "
+                        "number of stories. Use plain sentences without headings, bullets or tables. "
                         "If they just want to hear you, riff on this moment in one line. No introduction, "
                         "stage directions, claims of sending audio or challenges to the user. "
                         "Keep required source markers. The app handles audio and citations."
@@ -582,6 +584,7 @@ async def chat(
             try:
                 delivery_started = time.perf_counter()
                 delivered = None
+                notify = wants_voice and direct_voice(intent_text)
                 if wants_voice and not getattr(message, "has_protected_content", False):
                     outcome = getattr(lookup, "outcome", None)
                     body, caption = voice_sources(answer, outcome)
@@ -591,8 +594,9 @@ async def chat(
                     if spoken:
                         delivered = await deliver_voice(message, context.application.bot_data.get("model_client"),
                                                         spoken, caption=caption)
+                        notify = notify or search_request is not None
                 if delivered is None:
-                    notice = "I couldn't send that as audio.\n\n" if wants_voice and direct_voice(intent_text) else ""
+                    notice = "I couldn't send that as audio.\n\n" if notify else ""
                     delivered = await send_answer(update.message, notice + answer, context.bot)
                     count(context, "text out")
                 answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()

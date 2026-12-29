@@ -14,7 +14,7 @@ from bot import build_application
 from handlers.channel import log_event
 from handlers.group import bot_added
 from handlers.start import start
-from services.channel import LogChannel
+from services.channel import LogChannel, event_html
 from services.dedupe import UpdateDedupe
 from services.messaging import is_valid_rich_html
 
@@ -94,7 +94,10 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             rich = params["rich_message"]
             self.assertTrue(rich["skip_entity_detection"])
             self.assertTrue(is_valid_rich_html(rich["html"]))
-            self.assertIn('<tg-time unix="1700000000"', rich["html"])
+            self.assertTrue(rich["html"].endswith(
+                '<footer><tg-time unix="1700000000" format="DT">'
+                '14 Nov 2023 · 22:13:20 UTC</tg-time></footer>'
+            ))
             result.append(rich["html"])
         return result
 
@@ -107,13 +110,13 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch(self.command(6))
         await self.dispatch(self.command(7, actor=dict(self.actor, id=18, username=None)))
         first, second = self.output()
-        self.assertIn("First start", first)
-        self.assertIn("Alex &lt;b&gt; &amp; Kai", first)
-        self.assertIn("<code>17</code>", first)
-        self.assertIn("@alex_17", first)
+        self.assertTrue(first.startswith(
+            '<h3>First start</h3><blockquote><b>Alex &lt;b&gt; &amp; Kai</b> · '
+            '<a href="tg://user?id=17">@alex_17</a><br/>User ID · <code>17</code></blockquote>'
+        ))
         self.assertNotIn("private_payload", first)
-        self.assertNotIn("Username", second)
-        self.assertIn("<code>18</code>", second)
+        self.assertIn("<b>Alex &lt;b&gt; &amp; Kai</b><br/>User ID · <code>18</code>", second)
+        self.assertNotIn("<a ", second)
         db = sqlite3.connect(self.path)
         try:
             self.assertEqual(db.execute("SELECT * FROM bot_starts ORDER BY user_id").fetchall(),
@@ -142,10 +145,28 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         for html in output:
             self.assertIn("<code>17</code>", html)
             self.assertNotIn("<code>99</code>", html)
-        for html in output[:4]:
-            self.assertIn("Tea &lt;&amp;&gt; (<code>-50</code>)", html)
-        self.assertNotIn("Group", output[4])
+        for html, action in zip(output[:4], ("Added by", "Removed by") * 2):
+            self.assertIn(
+                "<blockquote><b>Tea &lt;&amp;&gt;</b><br/>Group ID · <code>-50</code></blockquote>"
+                f"<p>{action} <b>Alex &lt;b&gt; &amp; Kai</b>", html,
+            )
+        for html in output[4:]:
+            self.assertIn("<h3>Bot blocked</h3><blockquote><b>Alex", html)
+            self.assertNotIn("Group", html)
         self.check.assert_awaited_once()
+
+    def test_long_names_and_invalid_handle_cannot_add_links_or_rows(self):
+        actor = SimpleNamespace(id=17, full_name="Kai\n\u202e</b><br/>" + "a" * 300,
+                                username='fake</a><a href="https://example.com">')
+        group = SimpleNamespace(id=-50, title="Tea &\nCoffee <club>")
+        html = event_html("Bot removed from group", actor, self.command().message.date, group)
+        self.assertTrue(is_valid_rich_html(html))
+        self.assertIn("<b>Tea &amp; Coffee &lt;club&gt;</b>", html)
+        self.assertIn("Removed by <b>Kai &lt;/b&gt;&lt;br/&gt;", html)
+        self.assertEqual(html.count("<br/>"), 2)
+        self.assertNotIn("a" * 257, html)
+        self.assertNotIn("\u202e", html)
+        self.assertNotIn("href=", html)
 
     async def test_channel_errors_are_private_and_timeouts_are_not_replayed(self):
         self.target.type = "supergroup"

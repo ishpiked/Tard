@@ -27,8 +27,9 @@ from config.settings import OPENROUTER_VIDEO_MODELS
 from services.crawler import WebCrawler
 from services.routing import Decision, decide
 from services.songs import SongError, Songs, song_request
-from services.search import SearchOutcome, SearchResult
-from services.speech import ORPHEUS, WHISPER, _chunks, recording_turn, speak, spoken_answer, voice_request
+from services.search import SearchClient, SearchOutcome, SearchResult, resolve_search_citations
+from services.speech import (ORPHEUS, WHISPER, _chunks, reading_request, recording_turn, speak,
+                             spoken_answer, voice_request, voice_sources)
 
 
 def _wav():
@@ -437,6 +438,110 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(spoken_answer("give me code", "An example."))
         self.assertFalse(spoken_answer("reply in voice", "Sorry about that", failed=True))
         self.assertEqual(spoken_answer("whisper", "**Good morning.**"), "[whisper] Good morning.")
+
+    def test_spoken_questions_and_supplied_scripts_stay_distinct(self):
+        for text, task in (
+            ("read out loud the top headline of today", "the top headline of today"),
+            ("read me today's top headlines", "today's top headlines"),
+            ("please read the latest tech news aloud", "the latest tech news"),
+            ("record a VN of the latest weather in Tokyo", "the latest weather in Tokyo"),
+            ("read aloud who won the match yesterday?", "who won the match yesterday"),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(reading_request(text, Decision("read", "voice", task)))
+                self.assertEqual(voice_request(text), (task, True))
+        for text, script in (
+            ('read out loud "the top headline of today"', "the top headline of today"),
+            ("read aloud: today's headlines", "today's headlines"),
+            ("read this aloud: what's the weather in Boston?", "what's the weather in Boston?"),
+            ("say this: the latest news", "the latest news"),
+            ("read out loud I like the news", "I like the news"),
+            ("record a VN saying today's top headline", "today's top headline"),
+        ):
+            self.assertEqual(reading_request(text), script)
+        self.assertFalse(voice_request("Don't read the latest news aloud")[1])
+        self.assertFalse(voice_request("Read the latest news and write a summary")[1])
+
+    def test_short_cited_roundup_keeps_links_in_caption_and_reads_the_stories(self):
+        results = tuple(SearchResult(title, f"https://site{i}.example/report", title, source="bbc_rss")
+                        for i, title in enumerate(("Harbor bridge reopens", "Rail fares fall"), 1))
+        outcome = SearchOutcome("ok", results, "top two headlines")
+        answer = resolve_search_citations("- **Harbor bridge reopens** [1]\n- Rail fares fall. [2]", outcome)
+        body, caption = voice_sources(answer, outcome)
+        self.assertEqual(spoken_answer(outcome.query, body), "Harbor bridge reopens. Rail fares fall.")
+        self.assertEqual(caption, "[1] https://site1.example/report\n[2] https://site2.example/report")
+
+    async def test_read_out_loud_gets_current_headline_before_synthesis(self):
+        headline = "New rail tunnel opens to passengers this morning"
+        url = "https://paper.example/transit"
+        now = datetime.now(timezone.utc).isoformat()
+        seen = []
+
+        def retrieve(request):
+            seen.append(str(request.url))
+            if request.url.host == "feeds.bbci.co.uk":
+                return httpx.Response(200, text=(
+                    "<rss><channel><item><title>First report on the rail tunnel</title>"
+                    f"<link>{url}</link><pubDate>{now}</pubDate></item></channel></rss>"
+                ))
+            if str(request.url) == url:
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    f'<article><h1>{headline}</h1><time itemprop="datePublished" datetime="{now}"></time>'
+                    '<p>Passengers boarded the first train this morning after the new tunnel opened. '
+                    'More frequent trains will run on this route as a result of the change. '
+                    'The project has taken five years and crews finished testing it last weekend.</p></article>'
+                ))
+            return httpx.Response(404)
+
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        message = _message(text="read out loud the top headline of today")
+        update, context = self.conversation(message, clients)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(retrieve)) as http:
+            search = SearchClient(http_client=http, crawler=WebCrawler(http_client=http, verify_dns=False),
+                                  enable_direct_crawl=True, enable_research=True, enable_fallbacks=True)
+            context.application.bot_data["search_client"] = search
+            with (patch("handlers.chat._keep_typing", AsyncMock()),
+                  patch("handlers.chat.generate_answer", AsyncMock()) as model,
+                  patch("handlers.chat.send_answer", AsyncMock()) as send):
+                await chat(update, context)
+        self.assertIn(url, seen)
+        self.assertFalse(any("out+loud" in target or "out%20loud" in target for target in seen))
+        self.assertEqual([json.loads(r.content)["input"] for r in self.calls], [headline])
+        message.reply_voice.assert_awaited_once()
+        payload = message.reply_voice.await_args.kwargs
+        self.assertIn(b"OpusHead", payload["voice"])
+        self.assertEqual(payload["caption"], "[1] " + url)
+        message.reply_text.assert_not_awaited()
+        model.assert_not_awaited()
+        send.assert_not_awaited()
+
+    async def test_unavailable_voice_returns_a_sourced_headline_and_no_search_returns_no_audio(self):
+        headline = "New rail tunnel opens to passengers this morning"
+        url = "https://paper.example/transit"
+        clients = self.clients(lambda r: httpx.Response(503), "munito", backup=False)
+        for status in ("ok", "empty"):
+            message = _message(text="read out loud the top headline of today")
+            update, context = self.conversation(message, clients)
+            search = context.application.bot_data["search_client"].search
+            results = (SearchResult(headline, url, headline, crawled=True,
+                                    published_at=datetime.now(timezone.utc)),) if status == "ok" else ()
+            search.return_value = SearchOutcome(status, results, "the top headline of today")
+            with (patch("handlers.chat._keep_typing", AsyncMock()),
+                  patch("handlers.chat.send_answer", AsyncMock(return_value=(1,))) as send,
+                  patch("services.speech.speak", wraps=speak) as synth):
+                await chat(update, context)
+                self.assertEqual(synth.await_count, int(status == "ok"))
+            search.assert_awaited_once()
+            self.assertEqual(search.await_args.args[0].query, "the top headline of today")
+            answer = send.await_args.args[1]
+            self.assertNotIn("the top headline of today", answer)
+            self.assertIn(headline if status == "ok" else "verify", answer)
+            if status == "ok":
+                self.assertIn(url, answer)
+                self.assertIn("couldn't send that as audio", answer)
+            else:
+                self.assertNotIn("send that as audio", answer)
+            message.reply_voice.assert_not_awaited()
 
     async def test_short_voice_requests_reach_groq_and_telegram(self):
         def handle(request):

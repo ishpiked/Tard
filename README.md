@@ -199,13 +199,24 @@ research answer. “Compare their performance” can reuse two named subjects.
 The search planner uses the task, time frame, place, relevant entities and
 desired format to select sources. Comparisons reserve space for both sides.
 The reader checks the opened text against the subject and distinguishes
-snippets, excerpts and structured records. It collapses syndicated copies,
-groups sibling hostnames and flags matching numerical passages for review.
+snippets, excerpts and structured records. When a snippet and an opened
+page share a URL, the reader keeps the opened evidence. It ranks passages
+at the size shown to the model, shares the available space across sources
+and accepts citations only for records included in the request.
+It collapses syndicated copies, groups sibling hostnames and flags matching
+numerical passages for review.
 When initial results miss the subject, the next searches use other terms
 and providers. For current officeholders, dated obituaries and player
 valuations Tard checks passages on opened pages. A player estimate alone
 cannot establish an agreed transfer fee. Public sources can disagree,
 restrict access or provide incomplete coverage.
+
+News discovery mixes publisher feeds so one busy feed cannot take every
+slot. For a single current headline Tard opens dated articles and favors
+stories with similar headlines from different publishers. This is an
+editorial selection from available sources. “Today” uses the bot's local
+calendar date. When the first articles are blocked or undated, Tard can
+try another publisher within the remaining time and page limits.
 
 When pages are blocked or irrelevant, Tard can spend remaining page slots
 on other publishers discovered with different searches. Site restrictions,
@@ -231,6 +242,10 @@ an article's related pages, including pagination. Direct page bodies bypass
 the shared page and answer caches. The reader checks robots policies on
 each origin, stops on denials and reports access, format, timeout and
 extraction failures separately. Reddit requires configured OAuth access.
+Long articles retain sections from the beginning, middle and end.
+For a specific question, the reader can replace the middle excerpt with
+a more relevant passage. Shortened documents and partial HTTP responses
+are marked incomplete. A partial download stays out of the page cache.
 The HTML reader handles embedded JSON, RSS, XML and ordinary markup.
 For sites requiring scripts, an optional operator managed isolated renderer
 can be enabled with `SEARCH_JS_RENDER_ENABLED=true` and `SEARCH_RENDER_URL`.
@@ -578,6 +593,9 @@ to 20 MB here. Images use the smaller limit described above.
   “Read this aloud: Welcome home!” or reply to text with “read this aloud”
   for a literal reading. “Reply in voice and tell me a short story” requests
   a spoken answer. For short sourced answers, links go in the caption.
+  “Read out loud the top headline of today” looks up a current article
+  and reads its title. Quoted scripts and “say this” still use the words
+  supplied. If voice delivery fails, the sourced answer is sent as text.
   The default `VOICE_REPLY_MODE=auto` also allows short spoken
   demonstrations such as pronunciation or acting a line. Use `explicit`
   for speech only on request. Set it to `voice_notes` to

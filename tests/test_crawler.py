@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from datetime import datetime, timezone
@@ -8,6 +9,8 @@ from services.crawler import (
     PageSection,
     WebCrawler,
     _parse_espn_standings_html,
+    _safe_get_json,
+    _safe_get_text,
     bm25_select_sections,
     condense_search_query,
     detect_news_section,
@@ -18,6 +21,7 @@ from services.crawler import (
     fetch_github_fallback,
     fetch_hn_fallback,
     fetch_package_fallback,
+    fetch_publisher_rss_fallback,
     fetch_stackexchange_fallback,
     fetch_weather_fallback,
     fetch_wikipedia_fallback,
@@ -142,6 +146,38 @@ class CrawlerExtractionTests(unittest.TestCase):
         self.assertEqual(picked[0][0], "Pricing Table")
         self.assertIn("$20", picked[0][1])
 
+    def test_long_sections_are_ranked_by_the_passage_returned(self):
+        text = "General information about our study. " * 90
+        text += "Orchid battery recycling efficiency reached 97 percent."
+        page = extract_page_content(f"<article><p>{text}</p></article>", "https://report.example/study")
+        for size in (180, 1000):
+            selected = bm25_select_sections(page.sections, "Orchid battery recycling efficiency",
+                                            max_chunks=1, max_chars_per_chunk=size)
+            self.assertLessEqual(len(selected[0][1]), size)
+            self.assertIn("97 percent", selected[0][1])
+
+    def test_long_document_preserves_conclusion_and_distinct_similar_paragraphs(self):
+        common = "The latest measurements for each run of this process were independently checked. "
+        body = "".join(f"<p>{common}Run {i}.</p>" for i in range(450))
+        page = extract_page_content(f"<article>{body}</article>", "https://report.example/article")
+        self.assertTrue(page.truncated)
+        self.assertLessEqual(len(page.text), 28000)
+        for number in (0, 1, 225, 449):
+            self.assertIn(f"Run {number}.", page.text)
+
+    def test_huge_paragraph_has_bounded_search_windows_with_the_original_heading(self):
+        filler = "Background information for this trial. " * 3000
+        text = f"Opening. {filler}Orchid recycling reached 97 percent. {filler}Conclusion."
+        page = extract_page_content(f"<article><h2>Trial</h2><p>{text}</p></article>",
+                                    "https://report.example/trial")
+        self.assertTrue(page.truncated)
+        self.assertLessEqual(sum(len(s.text) for s in page.sections), 84000)
+        self.assertTrue(page.sections[0].text.startswith("Opening."))
+        self.assertTrue(page.sections[-1].text.endswith("Conclusion."))
+        selected = bm25_select_sections(page.sections, "Orchid recycling", max_chunks=1)
+        self.assertEqual(selected[0][0], "Trial")
+        self.assertIn("97 percent", selected[0][1])
+
     def test_condense_search_query_distills_conversational_prefix(self):
         self.assertEqual(
             condense_search_query("Can you tell me what is the latest Python version?", "Python"),
@@ -153,6 +189,87 @@ class CrawlerExtractionTests(unittest.TestCase):
 
 
 class CrawlerNetworkAndFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_feed_limit_is_shared_and_atom_uses_the_public_article_link(self):
+        def feed(request):
+            if request.url.host == "www.theguardian.com":
+                items = "".join(f"<item><title>Brief {i}</title><link>https://paper.example/{i}</link></item>"
+                                for i in range(10))
+                return httpx.Response(200, text=f"<rss><channel>{items}</channel></rss>")
+            if request.url.host == "www.aljazeera.com":
+                return httpx.Response(200, text=(
+                    '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Breaking update</title>'
+                    '<link rel="self" href="https://publisher.example/feed.xml"/>'
+                    '<link rel="alternate" href="/news/update"/></entry></feed>'
+                ))
+            if request.url.host == "feeds.npr.org":
+                return httpx.Response(200, text=(
+                    '<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>'
+                    '<title>New report</title><guid>https://regional.example/article</guid>'
+                    '<dc:date>2026-12-29T07:30:00Z</dc:date></item></channel></rss>'
+                ))
+            return httpx.Response(403)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(feed)) as http:
+            hits = await fetch_publisher_rss_fallback(http, "", asyncio.get_running_loop().time() + 4, limit=3)
+        self.assertEqual([hit.url for hit in hits], ["https://paper.example/0",
+                         "https://www.aljazeera.com/news/update", "https://regional.example/article"])
+        self.assertEqual(hits[-1].published_at, datetime(2026, 12, 29, 7, 30, tzinfo=timezone.utc))
+
+    async def test_provider_fetch_has_one_timeout_and_screens_each_redirect(self):
+        paths = []
+
+        async def respond(request):
+            paths.append(request.url.path)
+            if request.url.path == "/slow":
+                await asyncio.sleep(1)
+            if request.url.path == "/large":
+                return httpx.Response(200, content=b'{"v":1}' + b" " * 1_500_000)
+            return httpx.Response(302, headers={"location": "http://127.0.0.1/forbidden"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True) as http:
+            for reader in (_safe_get_text, _safe_get_json):
+                self.assertIsNone(await reader(http, "https://paper.example/feed", None, 1))
+                self.assertIsNone(await asyncio.wait_for(
+                    reader(http, "https://paper.example/slow", None, 0.05), 0.6,
+                ))
+            self.assertIsNone(await _safe_get_json(http, "https://paper.example/large", None, 1))
+            self.assertEqual(await _safe_get_text(http, "https://paper.example/large", None, 1,
+                                                  max_bytes=7), '{"v":1}')
+        self.assertNotIn("/forbidden", paths)
+
+    def test_reader_prefers_explicit_article_publication_over_other_times(self):
+        page = extract_page_content(
+            '<time datetime="2026-12-29"></time><article><h1>River ferry reopens for passengers</h1>'
+            '<time itemprop="dateModified" datetime="2026-12-29"></time>'
+            '<time itemprop="datePublished" datetime="2025-02-01"></time>'
+            '<p>The ferry will resume its normal schedule.</p></article>', "https://paper.example/ferry",
+        )
+        self.assertEqual(page.title, "River ferry reopens for passengers")
+        self.assertEqual(page.published_at, datetime(2025, 2, 1, tzinfo=timezone.utc))
+        self.assertEqual(page.modified_at, datetime(2026, 12, 29, tzinfo=timezone.utc))
+
+    async def test_short_reads_are_partial_and_do_not_poison_the_page_cache(self):
+        calls = []
+        exact = b"Test reports include details. " * 50
+        def respond(request):
+            if request.url.path == "/robots.txt":
+                return httpx.Response(404)
+            calls.append(request.url.path)
+            if request.url.path == "/partial":
+                return httpx.Response(206, content=exact[:1000], headers={"content-type": "text/plain"})
+            return httpx.Response(200, headers={"content-type": "text/plain"},
+                                  content=exact + (b"extra" if calls.count("/report") == 1 else b""))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            crawler = WebCrawler(http_client=http, verify_dns=False, max_bytes=len(exact))
+            for path, status in (("/partial", "partial"), ("/report", "partial"),
+                                 ("/report", "full"), ("/report", "full")):
+                page, doc = await crawler.read_page("https://reports.example" + path, cache=True)
+                self.assertEqual(doc.status, status)
+                self.assertEqual(page.truncated, status == "partial")
+                self.assertEqual(doc.truncated, page.truncated)
+            self.assertEqual(calls, ["/partial", "/report", "/report"])
+
     async def test_paywall_uses_only_public_preview_and_never_retries_denials(self):
         calls = []
         def respond(request):
