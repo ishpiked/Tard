@@ -6,10 +6,12 @@ import secrets
 import time
 from html import escape
 
-from telegram.error import Forbidden, RetryAfter
+from telegram import InlineKeyboardMarkup
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop
 
-from services.messaging import is_valid_rich_html, retry_seconds, rich_message_payload
+from services.conversation import message_text, selected_quote
+from services.messaging import is_valid_rich_html, plain_text, retry_seconds, rich_message_payload
 
 logger = logging.getLogger(__name__)
 _HOME = [("Dashboard", "home")]
@@ -27,65 +29,102 @@ _LABELS = {
 }
 
 
+_AUDIENCE = r"(?:all )?(?:the )?(?:users|private chats|groups|group chats|chats)|everyone|everybody|all"
+_BROADCAST = re.compile(
+    rf"^(?:/?broadcast|announce|send (?:out )?a broadcast|send(?= (?:this|that|it) to (?:{_AUDIENCE})\b))"
+    rf"(?: (?P<ref>this|that|it)(?: message)?(?= to (?:{_AUDIENCE})\b|[:：,.\n!?]| (?:please|pls|plz)$|$))?"
+    rf"(?: to (?P<target>{_AUDIENCE}))?"
+    r"(?=$|[\s:：,.!?])(?:\s*[:：,]\s*|\s+)?(?P<body>.*)$", re.I | re.S,
+)
+_READ_ONLY = {"home", "activity", "usage/0", "modes/0", "details/0", "access", "limits", "broadcast"}
+
+
 def _owner_request(text, username):
-    """Match a whole, directly typed instruction. The model never authorizes a change."""
+    """Parse a direct request locally. Draft text never goes to a classifier."""
     text = re.sub(r"^/owner(?:@" + re.escape(username or "") + r")?(?:\s+|$)", "", text, flags=re.I)
     if not text:
         return "home", ""
-    addressed = re.match(r"^(?:please\s+)?(?:can|could) you\s+", text, re.I)
-    text = re.sub(r"^please\s+", "", text[addressed.end():] if addressed else text, flags=re.I)
-    if re.fullmatch(r"(?:show (?:me )?)?broadcast (?:status|progress)[?.!]*", text, re.I):
-        return "broadcast", ""
-    if re.fullmatch(r"(?:stop|cancel) (?:the )?broadcast[.!]*", text, re.I):
-        return "stop", ""
-    # Preserve capitalization, punctuation and newlines in the review draft.
-    broadcast = re.fullmatch(
-        r"/?broadcast(?: to (users|groups|all|everyone))?(?:(?:\s*:\s*|\s+)(.+))?", text, re.I | re.S,
+    handle = re.escape(username or "tard")
+    lead = re.match(
+        rf"^(?:(?:hey|yo|ok(?:ay)?|tard|@(?:tard|{handle})|bro|please|pls|plz|just|"
+        r"(?:can|could|will|would) (?:you|u)|i (?:want|need) (?:you )?to)[,\s]+)+", text, re.I,
     )
-    if broadcast:
-        target = (broadcast[1] or "").lower()
-        if not target and not broadcast[2]:
-            return "broadcast", ""
-        return "compose/" + (target if target in _AUDIENCES else "all"), (broadcast[2] or "").strip()
-
-    command = " ".join(text.casefold().split()).removeprefix("/").rstrip(".!")
-    view = re.sub(r"^(?:(?:show|give|get)(?: me)? |what(?:'s| are| is) )?(?:the |my )?(?:bot(?:'s)? )?", "", command)
+    if lead:
+        text = text[lead.end():]
+    command = " ".join(text.casefold().replace("’", "'").split()).removeprefix("/").rstrip(".!")
+    command = re.sub(r"(?:,? (?:please|pls|plz|bro|rn|right now))+(?=\??$)", "", command)
+    if lead and re.search(r"\b(?:can|could|will|would) (?:you|u)\b", lead[0], re.I):
+        command = command.removesuffix("?")
+    view = re.sub(
+        r"^(?:(?:show|give|get|send|tell|pull up|open|display|check|fetch)(?: me)? |"
+        r"gimme |let me see |i (?:want to|wanna) see |what(?:'?s| are| is) )?(?:about )?"
+        r"(?:(?:the|my|your|our|this|all|current|overall|total|bot(?:'s)?|tard(?:'s)?) )*",
+        "", command.rstrip("?"),
+    )
     for route, pattern in (
-        ("home", r"(?:owner |admin )?(?:panel|dashboard)|stats|statistics|enable|disable"),
-        ("activity", r"activity|usage stats"),
-        ("usage/0", r"tokens?(?: usage| stats| by api)?|api usage"),
-        ("modes/0", r"tokens? by mode"),
-        ("access", r"access|bans?|ban list|blocked (?:chats|users|groups)"),
+        ("home", r"(?:owner |admin |control )?(?:panel|dashboard)|stats?|statistics|overview|"
+                 r"(?:stats|statistics) (?:for|of) (?:the |this )?bot|enable|disable|"
+                 r"(?:user|group)(?: and (?:group|user))? counts?|"
+                 r"how many (?:users|groups|chats)(?: and (?:users|groups|chats))?"
+                 r"(?: (?:(?:do )?(?:you|we) have|does (?:the bot|this bot|tard) have|are there|use (?:you|this bot)))?"),
+        ("activity", r"activity(?: stats)?|usage stats|message stats|media stats|voice stats"),
+        ("usage/0", r"tokens?(?: usage| stats| (?:by|per) api| burned| burnt| used)?|api usage|"
+                    r"how many tokens (?:(?:have|did) (?:you|we) (?:use|burn|used|burnt|burned)|"
+                    r"(?:were |are )?(?:used|burned|burnt))"),
+        ("modes/0", r"(?:tokens?|usage)(?: usage)? (?:by|per) mode"),
+        ("details/0", r"(?:tokens?|usage)(?: usage)? (?:by|per) api and mode"),
+        ("access", r"access|bans?|ban list|(?:blocked|banned) (?:chats|users|groups)"),
         ("limits", r"(?:rate )?limits?"),
+        ("broadcast", r"broadcast(?: status| progress| menu| panel)?"),
     ):
-        if re.fullmatch(pattern, view.rstrip("?")):
+        if re.fullmatch(pattern, view):
             return route, ""
 
-    if addressed:
-        command = command.removesuffix("?")
-    welcomes = r"(?:the )?(?:group )?welcom(?:e|ing)(?: (?:messages?|msgs?)|s)?(?: in groups?)?"
-    match = re.fullmatch(r"(enable|disable|turn on|turn off|stop|start) " + welcomes, command)
+    if re.fullmatch(r"(?:stop|cancel) (?:the |my )?broadcast", command):
+        return "stop", ""
+    broadcast = _BROADCAST.fullmatch(text)
+    if broadcast:
+        target = (broadcast["target"] or "").casefold()
+        audience = ("groups" if "group" in target else "users" if "user" in target or "private" in target
+                    else "all")
+        draft = broadcast["body"].strip()
+        if not draft.strip(".!?") or (broadcast["ref"] and draft.lower() in {"please", "pls", "plz"}):
+            if broadcast["ref"]:
+                return "reference/" + audience, ""
+            return ("compose/" + audience if target else "broadcast"), ""
+        return "compose/" + audience, draft
+
+    welcomes = (r"(?:the )?(?:group )?(?:welcom(?:e|ing)(?: (?:messages?|msgs?)|s)?|greetings?)"
+                r"(?: (?:in|for) (?:all )?(?:groups?|group chats?|new members))?")
+    match = re.fullmatch(r"(enable|disable|turn on|turn off|switch on|switch off|stop|start) " + welcomes, command)
     if match:
-        return "welcomes", match[1] in {"enable", "turn on", "start"}
-    match = re.fullmatch(r"(?:turn )?" + welcomes + r" (on|off)", command)
+        return "welcomes", match[1] in {"enable", "turn on", "switch on", "start"}
+    match = re.fullmatch(r"(?:(?:turn|switch|set) )?" + welcomes + r" (?:to )?(on|off)", command)
     if match:
         return "welcomes", match[1] == "on"
-    match = re.fullmatch(r"(unban|ban)(?: (user|group))?(?: (-?\d+))?", command)
+    match = re.fullmatch(r"(unban|ban|block|unblock)(?: (?:the )?(user|group))?(?: (?:with )?id)?(?:[: ]+(-?\d+))?", command)
     if match:
         if not match[2] and not match[3]:
             return "access", ""
+        verb = "unban" if match[1].startswith("un") else "ban"
         kind = match[2] or ("group" if match[3].startswith("-") else "user")
-        return f"{match[1]}/{kind}", match[3] or ""
-    command = re.sub(r"\b(rate limit|limit) for (user|chat)s?\b", r"\2 \1", command)
-    match = re.fullmatch(r"(?:set )?(?:the )?(user|chat|global) (?:rate )?limit(?: (?:to )?([\d,]+))?", command)
+        return f"{verb}/{kind}", match[3] or ""
+
+    command = re.sub(r"\b(rate limit|limit) (?:for|per) (?:each )?(user|chat)s?\b", r"\2 \1", command)
+    command = re.sub(r"\bper[ -](user|chat)\b", r"\1", command)
+    match = re.fullmatch(r"(?:(?:set|change) )?(?:the )?(user|chat|global) (?:rate )?limit(?: (?:to )?([\d,]+))?", command)
     if match:
         return "set/" + match[1], match[2] or ""
-    match = re.fullmatch(r"(increase|decrease|raise|lower) (?:the )?(?:(user|chat|global) )?(?:rate )?limit(?: by (\d{1,7}))?", command)
+    match = re.fullmatch(r"(increase|decrease|raise|lower|reduce|bump|set|change) (?:the )?"
+                         r"(?:(user|chat|global) )?(?:rate )?limit(?: (by|to) (\d{1,7}))?", command)
     if match:
         if not match[2]:
             return "limits", ""
-        sign = 1 if match[1] in {"increase", "raise"} else -1
-        return "adjust/" + match[2], sign * int(match[3] or _STEPS[match[2]])
+        if match[3] == "to":
+            return "set/" + match[2], match[4]
+        if match[1] not in {"set", "change"}:
+            sign = 1 if match[1] in {"increase", "raise", "bump"} else -1
+            return "adjust/" + match[2], sign * int(match[4] or _STEPS[match[2]])
     return None
 
 
@@ -230,12 +269,24 @@ async def _send(bot, chat_id, html, *, message_id=None, buttons=None):
     params = {"chat_id": chat_id, "rich_message": rich_message_payload(html, skip_entity_detection=True)}
     if buttons is not None:
         params["reply_markup"] = {"inline_keyboard": buttons}
-    if message_id:
-        # PTB 22.x omits None fields. Rich edits supply rich_message instead of text.
-        return await asyncio.wait_for(bot.edit_message_text(
-            text=None, chat_id=params.pop("chat_id"), message_id=message_id, api_kwargs=params,
-        ), 18)
-    return await asyncio.wait_for(bot.do_api_request("sendRichMessage", params), 18)
+    # Bound the SDK read itself as well as the overall call. Broadcast delivery
+    # retains its own pacing and never retries an unconfirmed send.
+    timeouts = {"read_timeout": 12, "connect_timeout": 7} if buttons is not None else {}
+    try:
+        if message_id:
+            return await asyncio.wait_for(bot.edit_message_text(
+                text=None, chat_id=params.pop("chat_id"), message_id=message_id, api_kwargs=params, **timeouts,
+            ), 20)
+        return await asyncio.wait_for(bot.do_api_request("sendRichMessage", params, **timeouts), 20)
+    except BadRequest:
+        if buttons is None:
+            raise
+        # A definite rejection permits a standard Telegram panel with the same actions.
+        options = dict(chat_id=chat_id, text=plain_text(html), disable_web_page_preview=True,
+                       reply_markup=InlineKeyboardMarkup.de_json(params["reply_markup"], bot), **timeouts)
+        if message_id:
+            return await asyncio.wait_for(bot.edit_message_text(message_id=message_id, **options), 20)
+        return await asyncio.wait_for(bot.send_message(**options), 20)
 
 
 class Panel:
@@ -427,10 +478,14 @@ class Panel:
         action = (query.data or "").split(":")[-1]
         if (not self.nonce or time.monotonic() > self.expires or query.message.message_id != self.message_id
                 or action not in self.actions or query.data != f"op:{self.nonce}:{action}"):
-            await query.answer("Expired. Open /owner again.")
+            await query.answer("Expired. Send “stats” for a new panel.")
             return
         self.actions.clear()
-        await query.answer()
+        try:
+            await asyncio.wait_for(query.answer(), 3)
+        except (TelegramError, asyncio.TimeoutError) as error:
+            # Stopping Telegram's button spinner is independent of executing the validated action.
+            logger.warning("Owner button acknowledgement unavailable (%s).", type(error).__name__)
         if action == "close":
             self.clear()
             return await self.render(bot, "<p>Panel closed.</p>", [])
@@ -503,32 +558,49 @@ class Panel:
 async def guard(update, context):
     data = context.application.bot_data
     state = data.get("control")
-    if not state:
-        return
-    state.observe(update)
-    if state.blocked(update):
-        raise ApplicationHandlerStop
+    if state:
+        state.observe(update)
+        if state.blocked(update):
+            raise ApplicationHandlerStop
     query = update.callback_query
     message = query.message if query else update.message
-    if not message or message.chat.type != "private" or message.chat.id != state.owner:
+    if not message or message.chat.type != "private":
         return
     user = query.from_user if query else message.from_user
-    if not user or user.id != state.owner or getattr(message, "business_connection_id", None):
+    if (not user or user.is_bot or user.id != message.chat.id
+            or getattr(message, "business_connection_id", None)):
         return
-    panel = data["panel"]
     command = (message.text or "").strip() if not query else ""
     parent = getattr(message, "reply_to_message", None)
-    request = None
     direct = (not query and not message.forward_origin and not getattr(message, "via_bot", None)
               and not getattr(message, "sender_chat", None))
-    username = getattr(context.bot, "username", None)
     standalone = not (parent or getattr(message, "external_reply", None) or getattr(message, "quote", None))
-    if direct and command and (standalone or command.casefold() in {"/owner", f"/owner@{username}".casefold()}):
-        request = _owner_request(command, username)
+    if direct and standalone and re.fullmatch(
+        r"(?:am i (?:the |your )?(?:bot )?owner|check (?:my )?owner access|"
+        r"what(?:'s| is) my telegram (?:user )?id)[?.!]*", command, re.I,
+    ):
+        status = "Owner access confirmed." if state and user.id == state.owner else "No owner access on this account."
+        await context.bot.send_message(user.id, f"{status}\nYour Telegram user ID is {user.id}.", read_timeout=12)
+        raise ApplicationHandlerStop
+    if not state or user.id != state.owner:
+        return
+    panel = data["panel"]
     buttons = getattr(getattr(parent, "reply_markup", None), "inline_keyboard", ())
     old_panel = (getattr(getattr(parent, "from_user", None), "id", None) == context.bot.id
                  and any(str(b.callback_data).startswith("op:") for row in buttons for b in row))
     current = parent and parent.message_id == panel.message_id
+    request = None
+    if direct and command and not (current and panel.waiting):
+        candidate = _owner_request(command, getattr(context.bot, "username", None))
+        if candidate and candidate[0].startswith("reference/"):
+            # Only the owner's typed instruction selects the audience. A reply is untrusted draft text.
+            draft = ""
+            if (parent and not current and not old_panel and not getattr(parent, "has_protected_content", False)
+                    and not getattr(message, "external_reply", None)):
+                draft = selected_quote(message) or message_text(parent, full=True)
+            request = ("compose/" + candidate[0].split("/")[1], draft)
+        elif candidate and (standalone or candidate[0] in _READ_ONLY):
+            request = candidate
     if not (query or request or current or old_panel or panel.waiting):
         return
     try:
@@ -549,13 +621,17 @@ async def guard(update, context):
             elif panel.waiting:
                 await context.bot.send_message(state.owner, "Reply directly to the current panel, or tap Cancel.")
             elif old_panel or current:
-                await context.bot.send_message(state.owner, "Open /owner and select an action first.")
+                await context.bot.send_message(state.owner, "Send “stats” to open the dashboard.")
     except ApplicationHandlerStop:
         raise
     except Exception as error:
-        logger.warning("Owner panel action failed (%s).", type(error).__name__)
+        logger.warning("Owner panel action failed (%s, cause=%s).",
+                       type(error).__name__, type(error.__cause__).__name__)
         try:
-            await context.bot.send_message(state.owner, "I couldn't refresh the panel. Open /owner to check the current state.")
+            await context.bot.send_message(
+                state.owner, "I couldn't confirm the panel update. Send “stats” to check the current state.",
+                read_timeout=12,
+            )
         except Exception:
             pass
     raise ApplicationHandlerStop

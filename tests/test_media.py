@@ -471,6 +471,92 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(performance_request("Reply in voice, what is Whisper?")[1], Performance())
         self.assertTrue(performance_request("read this exactly as written in Troy's voice")[1].verbatim)
 
+    def test_voice_switches_are_requests_not_material_for_the_script(self):
+        for text, voice, script in (
+            ("female voice", "diana", None),
+            ("old man voice please", "troy", None),
+            ("can you switch to diana?", "diana", None),
+            ("change your voice to an old man", "troy", None),
+            ("change to Daniel's voice", "daniel", None),
+            ("talk like a girl", "diana", None),
+            ("record this in female voice", "diana", ""),
+            ("say it again in a girl's voice", "diana", ""),
+            ("can u do it again in an old man's voice please", "troy", ""),
+            ("switch to Troy and read this", "troy", ""),
+            ("read it in Diana", "diana", ""),
+            ("read this in a young female voice", "diana", ""),
+            ("say this in a girls voice", "diana", ""),
+            ("female voice: Good morning", "diana", "Good morning"),
+            ("old man voice note: Good morning", "troy", "Good morning"),
+            ("give me a female voice note saying Hello!", "diana", "Hello!"),
+            ("speak in a girl's voice and tell me a joke", "diana", None),
+        ):
+            with self.subTest(text=text):
+                clean, style = performance_request(text)
+                self.assertEqual(style.voice, voice)
+                self.assertEqual(reading_request(clean), script)
+                self.assertTrue(voice_request(clean)[1])
+        for text in ("I want a girl", "Where is Troy?", "How do I change my voice to female?",
+                     "Don't change your voice to Troy", "Tell me about Diana", "What is a female voice?",
+                     "Rewrite this: change voice to Diana", 'She said "use a female voice"'):
+            self.assertEqual(performance_request(text), (text, Performance()))
+        self.assertEqual(reading_request("say this: Switch to Troy"), "Switch to Troy")
+
+    async def test_telegram_voice_corrections_reuse_the_script_and_reset_the_voice(self):
+        clients = self.clients(lambda req: httpx.Response(200, content=_wav()), "groq", backup=False)
+        update, context = self.conversation(_message(), clients)
+        async def request(text, parent=None):
+            message = _message(text=text, reply_to_message=parent)
+            message.reply_voice.return_value = NS(message_id=141)
+            update.effective_message = update.message = message
+            await chat(update, context)
+            message.reply_voice.assert_awaited_once()
+            return json.loads(self.calls[-1].content)
+
+        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.generate_answer") as model:
+            first = await request("say this: The train leaves at noon.")
+            again = await request("female voice instead")
+            voice = _message(voice=self.file)
+            voice.message_id = 141
+            old = await request("say it again like an old man", voice)
+            fresh = await request("say this: New line.")
+            reply = await request("switch to Diana", _message(text="This line only."))
+            self.assertEqual([d["voice"] for d in (first, again, old, fresh, reply)],
+                             ["daniel", "diana", "troy", "daniel", "diana"])
+            self.assertEqual(first["input"], again["input"])
+            self.assertEqual(old["input"], first["input"])
+            self.assertEqual(reply["input"], "This line only.")
+            model.assert_not_awaited()
+
+    async def test_private_voice_followup_does_not_cross_reset(self):
+        from services.conversation import reset_conversation
+
+        clients = self.clients(lambda req: httpx.Response(200, content=_wav()), "groq", backup=False)
+        update, context = self.conversation(_message(text="say this: Former line."), clients)
+        update.message.reply_voice.return_value = NS(message_id=12)
+        with patch("handlers.chat._keep_typing", AsyncMock()):
+            await chat(update, context)
+            self.assertTrue(context.chat_data["recent_recordings"])
+            reset_conversation(context, update)
+            self.assertFalse(context.chat_data["recent_recordings"])
+            update.effective_message = update.message = _message(text="say it again in a female voice")
+            await chat(update, context)
+            update.message.reply_voice.assert_not_awaited()
+            self.assertNotIn("Former line", str(context.chat_data))
+
+    async def test_pending_voice_selection_survives_a_script_and_allows_override(self):
+        clients = self.clients(lambda req: httpx.Response(200, content=_wav()), "groq", backup=False)
+        update, context = self.conversation(_message(), clients)
+        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.generate_answer") as model:
+            for text in ("record a vn for me", "use a female voice", "say this: First line.",
+                         "record a vn in a female voice", "say this in Daniel's voice: Second line."):
+                update.effective_message = update.message = _message(text=text)
+                await chat(update, context)
+        model.assert_not_awaited()
+        notes = [json.loads(r.content) for r in self.calls]
+        self.assertEqual([(note["voice"], note["input"]) for note in notes],
+                         [("diana", "First line."), ("daniel", "Second line.")])
+
     async def test_reply_script_is_reframed_before_tts_without_chat_history(self):
         source = "The train is 40 minutes late. What a surprise."
         edited = "[mock sympathy] What a surprise. [deadpan] The train is 40 minutes late."

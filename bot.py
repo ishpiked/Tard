@@ -243,8 +243,8 @@ def build_application(bot_token):
         .build()
     )
 
-    if OWNER_ID:
-        app.add_handler(TypeHandler(Update, guard), group=-4)
+    # The private account check also explains a missing owner configuration.
+    app.add_handler(TypeHandler(Update, guard), group=-4)
     app.add_handler(TypeHandler(Update, stop_message_generation), group=-2)
     app.add_handler(TypeHandler(Update, ingest_group_message), group=-1)
     app.add_handler(

@@ -381,6 +381,18 @@ a broadcast. Forwarded requests and group messages cannot operate the panel.
 Sending a broadcast always requires a button confirmation.
 Buttons expire after ten minutes. Opening a new panel invalidates the old one.
 
+Send “am I the owner?” privately to check access and see your own Telegram
+user ID. The check works even when administration is disabled. It never
+reveals someone else's ID or grants access.
+
+No command is required. Try “show me your stats”, “how many users do we
+have?”, “tokens by mode”, “raise the user rate limit by 2”, “turn off
+group welcomes” or “show banned users”. The bot handles these requests
+locally. If you omit the scope of a rate change, it opens the limits panel.
+To reuse an existing message, reply with “broadcast this to groups”.
+The preview uses the selected quote when present. You can also type
+“broadcast to users: Maintenance starts at noon.” and review the draft.
+
 * **Dashboard** shows known users and groups, broadcast reach, text inputs and replies,
   voice notes, reported tokens, the number of bans and welcome status. It
   includes the update time and a shortcut to any active broadcast. The
@@ -615,6 +627,12 @@ to 20 MB here. Images use the smaller limit described above.
   Daniel by default and for a younger man's voice. Ask for Troy or an older
   man's voice, or Diana or a female voice. The choice applies only to that
   recording. “Say it sarcastically” changes the delivery and keeps Daniel.
+  Try “female voice: Good morning” or reply to text with “read this as an
+  old man”. In a private chat, “female voice instead” or “say it again
+  like an old man” can reuse the preceding text recording. Tard keeps the
+  source text for this correction in memory for up to two minutes, limited
+  to 8,000 characters. The next chat turn or `/reset` clears it. Audio
+  files, protected content and forwarded messages are excluded.
   If the editing pass times out or fails validation, Tard uses the cleaned
   original for the affected part. Long scripts share a bounded editing budget.
   Tard automatically continues long scripts in ordered voice notes of up

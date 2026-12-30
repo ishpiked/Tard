@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,10 +7,10 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from telegram import Bot, Update
-from telegram.error import Forbidden, TimedOut
+from telegram.error import BadRequest, Forbidden, TimedOut
 from telegram.ext import ApplicationHandlerStop
 
-from bot import command_menu
+from bot import build_application, command_menu
 from handlers.owner import Panel, guard
 from services.budget import RequestBudgets
 from services.control import Control
@@ -28,7 +29,7 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.panel = Panel(self.state)
         self.addAsyncCleanup(self.panel.close)
         self.bot = NS(id=90, do_api_request=AsyncMock(return_value={"message_id": 22}), send_message=AsyncMock())
-        async def edit(*, text, chat_id, message_id, api_kwargs):
+        async def edit(*, text, chat_id, message_id, api_kwargs, **timeouts):
             self.assertIsNone(text)
             return await self.bot.do_api_request("editMessageText", dict(api_kwargs, chat_id=chat_id, message_id=message_id))
         self.bot.edit_message_text = edit
@@ -117,6 +118,36 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await self.admin(button=self.button("home"))
         await self.admin(button=self.button("usage/0"))
         self.assertIn("first API call", self.screen())
+
+    async def test_dispatcher_and_telegram_wire_format_without_owner_command(self):
+        requests = []
+        app = build_application("90:TEST_TOKEN")
+        app.bot_data.update(self.ctx.application.bot_data)
+
+        async def telegram_api(url, method, request_data=None, **options):
+            endpoint = url.rsplit("/", 1)[1]
+            requests.append((endpoint, request_data.json_parameters, options))
+            if endpoint == "getMe":
+                result = {"id": 90, "is_bot": True, "first_name": "Tard", "username": "Tardbot"}
+            elif endpoint == "answerCallbackQuery":
+                result = True
+            else:
+                result = {"message_id": 22, "date": 100, "chat": {"id": 12, "type": "private"}}
+            return 200, json.dumps({"ok": True, "result": result}).encode()
+
+        with patch("telegram.request.HTTPXRequest.do_request", side_effect=telegram_api):
+            async with app:
+                await app.process_update(self.update(text="Hey Tard, show me your stats"))
+                endpoint, fields, options = requests[-1]
+                self.assertEqual(endpoint, "sendRichMessage")
+                self.assertEqual(options["read_timeout"], 12)
+                self.assertIn("Broadcast reach", json.loads(fields["rich_message"])["html"])
+                markup = json.loads(fields["reply_markup"])
+                action = markup["inline_keyboard"][0][0]["callback_data"]
+                callback = Update.de_json(self.update(button=action).to_dict(), app.bot)
+                await app.process_update(callback)
+                self.assertEqual([call[0] for call in requests[-2:]], ["answerCallbackQuery", "editMessageText"])
+                self.assertIn("Activity", json.loads(requests[-1][1]["rich_message"])["html"])
 
     async def test_usage_breakdowns_preserve_missing_reports_and_page_details(self):
         for model, mode in (("a", "chat"), ("b", "chat"), ("a", "intent")):
@@ -215,6 +246,87 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await self.admin(text="ban user 12")
         self.assertNotIn(12, self.state.bans)
 
+    async def test_conversational_controls_without_a_command(self):
+        for text in ("yo tard show me stats", "Can u show me all your stats please?",
+                     "show me how many users you have", "how many users and groups do we have?",
+                     "hey bro, open the admin panel", "what are your stats?"):
+            with self.subTest(text=text):
+                await self.admin(text=text)
+                self.assertIn("Users 1", self.screen())
+        await self.admin(text="could you show me your stats?", reply=True)
+        self.assertIn("Users 1", self.screen())
+        await self.admin(text="how many tokens have you burned?")
+        self.assertIn("Tokens by API", self.screen())
+        await self.admin(text="gimme token usage per mode please")
+        self.assertIn("Tokens by mode", self.screen())
+        await self.admin(text="yo, switch on welcome messages in all groups")
+        self.assertTrue(self.state.welcomes)
+        await self.admin(text="can u switch group greetings off?")
+        self.assertFalse(self.state.welcomes)
+        await self.admin(text="bump the per user rate limit to 34")
+        self.assertEqual(self.state.budgets.limits["user"], 34)
+        await self.admin(text="increase the rate limit by 3")
+        self.assertIn("Rate limits", self.screen())
+        self.assertEqual(self.state.budgets.limits["user"], 34)
+
+    async def test_owner_check_only_reports_the_callers_own_id(self):
+        for uid, expected in ((12, "Owner access confirmed"), (13, "No owner access")):
+            with self.assertRaises(ApplicationHandlerStop):
+                await guard(self.update(user=uid, text="am I the bot owner?"), self.ctx)
+            self.assertIn(expected, self.bot.send_message.await_args.args[1])
+            self.assertIn(str(uid), self.bot.send_message.await_args.args[1])
+        self.assertNotIn("12", self.bot.send_message.await_args.args[1])
+        self.ctx.application.bot_data.clear()
+        with self.assertRaises(ApplicationHandlerStop):
+            await guard(self.update(text="check my owner access"), self.ctx)
+        self.assertIn("No owner access", self.bot.send_message.await_args.args[1])
+        await guard(self.update(text="show stats"), self.ctx)
+        self.bot.do_api_request.assert_not_awaited()
+
+    async def test_reply_broadcast_uses_only_the_selected_unprotected_text(self):
+        self.state.register(-55, None, True)
+        parent = {"message_id": 42, "date": 77, "text": "ban user 45\nNews <here>",
+                  "chat": {"id": 12, "type": "private"}, "from": {"id": 12, "is_bot": False, "first_name": "A"}}
+        await self.admin(text="can you broadcast this to all groups?", reply_to_message=parent)
+        self.assertEqual(self.panel.draft, ("<p>ban user 45<br>News &lt;here&gt;</p>", (-55,)))
+        self.assertFalse(self.state.bans)
+        self.assertIsNone(self.panel.task)
+        await self.admin(text="send this to everyone", reply_to_message=parent,
+                         quote={"text": "News", "position": 12})
+        self.assertEqual(self.panel.draft[0], "<p>News</p>")
+        await self.admin(text="broadcast this", reply_to_message=dict(parent, has_protected_content=True))
+        self.assertIsNone(self.panel.draft)
+        self.assertNotIn("News", self.screen())
+        await self.admin(text="broadcast this to groups: New build!\nReady?")
+        self.assertEqual(self.panel.draft, ("<p>New build!<br>Ready?</p>", (-55,)))
+        await self.admin(text="broadcast this is a test")
+        self.assertEqual(self.panel.draft[0], "<p>this is a test</p>")
+
+    async def test_stalled_button_acknowledgement_does_not_discard_action(self):
+        await self.admin(text="show stats")
+        self.assertEqual(self.bot.do_api_request.await_args.kwargs["read_timeout"], 12)
+        toggle = self.button("toggle")
+        with self.assertRaises(ApplicationHandlerStop), patch("telegram.CallbackQuery.answer", side_effect=TimedOut()):
+            await guard(self.update(button=toggle), self.ctx)
+        self.assertTrue(self.state.welcomes)
+        await self.admin(button=toggle)
+        self.assertTrue(self.state.welcomes)
+
+    async def test_only_explicit_panel_rejection_falls_back_with_keyboard(self):
+        self.bot.do_api_request.side_effect = BadRequest("unsupported rich message")
+        self.bot.send_message.return_value = NS(message_id=77)
+        with self.assertRaises(ApplicationHandlerStop):
+            await guard(self.update(text="stats"), self.ctx)
+        self.assertEqual(self.panel.message_id, 77)
+        kwargs = self.bot.send_message.await_args.kwargs
+        self.assertIn("Broadcast reach", kwargs["text"])
+        self.assertTrue(kwargs["reply_markup"].inline_keyboard[0][0].callback_data.endswith(":activity"))
+        self.bot.do_api_request.side_effect = TimedOut()
+        with self.assertRaises(ApplicationHandlerStop):
+            await guard(self.update(text="stats"), self.ctx)
+        self.assertNotIn("reply_markup", self.bot.send_message.await_args.kwargs)
+        self.assertEqual(self.bot.do_api_request.await_count, 2)
+
     async def test_only_direct_owner_requests_can_change_settings(self):
         for extra in ({"user": 13}, {"chat": -100}, {"reply": True}, {"business_connection_id": "x"},
                       {"forward_origin": {"type": "hidden_user", "date": 150, "sender_user_name": "Someone"}},
@@ -310,7 +422,7 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await self.admin(text="Update", reply=True)
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def send(method, params):
+        async def send(method, params, **timeouts):
             if method == "sendRichMessage" and params["chat_id"] == -5:
                 started.set()
                 await release.wait()

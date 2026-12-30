@@ -496,6 +496,10 @@ def reset_conversation(context, update):
     for recording in tuple(pending_scripts):
         if recording[0] == key:
             del pending_scripts[recording]
+    recent = context.chat_data.get("recent_recordings", {})
+    for recording in tuple(recent):
+        if recording[0] == key:
+            recent.pop(recording)[2].cancel()
     clear_discussion(context.chat_data, key)
     if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
         message_id = getattr(update.effective_message, "message_id", None)

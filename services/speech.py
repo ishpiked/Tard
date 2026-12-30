@@ -131,7 +131,25 @@ def reading_request(text, decision=None):
     return None
 
 
-def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None, style=Performance()):
+def remember_recording(data, scope, speaker, message, sent, script):
+    """Allow an immediate voice correction for a delivered private text reading."""
+    parent = getattr(message, "reply_to_message", None)
+    if (not speaker or not sent or len(script) > 8000 or getattr(message, "external_reply", None)
+            or any(getattr(item, "forward_origin", None) or getattr(item, "has_protected_content", False)
+                   for item in (message, parent))):
+        return
+    recent = data.setdefault("recent_recordings", {})
+    key = scope, speaker
+    if old := recent.pop(key, None):
+        old[2].cancel()
+    if len(recent) >= 8:
+        recent.pop(next(iter(recent)))[2].cancel()
+    timer = asyncio.get_running_loop().call_later(120, recent.pop, key, None)
+    recent[key] = (sent, script, timer)
+
+
+def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None,
+                   style=Performance(), styled=False, selection=False):
     """A pending recording consumes only the next eligible turn from this speaker."""
     now = time.monotonic()
     pending = data.setdefault("recordings", {})
@@ -140,10 +158,24 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
             del pending[key]
     key = (scope, speaker)
     waiting = pending.pop(key, None)
+    recent = data.get("recent_recordings", {}).pop(key, None)
+    if recent:
+        recent[2].cancel()
     if (not speaker or has_media or not text or getattr(message, "forward_origin", None)
             or getattr(message, "has_protected_content", False) or getattr(message, "edit_date", None)):
         return None
     reading = reading_request(text)
+    parent = getattr(message, "reply_to_message", None)
+    if (recent and not getattr(message, "external_reply", None) and not getattr(message, "quote", None)
+            and not getattr(parent, "has_protected_content", False)
+            and (not parent or getattr(parent, "message_id", None) in recent[0])
+            and (selection or (reading == "" and re.search(r"\b(?:it|that)\b", text, re.I)))):
+        return "reading", recent[1], style
+    if waiting and selection:
+        pending[key] = (now + 120, style)
+        return "direct", "Got it. Send me the words to record.", style
+    if waiting and reading and not styled and not parent and not getattr(message, "external_reply", None):
+        return "reading", reading, waiting[1]
     if (not getattr(message, "reply_to_message", None) and not getattr(message, "external_reply", None)
             and not getattr(message, "quote", None) and reading == ""):
         if (previous and previous.get("speaker") == speaker and previous.get("at") is not None

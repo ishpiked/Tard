@@ -62,7 +62,9 @@ from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.slang import add_slang_hint
 from services.narration import performance_request
-from services.speech import deliver_voice, direct_voice, reading_request, recording_turn, spoken_answer, voice_request
+from services.speech import (
+    deliver_voice, direct_voice, reading_request, recording_turn, remember_recording, spoken_answer, voice_request,
+)
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
 
@@ -260,13 +262,18 @@ async def chat(
                 intent_text = strip_bot_triggers(current_text, username)
                 if intent_text == "(The latest message only mentions the bot.)":
                     intent_text = ""
-                intent_text, style = performance_request(intent_text)
+                original = intent_text
+                intent_text, style = performance_request(original)
+                styled = original != intent_text
+                selection = intent_text == "speak" and styled
+                if selection and (getattr(message, "reply_to_message", None) or getattr(message, "quote", None)):
+                    intent_text = "read this aloud"
                 prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
                 scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
                 recording = recording_turn(
                     context.chat_data, scope, speaker_key(update), message,
                     intent_text, style=style, has_media=bool(media or attachment(message)),
-                    previous=prior[-1] if prior and not group else None,
+                    previous=prior[-1] if prior and not group else None, styled=styled, selection=selection,
                 )
                 if recording:
                     decision, prepared = None, Prepared(**{recording[0]: recording[1]})
@@ -282,7 +289,9 @@ async def chat(
                     )
                 if prepared:
                     if prepared.spoken:
-                        prepared.request, style = performance_request(prepared.request)
+                        transcript = prepared.request
+                        prepared.request, style = performance_request(transcript)
+                        styled = prepared.request != transcript
                     if prepared.formatted:
                         await send_answer(message, prepared.formatted, context.bot)
                         count(context, "text out")
@@ -294,6 +303,10 @@ async def chat(
                             typing_task.cancel()
                             sent, remaining = await _record_voice(context, scope, message, spoken, style)
                             if not remaining:
+                                if (not group and not prepared.spoken and not media and not attachment(message)
+                                        and not attachment(getattr(message, "reply_to_message", None))
+                                        and history_version == conversation_version(context, update)):
+                                    remember_recording(context.chat_data, scope, speaker_key(update), message, sent, spoken)
                                 return
                             notice = ("I couldn't finish the recording. Here's the rest." if sent else
                                       "I couldn't send a voice note. Here's the text.")
@@ -611,7 +624,7 @@ async def chat(
                 delivered = None
                 fallback = answer
                 voice_ids = ()
-                notify = wants_voice and direct_voice(intent_text)
+                notify = wants_voice and (styled or direct_voice(intent_text))
                 if wants_voice and not getattr(message, "has_protected_content", False):
                     outcome = getattr(lookup, "outcome", None)
                     spoken = spoken_answer(
@@ -621,6 +634,9 @@ async def chat(
                         voice_ids, remaining = await _record_voice(context, scope, message, spoken, style)
                         if not remaining:
                             delivered = voice_ids
+                            if (not group and not prepared and not media and not video
+                                    and history_version == conversation_version(context, update)):
+                                remember_recording(context.chat_data, scope, speaker_key(update), message, voice_ids, spoken)
                         elif voice_ids:
                             fallback = remaining
                         notify = notify or search_request is not None
