@@ -27,6 +27,7 @@ from bot import (
 from handlers.chat import chat
 from handlers.guest import answer_guest_query, guest_chat
 from handlers.reset import reset
+from handlers.start import start
 from services.addressing import is_addressed
 from services.conversation import (
     conversation_history,
@@ -911,6 +912,56 @@ class ChatHandlerTests(unittest.IsolatedAsyncioTestCase):
             chat_data={},
             application=SimpleNamespace(bot_data={"model_client": object()}),
         )
+
+    async def test_private_start_uses_only_recent_complete_turns_without_the_link_payload(self):
+        from services.user import history_request
+
+        bot = self.SendingBot()
+        bot.id, bot.send_chat_action = 99, AsyncMock()
+        context = self.make_context(bot)
+        update = self.make_update("/start never_send_this_payload")
+        update.message.message_id = 30
+        history = conversation_history(context, update)
+        for mid, text in enumerate(("Too old", "Let's go hiking", "Which trail?", "My password is private",
+                                    "Different speaker", "Not delivered yet"), 1):
+            record_turn(history, history_request(update, context, text), "<p>How about the ridge?</p>",
+                        speaker=19 if mid == 5 else 18, message_id=mid, answer_ids=[31 if mid == 6 else mid + 10])
+        history[0]["answered_at"] -= 90000
+        update.message.reply_to_message = FakeMessage("Do not include this parent", message_id=29)
+        with patch("handlers.start.generate_answer", return_value="Still up for the ridge?") as model:
+            await start(update, context)
+        messages = model.await_args.args[0]
+        details = json.loads(messages[-1]["content"].split("\n", 1)[1])
+        self.assertEqual(details["intent"], "private_start")
+        self.assertEqual([t["user"] for t in details["recent_private_turns"]], ["Let's go hiking", "Which trail?"])
+        self.assertIn("UTC offset", messages[2]["content"])
+        self.assertNotIn("never_send_this_payload", str(messages))
+        self.assertNotIn("Do not include this parent", str(messages))
+        self.assertEqual(len(history), 6)
+        self.assertEqual(len(bot.rich_payloads), 1)
+        self.assertIn("Still up for the ridge?", bot.rich_payloads[0]["parameters"]["rich_message"]["html"])
+
+    async def test_start_varies_openings_and_drops_a_greeting_after_reset(self):
+        from services.conversation import reset_conversation
+
+        bot = self.SendingBot()
+        bot.id, bot.send_chat_action = 99, AsyncMock()
+        context = self.make_context(bot)
+        update = self.make_update("/start")
+        with patch("handlers.start.generate_answer", return_value="Hey, Alex.") as model:
+            await start(update, context)
+            self.assertIn("No prior discussion", model.await_args.args[0][1]["content"])
+            await start(update, context)
+            self.assertIn("Hey, Alex.", model.await_args.args[0][-1]["content"])
+
+        async def reset_in_flight(*args):
+            reset_conversation(context, update)
+            return "Outdated"
+
+        with patch("handlers.start.generate_answer", side_effect=reset_in_flight):
+            await start(update, context)
+        self.assertEqual(len(bot.rich_payloads), 2)
+        self.assertFalse(context.chat_data.get("group_event_replies"))
 
     async def test_history_commits_only_after_successful_delivery(self):
         bot = self.SendingBot()
@@ -2121,6 +2172,32 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             rich_calls[0]["parameters"],
         )
         fallback.assert_not_called()
+
+    async def test_guest_start_uses_only_supplied_context_and_skips_research(self):
+        chat = {"id": -20, "type": "group"}
+        update = Update.de_json({"update_id": 54, "guest_message": {
+            "message_id": 8, "date": 1, "guest_query_id": "guest", "chat": chat,
+            "from": {"id": 18, "is_bot": False, "first_name": "Alex"},
+            "text": "/start@tardbot payload_to_ignore",
+            "reply_to_message": {"message_id": 7, "date": 1, "chat": chat, "text": "Quiz night"},
+        }}, self.bot)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(username="tardbot", answer_guest_query=self.bot.answer_guest_query),
+            application=SimpleNamespace(bot_data={"model_client": object()}),
+            chat_data={"conversation_histories": {(-20, 0): ["Unrelated history"]}},
+        )
+        with (
+            patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+            patch("handlers.guest.route_turn", new_callable=AsyncMock) as route,
+            patch("handlers.guest.generate_answer", return_value="Hey, quiz crew.") as model,
+        ):
+            await guest_chat(update, context)
+        route.assert_not_awaited()
+        messages = model.await_args.args[0]
+        self.assertIn("Quiz night", str(messages))
+        self.assertNotIn("Unrelated history", str(messages))
+        self.assertNotIn("payload_to_ignore", str(messages))
+        self.assertTrue(self.request.calls[-1]["url"].endswith("/answerGuestQuery"))
 
     async def test_guest_update_flows_through_context_model_and_rich_payload(self):
         client = ModelTests.StreamClient([

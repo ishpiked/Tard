@@ -13,6 +13,7 @@ from telegram.constants import ChatType
 
 from handlers.memory import ingest_group_message, memory_command
 from handlers.chat import chat as chat_handler
+from handlers.start import start
 from services.budget import check_input_budget
 from services.conversation import (
     conversation_history, conversation_lock, record_turn, reset_conversation, scope_key,
@@ -1117,6 +1118,56 @@ class GroupMemoryIngestionTests(unittest.IsolatedAsyncioTestCase):
         update.effective_message.is_topic_message = None
         update.effective_message.reply_to_message = parent
         return update
+
+    async def test_group_start_uses_only_earlier_public_lines_in_this_topic(self):
+        context = self.context
+        context.bot.send_chat_action = AsyncMock()
+        for update in (
+            self.update(1, "Forgotten after reset"),
+            self.update(2, "Let's try the coastal path."),
+            self.update(3, "Other plans", topic=6),
+            self.update(4, "Meet @someone at the gate"),
+            self.update(5, "Protected", has_protected_content=True),
+            self.update(6, "See https://example.org/private"),
+            self.update(8, "Not yet"),
+        ):
+            await ingest_group_message(update, context)
+        context.chat_data["discussion_after"] = {(-300, 4): 1}
+        command = self.update(7, "/start@tardbot")
+        with (
+            patch("handlers.start.generate_answer", return_value="Coastal path, then?") as model,
+            patch("handlers.start.send_answer", AsyncMock()) as send,
+        ):
+            await start(command, context)
+            messages = model.await_args.args[0]
+            details = json.loads(messages[-1]["content"].split("\n", 1)[1])
+            self.assertEqual(details["intent"], "group_start")
+            self.assertEqual(details["recent_group_discussion"], [{"text": "Let's try the coastal path."}])
+            self.assertNotIn("Other plans", str(messages))
+            self.assertNotIn("example.org", str(messages))
+            self.assertEqual(context.bot.send_chat_action.await_args.kwargs["message_thread_id"], 4)
+            context.application.bot_data["group_welcomes"] = False
+            await start(command, context)
+            self.assertEqual(send.await_count, 1)
+            model.assert_awaited_once()
+
+    async def test_start_obeys_memory_pause_and_welcome_change_during_generation(self):
+        context = self.context
+        context.bot.send_chat_action = AsyncMock()
+        await ingest_group_message(self.update(1, "Earlier discussion"), context)
+        await self.store.set_enabled(-300, False, 12)
+
+        async def disable(messages, client):
+            context.application.bot_data["group_welcomes"] = False
+            return "Hey"
+
+        with (
+            patch("handlers.start.generate_answer", side_effect=disable) as model,
+            patch("handlers.start.send_answer", AsyncMock()) as send,
+        ):
+            await start(self.update(2, "/start@tardbot"), context)
+            self.assertNotIn("Earlier discussion", str(model.await_args.args[0]))
+            send.assert_not_awaited()
 
     async def test_movie_decision_survives_interleaved_chatter_without_passive_work(self):
         context = self.context

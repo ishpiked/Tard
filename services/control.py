@@ -175,9 +175,22 @@ class Control:
         actor = msg.from_user if msg and chat.type == "private" else chat
         self.register(chat.id, getattr(actor, "username", None), active)
 
+    def _eligible_chats(self):
+        return (cid for cid, (_, active) in self.contacts.items() if active and cid not in self.bans)
+
+    def audience_counts(self):
+        """Count reachable chats without creating recipient snapshots for panel views."""
+        users = groups = 0
+        for cid in self._eligible_chats():
+            if cid > 0:
+                users += 1
+            else:
+                groups += 1
+        return {"users": users, "groups": groups, "all": users + groups}
+
     def audience(self, target):
-        return tuple(cid for cid, (_, active) in self.contacts.items()
-                     if active and cid not in self.bans and (target == "all" or (cid > 0) == (target == "users")))
+        return tuple(cid for cid in self._eligible_chats()
+                     if target == "all" or (cid > 0) == (target == "users"))
 
     def api(self, provider, model, mode, usage=None):
         key = provider, model, mode

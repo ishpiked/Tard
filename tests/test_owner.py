@@ -71,6 +71,32 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         return next(b["callback_data"] for row in payload["reply_markup"]["inline_keyboard"]
                     for b in row if b["callback_data"].endswith(":" + action))
 
+    async def test_panel_highlights_one_summary_and_reserves_snapshots_for_review(self):
+        self.state.register(14, None, False)
+        self.state.register(-28, None, True)
+        self.state.bans.add(-28)
+        self.state.totals["text in"] = 1234567
+        with patch.object(self.state, "audience", side_effect=AssertionError("Premature snapshot")):
+            await self.admin()
+            self.assertIn("Text inputs 1,234,567", self.screen())
+            payload = self.bot.do_api_request.await_args.args[1]
+            html = payload["rich_message"]["html"]
+            self.assertEqual(html.count("<blockquote>"), 1)
+            self.assertIn("<h2>", html)
+            self.assertIn("<tg-time ", html)
+            rows = payload["reply_markup"]["inline_keyboard"]
+            self.assertEqual([b["text"] for row in rows for b in row if b.get("style")], ["New broadcast"])
+            await self.admin(button=self.button("broadcast"))
+            self.assertIn("Broadcast · 1 of 3", self.screen())
+            await self.admin(button=self.button("compose/users"))
+            self.assertIn("Broadcast · 2 of 3", self.screen())
+        await self.admin(text="A <quick> update", reply=True)
+        self.assertIn("Broadcast · 3 of 3", self.screen())
+        self.assertEqual(self.panel.draft, ("<p>A &lt;quick&gt; update</p>", (12,)))
+        self.assertEqual(self.state.audience_counts(), {"users": 1, "groups": 0, "all": 1})
+        self.assertEqual(self.bot.do_api_request.await_args.args[1]["reply_markup"]
+                         ["inline_keyboard"][0][0]["style"], "success")
+
     async def test_dashboard_separates_known_chats_reach_and_activity(self):
         self.state.register(13, None, False)
         self.state.register(-25, None, True)
@@ -106,6 +132,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Groq\nNo token data · 1 call", self.screen())
         self.assertIn("80.3%", self.screen())
         self.assertIn("Share of 1,570 reported tokens", self.screen())
+        self.assertIn("5 of 7 calls reported usage", self.screen())
+        self.assertNotIn("█", self.screen())
         await self.admin(button=self.button("modes/0"))
         self.assertIn("Chat\n1,050 tokens · 3 calls", self.screen())
         self.assertIn("800 in · 40 out (partial)", self.screen())

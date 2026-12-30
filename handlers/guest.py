@@ -29,6 +29,7 @@ from services.conversation import (
     reply_context,
     strip_bot_triggers,
 )
+from services.greetings import GUEST_GREETING
 from services.images import ImageUnavailable, request_image
 from services.messaging import (
     MAX_RICH_MESSAGE_LENGTH,
@@ -430,10 +431,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 guest_message.text,
             )
         ):
-            request_text = (
-                "Write only a brief, casual greeting. Do not mention commands, "
-                "handlers, features, or how the bot works."
-            )
+            request_text = "/start"
         else:
             request_text = guest_request_text(guest_message)
 
@@ -580,6 +578,22 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
     count_input(context, guest)
+    if request_text == "/start":
+        try:
+            request = await user_message(update, context, "/start", include_discussion=False)
+            answer = await generate_answer([
+                {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GUEST_GREETING},
+                request,
+            ], context.application.bot_data["model_client"])
+        except InputBudgetExceeded:
+            answer = INPUT_TOO_LARGE_MESSAGE
+        except Exception as error:
+            log_generation_error(error)
+            answer = generation_failure(error)
+        if not isinstance(answer, str) or not answer.strip():
+            answer = generation_failure()
+        return await _deliver_guest(update, context, answer, edit_stream, edit_task)
+
     media = request_image(guest)
     typed = latest_request_text(guest_request_text(guest), getattr(context.bot, "username", None))
     intent_text = "" if typed == "(The latest message only mentions the bot.)" else typed
@@ -708,6 +722,10 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         recovered = lookup.recovered_briefing() if isinstance(lookup, WebLookup) else ""
         answer = recovered or (BUDGET_LIMIT_MESSAGE if answer == BUDGET_LIMIT_MESSAGE else generation_failure())
 
+    await _deliver_guest(update, context, answer, edit_stream, edit_task)
+
+
+async def _deliver_guest(update, context, answer, edit_stream, edit_task):
     try:
         if edit_stream is not None:
             await edit_stream.finish(answer)

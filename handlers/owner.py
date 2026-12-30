@@ -18,6 +18,7 @@ _AUDIENCES = {"users": "Private chats", "groups": "Groups", "all": "All chats"}
 _USAGE_VIEWS = {"usage": "By API", "modes": "By mode", "details": "API and mode"}
 _SCOPES = {"user": "User", "chat": "Chat", "global": "Global"}
 _STEPS = {"user": 1, "chat": 5, "global": 10}
+_BUTTON_STYLES = {"broadcast": "primary", "confirm": "success", "stop": "danger"}
 _LABELS = {
     "nvidia": "NVIDIA", "openrouter": "OpenRouter", "ocr": "Document reading",
     "speech": "Voice generation", "transcribe": "Transcription", "identify": "Song recognition",
@@ -88,26 +89,28 @@ def _owner_request(text, username):
     return None
 
 
-def _page(title, *blocks, footer=""):
+def _page(title, *blocks, highlight="", footer=""):
+    card = f"<blockquote>{highlight}</blockquote>" if highlight else ""
     body = "".join(f"<p>{block}</p>" for block in blocks if block)
-    return f"<h3>{title}</h3>{body}" + (f"<footer>{footer}</footer>" if footer else "")
+    return f"<h3>{title}</h3>{card}{body}" + (f"<footer>{footer}</footer>" if footer else "")
 
 
 def _quantity(number, unit):
     return f"{number:,} {unit}" + ("" if number == 1 else "s")
 
 
-def _meter(value, total):
-    """Pair a compact bar with a percentage for narrow screens."""
-    if not total:
-        return ""
-    filled = round(12 * value / total)
+def _percent(value, total):
     percent = f"{100 * value / total:.1f}".removesuffix(".0")
     if value and percent == "0":
         percent = "&lt;0.1"
     elif value < total and percent == "100":
         percent = "&gt;99.9"
-    return f"<code>{'█' * filled}{'░' * (12 - filled)}</code>  {percent}%"
+    return f"{percent}%"
+
+
+def _meter(value, total):
+    filled = round(12 * value / total)
+    return f"<code>{'█' * filled}{'░' * (12 - filled)}</code>  {_percent(value, total)}"
 
 
 def _pagination(route, offset, size, count):
@@ -124,42 +127,45 @@ def _pagination(route, offset, size, count):
 def _summary(state, progress=""):
     users = sum(cid > 0 for cid in state.contacts)
     groups = len(state.contacts) - users
-    reach = len(state.audience("all"))
+    reach = state.audience_counts()["all"]
     totals = state.totals
     tokens = sum(row[-1] for row in state.usage.values())
     token_line = f"Reported tokens <b>{tokens:,}</b>" if tokens else "No token reports yet"
-    coverage = _meter(reach, len(state.contacts))
-    highlight = f"<blockquote><b>Broadcast in progress</b><br/>{progress}</blockquote>" if progress else ""
+    if progress:
+        highlight = f"<b>Broadcast in progress</b><br/>{progress}"
+    else:
+        highlight = f"<b>Broadcast reach</b> · {_quantity(reach, 'chat')}"
+        if state.contacts:
+            highlight += f"<br/>{_meter(reach, len(state.contacts))} eligible"
     return (
-        "<h2>Tard · Owner dashboard</h2>"
+        "<h2>Tard · Overview</h2>"
         f"<p>Users <b>{users:,}</b> · Groups <b>{groups:,}</b></p>"
-        f"<blockquote><b>Broadcast reach</b> · {_quantity(reach, 'chat')}"
-        + (f"<br/>{coverage} eligible" if coverage else "")
-        + "</blockquote>"
-        "<p><b>Activity · All time</b><br/>"
-        f"Text replies <b>{totals['text out']:,}</b> · Voice notes <b>{totals['voice notes']:,}</b><br/>"
-        f"{token_line}</p>"
-        f"{highlight}"
-        f"<footer>Group welcomes {'on' if state.welcomes else 'off'} · {len(state.bans):,} blocked"
-        f'<br/>Updated <tg-time unix="{int(time.time())}" format="t">just now</tg-time></footer>'
+        f"<blockquote>{highlight}</blockquote>"
+        "<h4>All time activity</h4>"
+        f"<p>Text inputs <b>{totals['text in']:,}</b><br/>"
+        f"Text replies <b>{totals['text out']:,}</b><br/>"
+        f"Voice notes <b>{totals['voice notes']:,}</b><br/>{token_line}</p>"
+        "<hr/>"
+        f"<p>Group welcomes <b>{'on' if state.welcomes else 'off'}</b> · {len(state.bans):,} blocked</p>"
+        f'<footer>Updated <tg-time unix="{int(time.time())}" format="t">just now</tg-time></footer>'
     )
 
 
 def _activity(state):
     totals = state.totals
-    active = len(state.audience("all"))
+    reach = state.audience_counts()
     inactive = sum(not available for _, available in state.contacts.values())
-    excluded = len(state.contacts) - active - inactive
+    excluded = len(state.contacts) - reach["all"] - inactive
     return _page(
-        "Activity",
-        f"<b>Text</b><br/>{totals['text in']:,} received · {totals['text out']:,} sent",
-        f"<b>Media</b><br/>Videos received · {totals['video in']:,}<br/>"
-        f"Transcripts · {totals['transcripts']:,}<br/>Voice notes generated · {totals['voice notes']:,}<br/>"
-        f"Songs identified · {totals['songs matched']:,}",
-        f"<b>Broadcast audience</b><br/>{_quantity(len(state.audience('users')), 'private chat')} · "
-        f"{_quantity(len(state.audience('groups')), 'group')}<br/>"
+        "Activity · All time",
+        f"<b>Media</b><br/>Videos received · <b>{totals['video in']:,}</b><br/>"
+        f"Transcripts · <b>{totals['transcripts']:,}</b><br/>Voice notes generated · <b>{totals['voice notes']:,}</b><br/>"
+        f"Songs identified · <b>{totals['songs matched']:,}</b>",
+        f"<b>Broadcast audience</b><br/>{_quantity(reach['users'], 'private chat')} · "
+        f"{_quantity(reach['groups'], 'group')}<br/>"
         f"{inactive:,} inactive · {excluded:,} excluded by bans",
-        footer="Totals since tracking began. Text received includes captions.",
+        highlight=f"<b>Text messages</b><br/>{totals['text in']:,} received · {totals['text out']:,} sent",
+        footer="Incoming text includes captions.",
     )
 
 
@@ -185,16 +191,20 @@ def _usage(state, view, offset):
             partial = " (partial)" if inputs + outputs < total else ""
             lines.append(f"{inputs:,} in · {outputs:,} out{partial}")
         if total and len(records) > 1:
-            lines.append(_meter(total, overall))
+            lines[-1] += f" · <b>{_percent(total, overall)}</b>"
         blocks.append("<br/>".join(lines))
     footer, nav = _pagination(view, offset, size, len(records))
     if not blocks:
         blocks.append("Usage will appear after the first API call.")
     title = {"usage": "Tokens by API", "modes": "Tokens by mode", "details": "Tokens by API and mode"}[view]
-    if overall:
-        footer = " · ".join(part for part in (f"Share of {overall:,} reported tokens", footer) if part)
+    highlight = ""
+    if records:
+        calls = sum(row[0] for _, row in records)
+        reported = sum(row[1] for _, row in records)
+        highlight = f"<b>Share of {overall:,} reported tokens</b>" if overall else "<b>No token reports yet</b>"
+        highlight += f"<br/>{reported:,} of {_quantity(calls, 'call')} reported usage"
     switch = [(label, f"{key}/0") for key, label in _USAGE_VIEWS.items() if key != view]
-    return _page(title, *blocks, footer=footer), nav + [switch, _HOME]
+    return _page(title, *blocks, highlight=highlight, footer=footer), nav + [switch, _HOME]
 
 
 def _access(state, offset, note):
@@ -205,10 +215,10 @@ def _access(state, offset, note):
                            for cid in ids[offset:offset + size])
     footer, nav = _pagination("access", offset, size, len(ids))
     html = _page(
-        "Access", note,
-        (f"<b>Blocked</b> · {_quantity(users, 'user')} · {_quantity(len(ids) - users, 'group')}"
-         if ids else "No blocked users or groups."),
-        listing, footer=footer or "Blocks apply to bot use and broadcasts.",
+        "Access", note, listing,
+        highlight=(f"<b>Blocked</b> · {_quantity(users, 'user')} · {_quantity(len(ids) - users, 'group')}"
+                   if ids else "No blocked users or groups."),
+        footer=footer or "Blocks apply to bot use and broadcasts.",
     )
     return html, nav + [[("Ban user", "ban/user"), ("Unban user", "unban/user")],
                         [("Ban group", "ban/group"), ("Unban group", "unban/group")], _HOME]
@@ -260,8 +270,14 @@ class Panel:
 
     async def render(self, bot, html, rows):
         nonce = secrets.token_hex(6)
-        buttons = [[{"text": label, "callback_data": f"op:{nonce}:{action}"}
-                    for label, action in row] for row in rows]
+        buttons = []
+        for row in rows:
+            buttons.append([])
+            for label, action in row:
+                button = {"text": label, "callback_data": f"op:{nonce}:{action}"}
+                if action in _BUTTON_STYLES:
+                    button["style"] = _BUTTON_STYLES[action]
+                buttons[-1].append(button)
         result = await _send(bot, self.state.owner, html, message_id=self.message_id, buttons=buttons)
         if not self.message_id:
             self.message_id = result["message_id"] if isinstance(result, dict) else result.message_id
@@ -281,11 +297,11 @@ class Panel:
         if action == "home":
             html = _summary(state, self.progress if sending else "")
             label = "Disable welcomes" if state.welcomes else "Enable welcomes"
-            broadcast = "View progress" if sending else "Broadcast"
+            broadcast = "View broadcast progress" if sending else "New broadcast"
             rows = [[("Activity", "activity"), ("Token usage", "usage/0")],
                     [("Access", "access"), ("Rate limits", "limits")],
-                    [(broadcast, "broadcast"), (label, "toggle")],
-                    [("Refresh", "home"), ("Close", "close")]]
+                    [(label, "toggle"), ("Refresh", "home")],
+                    [(broadcast, "broadcast")], [("Close", "close")]]
         elif action == "activity":
             html, rows = _activity(state), [[("Refresh", "activity")], _HOME]
         elif route in _USAGE_VIEWS:
@@ -293,9 +309,11 @@ class Panel:
         elif action == "limits":
             seconds = state.budgets.window_seconds
             period = "second" if seconds == 1 else f"{seconds:g} seconds"
-            html = _page("Rate limits", note, f"Requests per <b>{period}</b>",
-                         "Use − or + to adjust. Tap a limit to enter an exact number.",
-                         footer="Changes apply immediately.")
+            limits = "<br/>".join(f"{_SCOPES[key]} · <b>{limit:,}</b>"
+                                  for key, limit in state.budgets.limits.items())
+            html = _page("Rate limits", note,
+                         highlight=f"<b>Requests per {period}</b><br/>{limits}",
+                         footer="Tap a value to edit it. Changes apply immediately.")
             rows = []
             for key, limit in state.budgets.limits.items():
                 step = _STEPS[key]
@@ -305,40 +323,44 @@ class Panel:
         elif route == "set":
             self.waiting = action
             html = _page(f"{_SCOPES[value]} limit", note,
-                         f"Current limit · <b>{state.budgets.limits[value]:,}</b> per "
-                         f"{state.budgets.window_seconds:g} s",
-                         "Reply to this panel with a number from 1 to 1,000,000.")
+                         "Reply to this panel with a number from 1 to 1,000,000.",
+                         highlight=f"Current limit · <b>{state.budgets.limits[value]:,}</b> per "
+                                   f"{state.budgets.window_seconds:g} s")
             rows = [[("Cancel", "limits")]]
         elif route == "access":
             html, rows = _access(state, int(value or 0), note)
         elif route in {"ban", "unban"}:
             self.waiting = action
             sign = "positive user" if value == "user" else "negative group"
-            html = _page(f"{route.title()} {value}", note, f"Reply to this panel with the {sign} ID.",
+            html = _page(f"{route.title()} {value}", note,
+                         highlight=f"Reply to this panel with the <b>{sign} ID</b>.",
                          footer="This changes access to Tard only.")
             rows = [[("Cancel", "access")]]
         elif route == "broadcast":
             if sending:
                 html = _page("Stopping broadcast" if self.cancel.is_set() else "Sending broadcast",
-                             self.progress, footer="Delivered messages stay in their chats.")
+                             highlight=self.progress, footer="Delivered messages stay in their chats.")
                 controls = [("Refresh", "broadcast/status")]
                 if not self.cancel.is_set():
                     controls.append(("Stop sending", "stop"))
                 rows = [controls, _HOME]
             else:
-                html = _page("Broadcast · Audience", note, "Choose who will receive the message.",
+                reach = state.audience_counts()
+                html = _page("Broadcast · 1 of 3", note,
                              f"<b>Last broadcast</b><br/>{self.result}" if self.result else "",
+                             highlight=f"<b>Audience</b><br/>{_quantity(reach['all'], 'chat')} available",
                              footer="Only active, unblocked chats are included.")
-                rows = [[(f"{label} · {len(state.audience(key)):,}", f"compose/{key}")]
+                rows = [[(f"{label} · {reach[key]:,}", f"compose/{key}")]
                         for key, label in _AUDIENCES.items()] + [_HOME]
         elif route == "compose":
-            audience = state.audience(value)
-            if not audience:
+            recipients = state.audience_counts()[value]
+            if not recipients:
                 return await self.show(bot, "broadcast", "No eligible chats in that audience.")
             self.waiting = action
-            html = _page("Broadcast · Compose", note, f"<b>{_AUDIENCES[value]}</b> · {len(audience):,}",
-                         "Reply to this panel with the message you want to send.",
-                         footer="Up to 3,000 characters. You’ll review it before sending.")
+            html = _page("Broadcast · 2 of 3", note,
+                         "Reply to this panel with your message.",
+                         highlight=f"<b>{_AUDIENCES[value]}</b> · {_quantity(recipients, 'recipient')}",
+                         footer="Up to 3,000 characters. Review before sending.")
             rows = [[("Change audience", "broadcast")], _BACK]
         else:
             return
@@ -360,13 +382,16 @@ class Panel:
             audience = self.state.audience(target)
             if not audience:
                 return await self.show(bot, "broadcast", "No eligible chats in that audience.")
-            html = "<p>" + escape(text).replace("\n", "<br>") + "</p>"
+            body = escape(text).replace("\n", "<br>")
+            html = f"<p>{body}</p>"
             if not 0 < len(text) <= 3000 or not is_valid_rich_html(html):
                 return await self.show(bot, action, "Send a text message of 1 to 3,000 characters.")
             self.draft = (html, audience)
             self.waiting = ""
-            preview = (f"<h3>Broadcast · Review</h3>{html}"
-                       f"<footer>{_AUDIENCES[target]} · {_quantity(len(audience), 'recipient')}</footer>")
+            preview = _page("Broadcast · 3 of 3", body,
+                            highlight=f"<b>Review</b> · {_AUDIENCES[target]}<br/>"
+                                      f"{_quantity(len(audience), 'recipient')}",
+                            footer="Only the message above will be sent.")
             return await self.render(bot, preview, [
                 [(f"Send to {len(audience):,}", "confirm")],
                 [("Replace text", action), ("Cancel", "home")],
@@ -463,7 +488,8 @@ class Panel:
             await asyncio.sleep(0.07)
         self.result = (f"{sent:,} sent · {len(audience) - sent - failed:,} skipped"
                        f"<br/>{failed:,} failed or unconfirmed")
-        summary = _page("Broadcast stopped" if self.cancel.is_set() else "Broadcast complete", self.result)
+        summary = _page("Broadcast stopped" if self.cancel.is_set() else "Broadcast complete",
+                        highlight=self.result)
         try:
             async with self.lock:
                 # Leave any new owner workflow alone if they navigated away during delivery.

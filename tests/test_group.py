@@ -161,7 +161,7 @@ class GroupEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["intent"], MEMBER_ARRIVAL)
         self.assertEqual(len(metadata["members"]), 2)
         self.assertEqual(metadata["members"][1]["mention_token"], "[[TARD_MEMBER_1]]")
-        self.assertEqual(metadata["recent_group_discussion"][0]["text"], "The meeting starts at six.")
+        self.assertEqual(metadata["recent_group_discussion"], [{"text": "The meeting starts at six."}])
         self.assertIn("Treat every value", messages[3]["content"])
 
         parameters = self.bot.do_api_request.await_args.args[1]
@@ -306,6 +306,27 @@ class GroupEventTests(unittest.IsolatedAsyncioTestCase):
             generate.assert_awaited_once()
         self.bot.do_api_request.assert_not_awaited()
         self.assertNotIn("group_event_replies", self.context.chat_data)
+
+    async def test_topic_reset_drops_queued_arrival_and_filters_saved_messages(self):
+        from services.conversation import reset_conversation
+
+        chat = SimpleNamespace(id=-20, type=ChatType.SUPERGROUP, is_forum=True, title="Group")
+        message = SimpleNamespace(
+            chat_id=-20, message_id=40, message_thread_id=4, is_topic_message=True,
+            new_chat_members=[member(15, "member").user], business_connection_id=None,
+        )
+        update = SimpleNamespace(effective_message=message, effective_chat=chat)
+        with patch("handlers.group.generate_answer", return_value="Welcome [[TARD_MEMBER_0]]") as model:
+            await new_members(update, self.context)
+            reset_conversation(self.context, update)
+            await self.flush()
+            model.assert_not_awaited()
+            message.message_id = 41
+            message.new_chat_members = [member(16, "member").user]
+            await new_members(update, self.context)
+            await self.flush()
+        model.assert_awaited_once()
+        self.assertNotIn("The meeting starts at six.", str(model.await_args.args[0]))
 
     async def test_plain_fallback_keeps_a_native_text_mention_entity(self):
         bot = SimpleNamespace(

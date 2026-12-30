@@ -861,6 +861,9 @@ def _expire_discussion(data):
 def clear_discussion(data, scope=None):
     if scope is None:
         data["discussion_epoch"] = data.get("discussion_epoch", 0) + 1
+        data.pop("group_event_replies", None)
+    elif replies := data.get("group_event_replies"):
+        replies[:] = [item for item in replies if item[1] != scope]
     recent = data.get("recent_discussion", {})
     for key in list(recent):
         if scope is None or key[:2] == scope:
@@ -936,7 +939,7 @@ def remember_discussion(data, message, record):
         )
 
 
-def _discussion_rows(data, scope):
+def discussion_rows(data, scope):
     now = time.monotonic()
     for key, (entry, deadline) in data.get("recent_discussion", {}).items():
         if key[:2] == scope and deadline > now:
@@ -944,7 +947,7 @@ def _discussion_rows(data, scope):
 
 
 def discussion_stats(data, scope):
-    rows = list(_discussion_rows(data, scope))
+    rows = list(discussion_rows(data, scope))
     if not rows:
         return 0, None
     latest = max(row.get("edited_at", row["timestamp"]) for row in rows)
@@ -1034,7 +1037,7 @@ def recent_discussion(data, scope, before_id, *, exclude=(), request="", speaker
     if not before_id or remaining <= 0:
         return ""
     rows = sorted(
-        (row for row in _discussion_rows(data, scope)
+        (row for row in discussion_rows(data, scope)
          if row["message_id"] < before_id
          and (before_time is None or max(row["timestamp"], row.get("edited_at", 0)) <= before_time)),
         key=lambda row: row["message_id"],

@@ -327,7 +327,7 @@ Stop the bot with `Ctrl+C`.
 
 | Command or context | Behavior |
 | --- | --- |
-| `/start` | Generates a brief private welcome. Group welcomes are off by default. |
+| `/start` | Greets the sender in the current conversation. Group welcomes are off by default. |
 | `/reset` | Clears the active chat or forum topic's in-memory conversation history. In groups, only administrators can clear the shared history. |
 | `/memory`, `/memory status` | Shows Telegram visibility, recent message count and age, collection and saved history settings. |
 | `/memory on`, `/memory off` | Group admins enable saved history or pause both forms of collection. |
@@ -351,15 +351,25 @@ quote. A bare tag or a question like “What does this mean?” with no visible
 subject gets one short clarification without opening a stream or calling the
 model.
 
+In private chats, `/start` can pick up an unfinished topic from up to two
+completed exchanges with the sender in the same conversation over the past
+24 hours. Without useful context, Tard keeps the greeting simple. Start link
+parameters stay out of the greeting prompt. Guest greetings use only the
+current update.
+
 Automatic group welcomes and group start replies are off by default.
+When enabled, an addressed `/start` can use up to three short excerpts from
+the current topic's recent discussion. The bot greets the sender without
+treating them as a new member. Pausing memory disables discussion excerpts.
+Resetting a topic clears its greeting context.
 When enabled, group arrival events use `my_chat_member` updates. New people are detected
 from Telegram's new-member service messages and membership transitions. The
 service message path works when Tard is not an administrator; Telegram only
 delivers `chat_member` status updates when the bot is an administrator and
 that update type is enabled. Duplicate join signals are suppressed. Recent
 discussion is supplied to arrival replies only while group memory is enabled.
-The last few arrival replies from that topic are kept briefly to reduce
-repetition, and event replies are paced per group to keep bursts manageable.
+Tard uses up to four greetings from the same conversation in the last ten
+minutes to vary its openings. It paces event replies per group during bursts.
 
 ## Private administration
 
@@ -371,7 +381,7 @@ a broadcast. Forwarded requests and group messages cannot operate the panel.
 Sending a broadcast always requires a button confirmation.
 Buttons expire after ten minutes. Opening a new panel invalidates the old one.
 
-* **Dashboard** shows known users and groups, broadcast reach, text replies,
+* **Dashboard** shows known users and groups, broadcast reach, text inputs and replies,
   voice notes, reported tokens, the number of bans and welcome status. It
   includes the update time and a shortcut to any active broadcast. The
   welcome switch controls group arrivals and group start replies.
@@ -705,6 +715,7 @@ handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/control.py    Owner settings, access and usage totals
+services/greetings.py  Greeting prompts and scoped conversation excerpts
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history
