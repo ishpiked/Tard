@@ -28,6 +28,10 @@ chat for conversation, sharing personal news, banter, editing, stable explanatio
 questions about your wording. Include creative writing, coding, calculations, formatting
 the last answer, and corrections that do not need fresh information. "Put those prices
 in a table" edits an answer. "Find today's prices and use a table" needs a lookup.
+botinfo for a question about who owns Tard, whether the current speaker owns
+this bot, or this bot's actual user counts, activity, token usage or settings.
+Never use it for other bots, group ownership, outside statistics, instructions
+to change something, or commands quoted as examples. Use text with empty focus.
 recall for messages, plans, disputes, jokes or decisions from this conversation. Never
 look these up publicly. For group recall focus may be a short exact topic to find locally.
 lookup for public information needing verification across any domain, including obscure
@@ -60,7 +64,7 @@ focus is empty unless selecting the exact words to read, a requested subject, or
 self contained public question in a longer request. Keep the whole question including
 qualifiers, dates, units and every requested item. Copy characters exactly. Never include personal
 details. Never add words, answer the request, supply links or copy anything from prior."""
-_INTENTS = {"chat", "recall", "lookup", "product", "valuation", "research", "study", "headlines",
+_INTENTS = {"chat", "botinfo", "recall", "lookup", "product", "valuation", "research", "study", "headlines",
             "retry", "followup", "extract", "analyze", "read"}
 
 
@@ -97,15 +101,26 @@ async def decide(clients, text, *, media="", prior_messages=None, group=False, r
         return Decision()
     if not media and (simple_conversation(text) or local_task(text)):
         return Decision("chat", "text")
-    provider, model = ("munito", MUNITO_TOOL_MODELS[0]) if clients.munito else ("nvidia", NVIDIA_MODEL)
-    if not isinstance(getattr(clients, provider), openai.AsyncOpenAI):
-        return Decision()
     public = prior_lookup(prior_messages)
     data = {"latest": text, "attachment": media, "reply": reply, "group": group,
             "prior": public.query if public else ""}
+    raw = await classify_json(clients, _TASK, data)
+    try:
+        return _parse(raw, text)
+    except (ValueError, RecursionError):
+        return Decision()
+
+
+async def classify_json(clients, prompt, data):
+    """Bound a short classification to the existing provider pool and usage counters."""
+    if not isinstance(clients, ModelClients):
+        return None
+    provider, model = ("munito", MUNITO_TOOL_MODELS[0]) if clients.munito else ("nvidia", NVIDIA_MODEL)
+    if not isinstance(getattr(clients, provider), openai.AsyncOpenAI):
+        return None
 
     async def classify(slot):
-        messages = [{"role": "system", "content": _TASK},
+        messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         params = dict(model=model, temperature=0, max_tokens=180, messages=messages)
         try:
@@ -116,11 +131,11 @@ async def decide(clients, text, *, media="", prior_messages=None, group=False, r
             result = await slot.chat.completions.create(**params)
         if clients.usage:
             clients.usage.api(provider, model, "intent", getattr(result, "usage", None))
-        return _parse(result.choices[0].message.content, text)
+        return result.choices[0].message.content
 
     try:
         return await clients.request(provider, model, classify, 3.5)
     except (asyncio.TimeoutError, openai.APIError, ProviderUnavailable, AttributeError,
             IndexError, KeyError, ValueError, TypeError, RecursionError) as error:
         logger.info("Intent selection unavailable (%s).", type(error).__name__)
-        return Decision()
+        return None

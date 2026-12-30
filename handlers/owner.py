@@ -1,17 +1,19 @@
-"""Private, unlisted owner controls. No administrative input reaches the model."""
+"""Private conversational controls and the optional button panel."""
 import asyncio
 import logging
 import re
 import secrets
 import time
+from collections import deque
 from html import escape
 
 from telegram import InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop
 
+from services import admin
 from services.conversation import message_text, selected_quote
-from services.messaging import is_valid_rich_html, plain_text, retry_seconds, rich_message_payload
+from services.messaging import is_valid_rich_html, plain_text, reply_answer, retry_seconds, rich_message_payload
 
 logger = logging.getLogger(__name__)
 _HOME = [("Dashboard", "home")]
@@ -19,7 +21,6 @@ _BACK = [("Cancel", "home")]
 _AUDIENCES = {"users": "Private chats", "groups": "Groups", "all": "All chats"}
 _USAGE_VIEWS = {"usage": "By API", "modes": "By mode", "details": "API and mode"}
 _SCOPES = {"user": "User", "chat": "Chat", "global": "Global"}
-_STEPS = {"user": 1, "chat": 5, "global": 10}
 _BUTTON_STYLES = {"broadcast": "primary", "confirm": "success", "stop": "danger"}
 _LABELS = {
     "nvidia": "NVIDIA", "openrouter": "OpenRouter", "ocr": "Document reading",
@@ -27,105 +28,6 @@ _LABELS = {
     "narration": "Voice scripts",
     "intent": "Intent detection", "frames": "Video frames", "tool": "Tools",
 }
-
-
-_AUDIENCE = r"(?:all )?(?:the )?(?:users|private chats|groups|group chats|chats)|everyone|everybody|all"
-_BROADCAST = re.compile(
-    rf"^(?:/?broadcast|announce|send (?:out )?a broadcast|send(?= (?:this|that|it) to (?:{_AUDIENCE})\b))"
-    rf"(?: (?P<ref>this|that|it)(?: message)?(?= to (?:{_AUDIENCE})\b|[:：,.\n!?]| (?:please|pls|plz)$|$))?"
-    rf"(?: to (?P<target>{_AUDIENCE}))?"
-    r"(?=$|[\s:：,.!?])(?:\s*[:：,]\s*|\s+)?(?P<body>.*)$", re.I | re.S,
-)
-_READ_ONLY = {"home", "activity", "usage/0", "modes/0", "details/0", "access", "limits", "broadcast"}
-
-
-def _owner_request(text, username):
-    """Parse a direct request locally. Draft text never goes to a classifier."""
-    text = re.sub(r"^/owner(?:@" + re.escape(username or "") + r")?(?:\s+|$)", "", text, flags=re.I)
-    if not text:
-        return "home", ""
-    handle = re.escape(username or "tard")
-    lead = re.match(
-        rf"^(?:(?:hey|yo|ok(?:ay)?|tard|@(?:tard|{handle})|bro|please|pls|plz|just|"
-        r"(?:can|could|will|would) (?:you|u)|i (?:want|need) (?:you )?to)[,\s]+)+", text, re.I,
-    )
-    if lead:
-        text = text[lead.end():]
-    command = " ".join(text.casefold().replace("’", "'").split()).removeprefix("/").rstrip(".!")
-    command = re.sub(r"(?:,? (?:please|pls|plz|bro|rn|right now))+(?=\??$)", "", command)
-    if lead and re.search(r"\b(?:can|could|will|would) (?:you|u)\b", lead[0], re.I):
-        command = command.removesuffix("?")
-    view = re.sub(
-        r"^(?:(?:show|give|get|send|tell|pull up|open|display|check|fetch)(?: me)? |"
-        r"gimme |let me see |i (?:want to|wanna) see |what(?:'?s| are| is) )?(?:about )?"
-        r"(?:(?:the|my|your|our|this|all|current|overall|total|bot(?:'s)?|tard(?:'s)?) )*",
-        "", command.rstrip("?"),
-    )
-    for route, pattern in (
-        ("home", r"(?:owner |admin |control )?(?:panel|dashboard)|stats?|statistics|overview|"
-                 r"(?:stats|statistics) (?:for|of) (?:the |this )?bot|enable|disable|"
-                 r"(?:user|group)(?: and (?:group|user))? counts?|"
-                 r"how many (?:users|groups|chats)(?: and (?:users|groups|chats))?"
-                 r"(?: (?:(?:do )?(?:you|we) have|does (?:the bot|this bot|tard) have|are there|use (?:you|this bot)))?"),
-        ("activity", r"activity(?: stats)?|usage stats|message stats|media stats|voice stats"),
-        ("usage/0", r"tokens?(?: usage| stats| (?:by|per) api| burned| burnt| used)?|api usage|"
-                    r"how many tokens (?:(?:have|did) (?:you|we) (?:use|burn|used|burnt|burned)|"
-                    r"(?:were |are )?(?:used|burned|burnt))"),
-        ("modes/0", r"(?:tokens?|usage)(?: usage)? (?:by|per) mode"),
-        ("details/0", r"(?:tokens?|usage)(?: usage)? (?:by|per) api and mode"),
-        ("access", r"access|bans?|ban list|(?:blocked|banned) (?:chats|users|groups)"),
-        ("limits", r"(?:rate )?limits?"),
-        ("broadcast", r"broadcast(?: status| progress| menu| panel)?"),
-    ):
-        if re.fullmatch(pattern, view):
-            return route, ""
-
-    if re.fullmatch(r"(?:stop|cancel) (?:the |my )?broadcast", command):
-        return "stop", ""
-    broadcast = _BROADCAST.fullmatch(text)
-    if broadcast:
-        target = (broadcast["target"] or "").casefold()
-        audience = ("groups" if "group" in target else "users" if "user" in target or "private" in target
-                    else "all")
-        draft = broadcast["body"].strip()
-        if not draft.strip(".!?") or (broadcast["ref"] and draft.lower() in {"please", "pls", "plz"}):
-            if broadcast["ref"]:
-                return "reference/" + audience, ""
-            return ("compose/" + audience if target else "broadcast"), ""
-        return "compose/" + audience, draft
-
-    welcomes = (r"(?:the )?(?:group )?(?:welcom(?:e|ing)(?: (?:messages?|msgs?)|s)?|greetings?)"
-                r"(?: (?:in|for) (?:all )?(?:groups?|group chats?|new members))?")
-    match = re.fullmatch(r"(enable|disable|turn on|turn off|switch on|switch off|stop|start) " + welcomes, command)
-    if match:
-        return "welcomes", match[1] in {"enable", "turn on", "switch on", "start"}
-    match = re.fullmatch(r"(?:(?:turn|switch|set) )?" + welcomes + r" (?:to )?(on|off)", command)
-    if match:
-        return "welcomes", match[1] == "on"
-    match = re.fullmatch(r"(unban|ban|block|unblock)(?: (?:the )?(user|group))?(?: (?:with )?id)?(?:[: ]+(-?\d+))?", command)
-    if match:
-        if not match[2] and not match[3]:
-            return "access", ""
-        verb = "unban" if match[1].startswith("un") else "ban"
-        kind = match[2] or ("group" if match[3].startswith("-") else "user")
-        return f"{verb}/{kind}", match[3] or ""
-
-    command = re.sub(r"\b(rate limit|limit) (?:for|per) (?:each )?(user|chat)s?\b", r"\2 \1", command)
-    command = re.sub(r"\bper[ -](user|chat)\b", r"\1", command)
-    match = re.fullmatch(r"(?:(?:set|change) )?(?:the )?(user|chat|global) (?:rate )?limit(?: (?:to )?([\d,]+))?", command)
-    if match:
-        return "set/" + match[1], match[2] or ""
-    match = re.fullmatch(r"(increase|decrease|raise|lower|reduce|bump|set|change) (?:the )?"
-                         r"(?:(user|chat|global) )?(?:rate )?limit(?: (by|to) (\d{1,7}))?", command)
-    if match:
-        if not match[2]:
-            return "limits", ""
-        if match[3] == "to":
-            return "set/" + match[2], match[4]
-        if match[1] not in {"set", "change"}:
-            sign = 1 if match[1] in {"increase", "raise", "bump"} else -1
-            return "adjust/" + match[2], sign * int(match[4] or _STEPS[match[2]])
-    return None
 
 
 def _page(title, *blocks, highlight="", footer=""):
@@ -263,6 +165,33 @@ def _access(state, offset, note):
                         [("Ban group", "ban/group"), ("Unban group", "unban/group")], _HOME]
 
 
+def _blocked(state, kind, page):
+    ids = sorted(cid for cid in state.bans if kind in {"all", "chats"} or (cid > 0) == (kind == "users"))
+    if not ids:
+        return f"No blocked {kind if kind in {'users', 'groups'} else 'users or groups'}."
+    size = 35
+    last = (len(ids) + size - 1) // size
+    page = min(last, max(1, page))
+    rows = [f"<b>{len(ids):,}</b> blocked · page {page} of {last}" if last > 1 else f"<b>{len(ids):,}</b> blocked"]
+    for cid in ids[(page - 1) * size:page * size]:
+        name = state.contacts.get(cid, (None, False))[0]
+        label = "User" if cid > 0 else "Group"
+        if name and re.fullmatch(r"[a-zA-Z0-9_]{1,32}", name):
+            label += " @" + name
+        rows.append(f"{label} · <code>{cid}</code>")
+    if page < last:
+        noun = "bans" if kind == "all" else "blocked " + kind
+        rows.append(f"Ask for <b>{noun} page {page + 1}</b> to see more.")
+    return "<br/>".join(rows)
+
+
+def _draft_body(text):
+    if not text.strip() or len(text) > 3000:
+        return None
+    body = escape(text).replace("\n", "<br>")
+    return body if is_valid_rich_html(f"<p>{body}</p>") else None
+
+
 async def _send(bot, chat_id, html, *, message_id=None, buttons=None):
     if not is_valid_rich_html(html):
         raise ValueError("Invalid panel markup.")
@@ -298,6 +227,8 @@ class Panel:
         self.expires = 0
         self.waiting = ""
         self.draft = None
+        self.pending = None
+        self.prompts = deque(maxlen=32)
         self.task = None
         self.cancel = asyncio.Event()
         self.result = ""
@@ -308,6 +239,7 @@ class Panel:
     def clear(self):
         self.waiting = ""
         self.draft = None
+        self.pending = None
         self.actions.clear()
         self.nonce = ""
         if self.timer:
@@ -318,6 +250,12 @@ class Panel:
         if self.task and not self.task.done():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+
+    def expire_later(self):
+        self.expires = time.monotonic() + 600
+        if self.timer:
+            self.timer.cancel()
+        self.timer = asyncio.get_running_loop().call_later(600, self.clear)
 
     async def render(self, bot, html, rows):
         nonce = secrets.token_hex(6)
@@ -334,16 +272,13 @@ class Panel:
             self.message_id = result["message_id"] if isinstance(result, dict) else result.message_id
         self.nonce = nonce
         self.actions = {action for row in rows for _, action in row}
-        self.expires = time.monotonic() + 600
-        if self.timer:
-            self.timer.cancel()
-        self.timer = asyncio.get_running_loop().call_later(600, self.clear)
+        self.expire_later()
 
     async def show(self, bot, action, note=""):
         state = self.state
         self.waiting = ""
         self.draft = None
-        sending = self.task is not None and not self.task.done()
+        sending = self.sending
         route, _, value = action.partition("/")
         if action == "home":
             html = _summary(state, self.progress if sending else "")
@@ -367,7 +302,7 @@ class Panel:
                          footer="Tap a value to edit it. Changes apply immediately.")
             rows = []
             for key, limit in state.budgets.limits.items():
-                step = _STEPS[key]
+                step = admin.STEPS[key]
                 rows.append([(f"−{step}", f"limit/{key}/-{step}"), (f"{_SCOPES[key]} · {limit:,}", f"set/{key}"),
                              (f"+{step}", f"limit/{key}/{step}")])
             rows.append(_HOME)
@@ -423,21 +358,19 @@ class Panel:
             return
         verb, target = action.split("/")
         if verb == "set":
-            if re.fullmatch(r"[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}", text):
-                text = text.replace(",", "")
-            if not re.fullmatch(r"[1-9][0-9]{0,6}", text) or int(text) > 1_000_000:
+            limit = admin.limit_value(text)
+            if limit is None:
                 return await self.show(bot, action, "That limit is invalid.")
-            await self.state.change(target, int(text))
-            return await self.show(bot, "limits", f"{_SCOPES[target]} limit set to <b>{int(text):,}</b>.")
+            await self.state.change(target, limit)
+            return await self.show(bot, "limits", f"{_SCOPES[target]} limit set to <b>{limit:,}</b>.")
         if verb == "compose":
             audience = self.state.audience(target)
             if not audience:
                 return await self.show(bot, "broadcast", "No eligible chats in that audience.")
-            body = escape(text).replace("\n", "<br>")
-            html = f"<p>{body}</p>"
-            if not 0 < len(text) <= 3000 or not is_valid_rich_html(html):
+            body = _draft_body(text)
+            if not body:
                 return await self.show(bot, action, "Send a text message of 1 to 3,000 characters.")
-            self.draft = (html, audience)
+            self.draft = (f"<p>{body}</p>", audience)
             self.waiting = ""
             preview = _page("Broadcast · 3 of 3", body,
                             highlight=f"<b>Review</b> · {_AUDIENCES[target]}<br/>"
@@ -447,38 +380,177 @@ class Panel:
                 [(f"Send to {len(audience):,}", "confirm")],
                 [("Replace text", action), ("Cancel", "home")],
             ])
-        if (not re.fullmatch(r"-?[1-9][0-9]{0,15}", text) or (target == "group") != text.startswith("-")
-                or abs(int(text)) >= 2**52 or int(text) in {self.state.owner, self.state.bot_id}):
+        if not admin.valid_id(text, target, self.state):
             return await self.show(bot, action, "That ID is invalid or reserved.")
         await self.state.change(verb, int(text))
         await self.show(bot, "access", f"Access {'blocked' if verb == 'ban' else 'restored'} for <code>{text}</code>.")
 
-    async def open(self, bot, request):
+    @property
+    def sending(self):
+        return self.task is not None and not self.task.done()
+
+    def start_broadcast(self, bot):
+        if not self.draft or self.sending:
+            return False
+        draft = self.draft
+        self.clear()
+        self.result = ""
+        count = len(draft[1])
+        self.progress = f"{_meter(0, count)}<br/>0 of {count:,} processed"
+        self.cancel.clear()
+        self.task = asyncio.create_task(self.broadcast(bot, *draft))
+        return True
+
+    def broadcast_status(self):
+        if self.sending:
+            label = "Stopping" if self.cancel.is_set() else "Sending"
+            return f"{label} · {self.progress.partition('<br/>')[2]}"
+        if self.draft:
+            return f"The draft is ready for <b>{_quantity(len(self.draft[1]), 'chat')}</b>. Nothing sent yet."
+        reach = self.state.audience_counts()
+        status = (f"I can reach <b>{_quantity(reach['users'], 'private chat')}</b> and "
+                  f"<b>{_quantity(reach['groups'], 'group')}</b>.")
+        return status + (f"<br/>Last broadcast · {self.result}" if self.result else "")
+
+    async def respond(self, bot, message, request, *, suggested=False):
+        """Complete a direct owner request in the conversation, under the same lock as buttons."""
+        state = self.state
         action, value = request
+        verb, _, target = action.partition("/")
+
+        async def say(body):
+            return await reply_answer(message, f"<p>{body}</p>", bot)
+
+        async def ask(body, kind=action, detail=value, *, preview=False):
+            ids = await reply_answer(message, body, bot) if preview else await say(body)
+            if not ids:
+                raise ValueError("Missing Telegram prompt ID.")
+            self.pending = admin.Pending(kind, detail, ids[0], message.message_thread_id)
+            self.prompts.append(ids[0])
+            self.expire_later()
+
+        async def approve(description, change):
+            await ask(description + " Reply here with <b>yes</b> or <b>cancel</b>.", "approve", change)
+
+        if verb == "blocks":
+            return await say(_blocked(state, target, value))
+        if action == "welcomestatus":
+            return await say(f"Group welcomes are <b>{'on' if state.welcomes else 'off'}</b>.")
+        if action == "status":
+            return await say(self.broadcast_status())
+        if action == "confirm":
+            if self.pending and self.pending.action.startswith(("approve", "handle/", "review/")):
+                return await say("Reply directly to the latest preview to confirm it.")
+            return await say("There’s no current preview to confirm.")
+        if action == "deliver":
+            if not self.start_broadcast(bot):
+                return await say("That preview expired. Nothing sent.")
+            return await say("I’m sending it now. Say <b>stop broadcast</b> to stop remaining deliveries.")
+        if action == "stop" and self.sending:
+            self.cancel.set()
+            return await say("I’m stopping the remaining deliveries. Messages already sent will stay in their chats.")
+        if action == "stop" and not (self.draft or self.waiting.startswith("compose/") or
+                                     self.pending and self.pending.action.startswith(("compose/", "audience"))):
+            return await say("There’s no broadcast to cancel.")
+        if action == "clarify":
+            return await say("Which setting do you want to change?")
+        if verb == "compose" and self.sending:
+            return await say(self.broadcast_status())
+
         self.clear()
         self.message_id = None
-        if action == "stop":
-            if self.task and not self.task.done():
-                self.cancel.set()
-            return await self.show(bot, "broadcast")
+        if action in {"cancel", "stop"}:
+            return await say("Cancelled. Nothing else will happen.")
         if action == "welcomes":
-            await self.state.change("welcomes", value)
-            return await self.show(bot, "home")
-        if action.startswith("adjust/"):
-            target = action.split("/")[1]
-            action, value = "set/" + target, str(self.state.budgets.limits[target] + value)
-        if action.startswith("compose/") and self.task and not self.task.done():
-            return await self.show(bot, "broadcast")
-        if value:
-            self.waiting = action
-            return await self.input(bot, value)
-        await self.show(bot, action)
+            if suggested:
+                return await approve(f"Turn group welcomes <b>{'on' if value else 'off'}</b>?", request)
+            status = "on" if value else "off"
+            if state.welcomes == value:
+                return await say(f"Group welcomes are already <b>{status}</b>.")
+            await state.change("welcomes", value)
+            return await ask(f"Group welcomes are <b>{status}</b> now.", "changed/welcomes", ("welcomes", not value))
+        if verb in {"set", "adjust"}:
+            if not target:
+                return await ask("Which limit should I change? <b>Per user</b>, <b>per chat</b> or <b>global</b>?")
+            current = state.budgets.limits[target]
+            period = f"{state.budgets.window_seconds:g} seconds"
+            label = _SCOPES[target]
+            if verb == "adjust":
+                amount = admin.limit_value(value[1:]) if value[1:] else admin.STEPS[target]
+                limit = current + (amount if value[0] == "+" else -amount) if amount else None
+            else:
+                limit = admin.limit_value(value)
+            if not limit or not 1 <= limit <= 1_000_000:
+                return await ask(f"The {label.lower()} limit is <b>{current:,}</b> requests per {period}. "
+                                 "What should I set it to? Pick a number from 1 to 1,000,000.", "set/" + target, "")
+            if current == limit:
+                return await say(f"The {label.lower()} limit is already <b>{limit:,}</b> requests per {period}.")
+            if suggested:
+                return await approve(f"Change the {label.lower()} limit from <b>{current:,}</b> to "
+                                     f"<b>{limit:,}</b> requests per {period}?", ("set/" + target, str(limit)))
+            await state.change(target, limit)
+            return await ask(f"I changed the {label.lower()} limit from <b>{current:,}</b> to "
+                             f"<b>{limit:,}</b> requests per {period}.", "changed/" + target, ("set/" + target, str(current)))
+        if verb == "handle":
+            action, handle, cid = value
+            verb, _, kind = action.partition("/")
+            if admin.contact_id(state, handle, kind) != cid:
+                return await say("That username changed since the preview. Nothing changed. Send the numeric ID instead.")
+            value = str(cid)
+            target = kind
+        if verb in {"ban", "unban"}:
+            if value.startswith("@"):
+                cid = admin.contact_id(state, value, target)
+                if cid is None:
+                    return await ask("I can’t match that username to a single chat. Send the numeric Telegram ID.", action, "")
+                change = "Block bot access for" if verb == "ban" else "Restore bot access for"
+                return await ask(f"{change} <b>{escape(value)}</b> (<code>{cid}</code>)? "
+                                 "Reply here with <b>yes</b> or <b>cancel</b>.", "handle/" + target, (action, value, cid))
+            if not admin.valid_id(value, target, state):
+                kind = {"user": "positive user ID", "group": "negative group ID", "": "user or group ID"}[target]
+                prefix = "That ID is invalid or reserved. " if value else ""
+                return await ask(f"{prefix}Send the {kind} or a known @username.", action, "")
+            cid = int(value)
+            blocked = verb == "ban"
+            if suggested:
+                change = "Block bot access for" if blocked else "Restore bot access for"
+                return await approve(f"{change} <code>{cid}</code>?", request)
+            outcome = "blocked" if blocked else "restored"
+            if (cid in state.bans) == blocked:
+                return await say(f"Bot access for <code>{cid}</code> is already <b>{outcome}</b>.")
+            await state.change(verb, cid)
+            undo = "unban" if blocked else "ban"
+            return await ask(f"Bot access for <code>{cid}</code> is <b>{outcome}</b>.",
+                             "changed/access", (undo + "/" + target, value))
+        if action == "audience":
+            return await ask("Who should get it? <b>Private chats</b>, <b>groups</b> or <b>everyone</b>?")
+        if verb == "compose":
+            recipients = state.audience(target)
+            if not recipients:
+                return await say("There are no active, unblocked chats in that audience.")
+            body = _draft_body(value)
+            if not body:
+                return await ask(f"Send the message for <b>{_AUDIENCES[target].lower()}</b> next, "
+                                 "up to 3,000 characters.", action, "")
+            preview = (f"<p><b>{_AUDIENCES[target]}</b> · {_quantity(len(recipients), 'recipient')}</p>"
+                       f"<blockquote>{body}</blockquote>"
+                       "<p>Reply here with <b>send it</b> to confirm. You can also change the audience, "
+                       "replace the text or cancel.</p>")
+            await ask(preview, "review/" + target, value, preview=True)
+            self.draft = (f"<p>{body}</p>", recipients)
+            return
+        raise ValueError("Unknown owner request.")
+
+    async def open(self, bot, request):
+        self.clear()
+        self.message_id = None
+        await self.show(bot, request[0])
 
     async def click(self, bot, query):
         action = (query.data or "").split(":")[-1]
         if (not self.nonce or time.monotonic() > self.expires or query.message.message_id != self.message_id
                 or action not in self.actions or query.data != f"op:{self.nonce}:{action}"):
-            await query.answer("Expired. Send “stats” for a new panel.")
+            await query.answer("Expired. Send “open dashboard” for a new panel.")
             return
         self.actions.clear()
         try:
@@ -499,13 +571,7 @@ class Panel:
         elif action == "stop":
             self.cancel.set()
             action = "broadcast"
-        elif action == "confirm" and self.draft and (not self.task or self.task.done()):
-            draft, self.draft = self.draft, None
-            self.result = ""
-            count = len(draft[1])
-            self.progress = f"{_meter(0, count)}<br/>0 of {count:,} processed"
-            self.cancel.clear()
-            self.task = asyncio.create_task(self.broadcast(bot, *draft))
+        elif action == "confirm" and self.start_broadcast(bot):
             action = "broadcast"
         await self.show(bot, action)
 
@@ -575,61 +641,94 @@ async def guard(update, context):
     direct = (not query and not message.forward_origin and not getattr(message, "via_bot", None)
               and not getattr(message, "sender_chat", None))
     standalone = not (parent or getattr(message, "external_reply", None) or getattr(message, "quote", None))
-    if direct and standalone and re.fullmatch(
-        r"(?:am i (?:the |your )?(?:bot )?owner|check (?:my )?owner access|"
-        r"what(?:'s| is) my telegram (?:user )?id)[?.!]*", command, re.I,
-    ):
-        status = "Owner access confirmed." if state and user.id == state.owner else "No owner access on this account."
-        await context.bot.send_message(user.id, f"{status}\nYour Telegram user ID is {user.id}.", read_timeout=12)
+    if direct and standalone and re.fullmatch(r"what(?:'s| is) my telegram (?:user )?id[?.!]*", command, re.I):
+        await context.bot.send_message(user.id, f"Your Telegram user ID is {user.id}.", read_timeout=12)
         raise ApplicationHandlerStop
+    candidate = admin.parse(command, getattr(context.bot, "username", None)) if direct and command else None
     if not state or user.id != state.owner:
+        if direct:
+            context.owner_question = admin.question(command, candidate)
         return
     panel = data["panel"]
     buttons = getattr(getattr(parent, "reply_markup", None), "inline_keyboard", ())
     old_panel = (getattr(getattr(parent, "from_user", None), "id", None) == context.bot.id
                  and any(str(b.callback_data).startswith("op:") for row in buttons for b in row))
-    current = parent and parent.message_id == panel.message_id
-    request = None
-    if direct and command and not (current and panel.waiting):
-        candidate = _owner_request(command, getattr(context.bot, "username", None))
-        if candidate and candidate[0].startswith("reference/"):
-            # Only the owner's typed instruction selects the audience. A reply is untrusted draft text.
-            draft = ""
-            if (parent and not current and not old_panel and not getattr(parent, "has_protected_content", False)
-                    and not getattr(message, "external_reply", None)):
-                draft = selected_quote(message) or message_text(parent, full=True)
-            request = ("compose/" + candidate[0].split("/")[1], draft)
-        elif candidate and (standalone or candidate[0] in _READ_ONLY):
-            request = candidate
-    if not (query or request or current or old_panel or panel.waiting):
-        return
     try:
         async with panel.lock:
             if query:
                 await panel.click(context.bot, query)
-            elif request:
+                raise ApplicationHandlerStop
+            if panel.expires and time.monotonic() >= panel.expires:
+                panel.clear()
+            current = parent and parent.message_id == panel.message_id
+            pending = panel.pending
+            replying = bool(pending and parent and parent.message_id == pending.message_id
+                            and pending.thread == message.message_thread_id
+                            and not getattr(message, "external_reply", None))
+            previous_prompt = parent and parent.message_id in panel.prompts and not replying
+            request = None
+            suggested = False
+            if direct and command and not previous_prompt and not (current and panel.waiting):
+                question = admin.question(command, candidate)
+                if (pending and (standalone or replying) and pending.thread == message.message_thread_id
+                        and message.message_id > pending.message_id and (replying or not question)):
+                    request = admin.followup(pending, command, replying=replying)
+                if not request:
+                    if (pending and standalone and pending.thread == message.message_thread_id
+                            and pending.action.startswith(("adjust/", "set/", "ban/", "unban/"))):
+                        # A later bare number must not answer a question the owner has moved past.
+                        panel.clear()
+                    if question:
+                        context.owner_question = question
+                        return
+                    if candidate and candidate[0].startswith("reference/"):
+                        # The owner's own words choose the audience. Quoted text is only draft material.
+                        draft = ""
+                        if (parent and not current and not old_panel and not replying
+                                and not getattr(parent, "has_protected_content", False)
+                                and not getattr(message, "external_reply", None)):
+                            draft = selected_quote(message) or message_text(parent, full=True)
+                        request = ("compose/" + candidate[0].split("/")[1], draft)
+                    elif candidate and (standalone or candidate[0] in admin.READ_ONLY or
+                                        candidate[0] in {"status", "confirm", "welcomestatus"} or
+                                        candidate[0].startswith("blocks/") or (replying and candidate[0] == "stop")):
+                        request = candidate
+                    elif (standalone and not (panel.waiting or panel.draft)
+                          and (not pending or pending.action.startswith("changed/"))):
+                        request = await admin.suggest(data.get("model_client"), command)
+                        suggested = bool(request)
+            if request or (current and panel.waiting and direct):
                 dedupe = data.get("update_dedupe")
                 if dedupe is not None:
                     claim = dedupe.claim(("owner", update.update_id))
                     if claim is None:
                         raise ApplicationHandlerStop
                     claim.commit()
-                await panel.open(context.bot, request)
-            elif (parent and parent.message_id == panel.message_id and panel.waiting
-                  and time.monotonic() < panel.expires and direct):
-                await panel.input(context.bot, command)
+                if not request:
+                    await panel.input(context.bot, command)
+                elif request[0] in admin.READ_ONLY:
+                    await panel.open(context.bot, request)
+                else:
+                    await panel.respond(context.bot, message, request, suggested=suggested)
             elif panel.waiting:
                 await context.bot.send_message(state.owner, "Reply directly to the current panel, or tap Cancel.")
             elif old_panel or current:
-                await context.bot.send_message(state.owner, "Send “stats” to open the dashboard.")
+                await context.bot.send_message(state.owner, "Send “open dashboard” to see the controls.")
+            elif previous_prompt:
+                await reply_answer(message, "<p>That request is no longer active. I haven’t made any changes.</p>", context.bot)
+            elif replying and pending.action.startswith(("review/", "approve", "handle/", "compose/")):
+                await reply_answer(message, "<p>I haven’t confirmed anything. Reply with <b>cancel</b> to discard it.</p>",
+                                   context.bot)
+            else:
+                return
     except ApplicationHandlerStop:
         raise
     except Exception as error:
-        logger.warning("Owner panel action failed (%s, cause=%s).",
+        logger.warning("Owner request failed (%s, cause=%s).",
                        type(error).__name__, type(error.__cause__).__name__)
         try:
             await context.bot.send_message(
-                state.owner, "I couldn't confirm the panel update. Send “stats” to check the current state.",
+                state.owner, "I couldn’t confirm the result. Ask me for the current status before trying again.",
                 read_timeout=12,
             )
         except Exception:

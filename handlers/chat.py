@@ -57,6 +57,7 @@ from services.profile import (
     photo_followup,
     profile_photo_requested,
 )
+from services.reports import answer_question
 from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
@@ -115,6 +116,15 @@ async def _keep_typing(context, chat_id, answer_started, thread_id=0, action=Cha
             await asyncio.wait_for(answer_started.wait(), timeout=4)
         except asyncio.TimeoutError:
             pass
+
+
+async def _answer_private_question(update, context, topic, answer_started):
+    answer = await answer_question(update, context, topic)
+    answer_started.set()
+    try:
+        await send_answer(update.message, answer, context.bot)
+    except (TelegramError, asyncio.TimeoutError) as error:
+        logger.warning("Private answer delivery unconfirmed (%s).", type(error).__name__)
 
 
 async def _record_voice(context, scope, message, spoken, style):
@@ -233,7 +243,9 @@ async def chat(
         ):
             await update.effective_message.reply_text(BUDGET_EXCEEDED_MESSAGE)
             return
-        count_input(context, update.effective_message)
+        question = getattr(context, "owner_question", None)
+        if not question:
+            count_input(context, update.effective_message)
         lock = conversation_lock(context, update, per_user=True)
         async with lock, media_slot(context, update.effective_message):
             message = update.effective_message
@@ -241,7 +253,7 @@ async def chat(
             group = update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
             before_time = history_cutoff(message, _received_wall)
             seen = set()
-            previous = pending_image(update, context, scope, current_text)
+            previous = None if question else pending_image(update, context, scope, current_text)
             if not current_text.strip():
                 if not attachment(message) and not request_image(message):
                     return
@@ -256,6 +268,9 @@ async def chat(
             )
             lookup = None
             try:
+                if question:
+                    await _answer_private_question(update, context, question, answer_started)
+                    return
                 history = conversation_history(context, update)
                 history_version = conversation_version(context, update)
                 username = getattr(context.bot, "username", None)
@@ -287,6 +302,12 @@ async def chat(
                         songs=context.application.bot_data.get("songs"),
                         crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                     )
+                    if (not prepared and not media and getattr(decision, "intent", "") == "botinfo"
+                            and update.effective_chat.type == ChatType.PRIVATE and message.text
+                            and not (getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)
+                                     or getattr(message, "sender_chat", None) or message.business_connection_id)):
+                        await _answer_private_question(update, context, "botinfo", answer_started)
+                        return
                 if prepared:
                     if prepared.spoken:
                         transcript = prepared.request

@@ -375,23 +375,52 @@ minutes to vary its openings. It paces event replies per group during bursts.
 
 Set `OWNER_ID` to the owner's positive numeric Telegram user ID and restart.
 Leave it empty to disable administration and its contact and usage tables.
-Only the configured owner can open the unlisted panel in a private chat.
-Directly typed requests can open the dashboard, change settings or prepare
-a broadcast. Forwarded requests and group messages cannot operate the panel.
-Sending a broadcast always requires a button confirmation.
-Buttons expire after ten minutes. Opening a new panel invalidates the old one.
+The configured owner can manage Tard by typing in a private chat. Telegram
+user IDs determine access. Group messages, forwards, messages sent through
+another bot and business messages cannot operate the controls. All chat
+prompts and panel buttons expire after ten minutes. A new control request
+replaces the previous prompt.
 
-Send “am I the owner?” privately to check access and see your own Telegram
-user ID. The check works even when administration is disabled. It never
-reveals someone else's ID or grants access.
+Ask “who owns you?” or “am I the owner?” in a private chat. Tard checks
+the sender's Telegram account and answers conversationally. Ask “what's my
+Telegram ID?” separately to see your own ID. The check works even when
+administration is disabled and never grants access.
 
-No command is required. Try “show me your stats”, “how many users do we
-have?”, “tokens by mode”, “raise the user rate limit by 2”, “turn off
-group welcomes” or “show banned users”. The bot handles these requests
-locally. If you omit the scope of a rate change, it opens the limits panel.
-To reuse an existing message, reply with “broadcast this to groups”.
-The preview uses the selected quote when present. You can also type
-“broadcast to users: Maintenance starts at noon.” and review the draft.
+“Show me your stats”, “how many users do we have?” and “tokens by mode”
+get short chat replies using current totals. Tard supplies the model with
+verified ownership status and, for the owner, aggregate usage figures as
+needed. The report excludes contact lists, blocked IDs and broadcast drafts.
+These replies leave any open panel or draft in place.
+
+### Managing Tard in chat
+
+| Ask Tard | What happens |
+| --- | --- |
+| “Turn off group welcomes” | Tard saves the setting and replies with the new status. |
+| “Raise the rate limit by 3” | Answer “per user”, “per chat” or “global” to select the scope. |
+| “Set the chat limit to 45” | The receipt shows the previous and current limits. Reply “make it 50” to adjust it again. |
+| “Block a group” | Send its negative Telegram ID. A positive ID identifies a user. |
+| “Unban @username” | Tard checks its last known contacts, shows the matching ID and asks you to reply “yes”. Use a numeric ID if the handle is missing or ambiguous. |
+| “Show blocked users” | Tard lists matching IDs locally. Ask for “blocked users page 2” to continue. |
+| “Broadcast status” or “stop broadcast” | Check delivery counts or stop the remaining sends. |
+
+Reply directly to the latest change receipt with “undo that” to reverse
+a setting or access change. For less familiar wording Tard can ask the
+intent model to suggest a change. It replaces the target handle, ID or
+amount with a placeholder. A suggestion requires a direct reply to the
+preview before Tard applies it.
+
+Type “broadcast to groups: Maintenance starts at noon.” or reply to an
+existing message with “broadcast this to groups”. A selected quote takes
+precedence. You can also start with “broadcast”, choose the audience and
+send the draft as your next message. Review the text and recipient count.
+Say “groups only”, “replace it with Maintenance starts at two.” or “cancel”.
+Each edit creates a new preview. **Reply directly to the latest preview
+with “send it”** to confirm. A standalone yes cannot start delivery.
+
+### Optional dashboard
+
+Say “open dashboard” to use the buttons. The same access rules apply.
 
 * **Dashboard** shows known users and groups, broadcast reach, text inputs and replies,
   voice notes, reported tokens, the number of bans and welcome status. It
@@ -732,8 +761,10 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
+services/admin.py      Owner requests, follow ups and setting proposals
 services/control.py    Owner settings, access and usage totals
 services/greetings.py  Greeting prompts and scoped conversation excerpts
+services/reports.py    Conversational ownership and usage answers
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history
