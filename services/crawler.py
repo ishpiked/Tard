@@ -673,6 +673,12 @@ class PageSection:
 
 
 @dataclass(frozen=True)
+class Figure:
+    url: str
+    caption: str
+
+
+@dataclass(frozen=True)
 class CrawledPage:
     url: str
     title: str = ""
@@ -694,6 +700,7 @@ class CrawledPage:
     meta_refresh: str = ""
     source_adapter: str = ""
     truncated: bool = False
+    figures: tuple[Figure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -860,6 +867,20 @@ def is_safe_public_url(url: str, *, allow_pdf: bool = False) -> bool:
     except ValueError:
         return "." in host
     return ip.is_global
+
+
+def _photo_url(url):
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.port not in (None, 443) or len(url) > 1400
+                or not is_safe_public_url("https://" + parts.netloc)
+                or re.search(r"[\s\\]|(?:[?&](?:key|token|sig|signature|auth|expires|x-amz-\w+)=)", url, re.I)
+                or re.search(r"(?:^|[/_.-])(?:logo|avatar|icon|sprite|pixel|tracking|placeholder|banner)(?:[/_.-]|$)",
+                             parts.path, re.I)):
+            return ""
+        return parts._replace(fragment="").geturl()
+    except ValueError:
+        return ""
 
 
 _DNS_CACHE = _TTLCache(max_entries=256, ttl_seconds=_DNS_CACHE_TTL_SECONDS)
@@ -1244,6 +1265,30 @@ class _StructuredHTMLParser(HTMLParser):
         self._current_link_href = ""
         self._current_link_buf: list[str] = []
         self._all_sections: list[tuple[bool, PageSection]] = []
+        self._photos = []
+        self._figure = None
+        self._caption = False
+
+    def figures(self, url):
+        images = {}
+        candidates = self._photos + [
+            (True, self.meta.get(key, ""), self.meta.get(key + ":alt", ""))
+            for key in ("og:image", "twitter:image")
+        ]
+        for main, src, caption in candidates:
+            caption = _clean_ws(caption)
+            if (not src or (self._seen_main and not main) or not 6 <= len(caption) <= 350
+                    or re.search(r"(?i)https?://|www\.|@|(?:^|\s)(?:advertisement|sponsored|click here)\b", caption)):
+                continue
+            try:
+                photo = _photo_url(urljoin(url, src.strip()))
+            except ValueError:
+                continue
+            if photo:
+                images.setdefault(photo, Figure(photo, caption))
+            if len(images) == 8:
+                break
+        return tuple(images.values())
 
     def _is_boilerplate_attr(self, tag: str, attrs_dict: dict[str, str]) -> bool:
         if attrs_dict.get("aria-hidden") == "true" or "hidden" in attrs_dict:
@@ -1382,6 +1427,27 @@ class _StructuredHTMLParser(HTMLParser):
             self._seen_main = True
             self._in_main_depth += 1
 
+        if tag == "figure":
+            self._figure = []
+            self._caption_parts = []
+        elif tag == "figcaption" and self._figure is not None:
+            self._caption = True
+        elif tag == "img" and len(self._photos) < 40:
+            src = (attrs_dict.get("data-src") or attrs_dict.get("data-original")
+                   or attrs_dict.get("data-lazy-src") or attrs_dict.get("src") or "")
+            if (not src or src.startswith("data:")) and attrs_dict.get("srcset"):
+                src = attrs_dict["srcset"].split(",")[-1].strip().partition(" ")[0]
+            if not src or src.startswith("data:") or any(
+                    re.fullmatch(r"\d{1,2}", attrs_dict.get(dim, "")) for dim in ("width", "height")):
+                return
+            image = (self._in_main_depth > 0, src, attrs_dict.get("alt", ""))
+            if self._figure is not None:
+                if len(self._figure) < 8:
+                    self._figure.append(image)
+            elif self._in_main_depth:
+                self._photos.append(image)
+            return
+
         if tag == "time" and attrs_dict.get("datetime"):
             value = attrs_dict["datetime"]
             role = (attrs_dict.get("itemprop") or "").lower()
@@ -1494,6 +1560,15 @@ class _StructuredHTMLParser(HTMLParser):
             # Ignore stray unmatched closing tags instead of corrupting skip depth.
             return
 
+        if tag == "figcaption":
+            self._caption = False
+        if tag == "figure" and self._figure is not None:
+            caption = "".join(self._caption_parts).strip() if len(self._figure) == 1 else ""
+            for main, src, alt in self._figure:
+                self._photos.append((main, src, caption or alt))
+            self._figure = None
+            self._caption = False
+
         if tag == "a" and self._current_link_href:
             anchor = _clean_ws("".join(self._current_link_buf))[:140]
             href = self._current_link_href
@@ -1570,6 +1645,8 @@ class _StructuredHTMLParser(HTMLParser):
             self.subscriber_gate = True
         if self._skip_depth > 0:
             return
+        if self._caption and self._figure is not None:
+            self._caption_parts.append(data)
         if self._current_link_href:
             self._current_link_buf.append(data)
         if self._in_pre:
@@ -1852,6 +1929,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         word_count=word_count,
         quality_score=quality,
         blocked=is_blocked,
+        figures=() if is_blocked else parser.figures(url),
         links=links,
         canonical_url=canonical,
         meta_refresh=meta_refresh,
@@ -2931,6 +3009,37 @@ class WebCrawler:
                     )
 
         return None
+
+    async def read_photo(self, url, limit=3_000_000):
+        """Read only a selected public article photo. Recheck every redirect."""
+        async def fetch(current):
+            async with self._semaphore:
+                for _ in range(3):
+                    if not _photo_url(current) or not await self.permitted(current, 2):
+                        return None
+                    async with self._host_semaphore(urlsplit(current).hostname):
+                        async with self.http_client.stream(
+                            "GET", current, timeout=3, follow_redirects=False,
+                            headers={"Accept": "image/jpeg,image/png,image/webp", "Accept-Encoding": "identity"},
+                        ) as response:
+                            if response.is_redirect and response.headers.get("location"):
+                                current = urljoin(current, response.headers["location"])
+                                continue
+                            kind = response.headers.get("content-type", "").partition(";")[0].lower().strip()
+                            if (response.status_code != 200 or kind not in {"image/jpeg", "image/png", "image/webp"}
+                                    or response.headers.get("content-encoding", "identity") != "identity"
+                                    or int(response.headers.get("content-length", 0)) > limit):
+                                return None
+                            data = bytearray()
+                            async for part in response.aiter_bytes(32768):
+                                if len(data) + len(part) > limit:
+                                    return None
+                                data.extend(part)
+                            return bytes(data)
+        try:
+            return await asyncio.wait_for(fetch(url), 4)
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError, OSError):
+            return None
 
     async def read_page(self, url, deadline=None, *, allow_pdf=False, cache=False):
         state = {}

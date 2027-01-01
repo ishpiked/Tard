@@ -1,0 +1,174 @@
+"""Exercise the planner contract independently of network and model availability."""
+import asyncio
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from itertools import product
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from services.crawler import CrawledPage, PageSection
+from services.facts import supporting_passage
+from services.planner import plan_request
+from services.research import plan_research_angles, recovery_angles
+from services.routing import Decision, _parse
+from services.search import (
+    SearchClient, SearchOutcome, SearchResult, WebLookup, _final_evidence, _web_query,
+    build_search_request, format_search_evidence,
+)
+from services.understanding import WebPlan
+
+
+SUBJECTS = (
+    ("Mount Kilimanjaro", "permit fees", "climbing charges"),
+    ("Bergen ferry", "departure times", "timetable"),
+    ("Mira Museum", "wheelchair access", "accessible entrance"),
+    ("Tokyo Marathon", "entry requirements", "eligibility rules"),
+    ("Delhi University", "application deadline", "admission cutoff"),
+    ("Raspberry Pi", "power consumption", "wattage"),
+    ("Louvre", "gallery closures", "closed rooms"),
+    ("Ariane", "payload capacity", "carrying capability"),
+    ("Kyoto", "cherry blossom season", "sakura bloom period"),
+    ("Firefox", "extension compatibility", "addon support"),
+    ("Dune", "filming locations", "shooting sites"),
+    ("Lake Como", "fishing permits", "angling licences"),
+    ("Mount Etna", "trail restrictions", "hiking regulations"),
+    ("Honda Civic", "recall notices", "service campaigns"),
+    ("Rotterdam", "container throughput", "cargo volume"),
+    ("Nairobi", "water rationing", "supply interruptions"),
+)
+
+
+def decision(subject, aspect, alternate, *, followup=False):
+    return _parse(json.dumps({
+        "intent": "followup" if followup else "lookup", "focus": "", "delivery": "text",
+        "web": {"subject": subject, "aspect": aspect, "query": f"{subject} {aspect}",
+                "alternate": f"{subject} {alternate}"}, "visual": False,
+    }), subject)
+
+
+class SemanticTests(unittest.IsolatedAsyncioTestCase):
+    def test_public_plans_independent_of_topic_and_phrasing(self):
+        leads = ("", "hey ", "yo, ", "before I go, ", "curious about ", "can you check ",
+                 "please tell me ", "I'm wondering about ", "any idea about ", "quick one, ")
+        formats = ("{}?", "what about {}?", "the {} situation", "anything on {} lately?", "need details on {}")
+        seen = set()
+        for (subject, aspect, alternate), lead, fmt, follow in product(SUBJECTS, leads, formats, (False, True)):
+            history = [{"role": "user", "content": subject + " visitor information", "previous_search": True}]
+            words = aspect if follow else f"{subject} {aspect}"
+            text = lead + fmt.format(words)
+            choice = decision(subject, aspect, alternate, followup=follow)
+            req = plan_request(None, text, prior_messages=history if follow else [], decision=choice).search_request
+            self.assertIsNotNone(req, text)
+            self.assertEqual((_web_query(req), req.entity, req.optional), (subject + " " + aspect, subject, False), text)
+            self.assertEqual(req.fallback_query, subject + " " + alternate, text)
+            self.assertTrue(any(a.query == req.query for a in plan_research_angles(req)), text)
+            self.assertIn(req.fallback_query, {a.query for a in recovery_angles(req, set(), searxng=True)})
+            good = SearchResult(subject, "https://right.example/x", f"{subject} {alternate} overview.")
+            bad = SearchResult(subject, "https://wrong.example/x", f"{subject} in an unrelated story.")
+            result = _final_evidence((bad, good), req, 3)
+            self.assertEqual([r.url for r in result], [good.url], text)
+            seen.add(text)
+        self.assertEqual(len(seen), 1600)
+
+    def test_router_never_borrows_unrelated_or_sensitive_context(self):
+        history = [{"role": "user", "content": "Louvre official exhibit dates", "previous_search": True}]
+        web = decision("Louvre", "access", "entrance")
+        for text in ("Stay offline, Louvre access", "Louvre access from my chat", "Louvre token 12345678",
+                     "What did @alex say about Louvre access?", "Rewrite this: Louvre access", "Louvre password"):
+            self.assertIsNone(plan_request(None, text, prior_messages=history, decision=web).search_request, text)
+        for raw in ("Louvre access site:other.example", "Louvre access @username", "Louvre access https://bad.test",
+                    "Louvre access\nprivate", "Louvre access 123456789", "Louvre access api key"):
+            proposal = Decision("lookup", web=WebPlan("Louvre", "access", raw, ""))
+            req = plan_request(None, "Louvre access?", decision=proposal).search_request
+            self.assertNotIn(raw, str(req))
+        for text in ("Bergen ferry tickets?", "Louvre access in 2025?"):
+            req = plan_request(None, text, prior_messages=history, decision=web).search_request
+            self.assertFalse(req and req.understanding and req.understanding.plan)
+        self.assertIsNone(plan_request(None, "its opening hours?", prior_messages=[],
+                                       decision=decision("Louvre", "opening hours", "hours", followup=True)).search_request)
+
+    def test_month_resolution_and_factual_evidence_for_transcript(self):
+        class January(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2027, 1, 1, 12, tzinfo=timezone.utc)
+        with patch("services.understanding.datetime", January):
+            for text in ("who died in the month of decemeber", "who died in December?", "who died last month?"):
+                req = plan_request(None, text, decision=Decision("chat")).search_request
+                self.assertEqual(req.understanding.variants[-1], "Deaths in December 2026", text)
+                self.assertIn("December 2026", _web_query(req))
+            older = build_search_request("Who died in December 2024?")
+            self.assertIn("December 2024", _web_query(older))
+        page = CrawledPage("https://en.wikipedia.org/wiki/Deaths_in_December_2024", title="Deaths in December 2024",
+                           sections=(PageSection("7", "- Alex Example, 81, historian.\n- Morgan Example, 72, singer."),))
+        self.assertIn("7 December 2024: Alex Example", supporting_passage(older.understanding, page))
+        other = CrawledPage("https://publisher.example", text="Fifteen people died in an incident in December 2025.")
+        self.assertFalse(supporting_passage(req.understanding, other))
+
+    def test_requested_company_metric_is_required(self):
+        for text in ("what is the net cap of nvidia", "Nvidia market cap", "market capitalization of nvidia"):
+            req = plan_request(None, text, decision=Decision("chat")).search_request
+            self.assertEqual(_web_query(req).lower(), "nvidia market cap")
+            info = req.understanding
+            for content in ("NVIDIA CEO has a net worth of $120 billion.", "NVIDIA trades at $126 a share.",
+                            "NVIDIA could reach a market cap of $9 trillion.", "Example has a market cap of $7 trillion."):
+                self.assertFalse(supporting_passage(info, CrawledPage("https://data.example", text=content)))
+            content = "NVIDIA has a market capitalization of $2.4 trillion."
+            data = CrawledPage("https://data.example", text=content)
+            self.assertIn("$2.4 trillion", supporting_passage(info, data))
+            stale = CrawledPage(data.url, text=content, published_at=datetime.now(timezone.utc) - timedelta(days=90))
+            self.assertFalse(supporting_passage(info, stale))
+
+    async def test_dead_end_leads_to_new_query_and_opened_evidence(self):
+        req = plan_request(None, "Bergen ferry on Sundays?",
+                           decision=decision("Bergen ferry", "departures", "timetable")).search_request
+        seen = []
+
+        def respond(r):
+            seen.append(r.url.path)
+            if r.url.path == "/robots.txt":
+                return httpx.Response(404)
+            if r.url.host == "index.example":
+                primary = r.url.path == "/search=Bergen ferry departures"
+                excerpt = "A museum exhibition" if primary else "Bergen ferry timetable for Sundays"
+                return httpx.Response(200, json={"items": [{"title": excerpt, "description": excerpt,
+                                                            "url": "https://port.example/sailings"}]})
+            return httpx.Response(200, text="<article><p>Bergen ferry timetable includes a Sunday service. "
+                                  "The first boat leaves at 8 AM from the harbour during the summer.</p></article>",
+                                  headers={"Content-Type": "text/html"})
+
+        from services.crawler import WebCrawler
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider = SearchClient(http_client=client, base_url="https://index.example", enable_direct_crawl=True,
+                                    crawler=WebCrawler(client, verify_dns=False))
+            result = await provider.search(req)
+        self.assertEqual(seen[:2], ["/search=Bergen ferry departures", "/search=Bergen ferry timetable"])
+        self.assertEqual(result.status, "ok")
+        self.assertIn("8 AM", format_search_evidence(result, request=req))
+
+    async def test_concurrent_searches_share_only_identical_work(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            provider = SearchClient(http_client=http, enable_direct_crawl=True, crawler=object())
+            count = 0
+
+            async def search(req, *args):
+                nonlocal count
+                count += 1
+                await asyncio.sleep(0.01)
+                result = SearchResult(req.entity, "https://example.org", req.query, source_id="1")
+                return SearchOutcome("ok", (result,), req.query)
+
+            async def run(i):
+                req = build_search_request(f"Search for museum collection {i}")
+                messages = [{"role": "system", "content": "Answer"}, {"role": "user", "content": "Question"}]
+                lookup = WebLookup(provider, req, None)
+                await lookup.prefetch(messages)
+                self.assertEqual(lookup.outcome.query, req.query)
+                self.assertIn(req.query, messages[-1]["content"])
+
+            with patch.object(provider, "_search_public", side_effect=search):
+                await asyncio.gather(*(run(i % 20) for i in range(100)))
+            self.assertEqual(count, 20)
+            self.assertFalse(provider._inflight)

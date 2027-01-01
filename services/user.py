@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime
 
 from config.settings import SYSTEM_PROMPT
@@ -116,6 +117,8 @@ async def user_message(update, context, text, include_reply=True, *, include_dis
     cue = conversation_cue(request)
     if cue:
         parts.append(f"Possible conversational intent: {cue}.")
+        if cue == "vocabulary" and re.search(r"\bmallu\b", request, re.I):
+            parts.append("In this language request, Mallu likely refers to Malayalam.")
     chat = getattr(update, "effective_chat", None)
     ref = _reference(chat, current_message, user)
     if user is not None or ref:

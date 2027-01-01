@@ -34,6 +34,7 @@ from services.conversation import (
     speaker_key,
     strip_bot_triggers,
 )
+from services.figures import illustrate
 from services.images import ImageUnavailable, pending_image, request_image
 from services.group_memory import (
     GROUP_MEMORY_TOOL,
@@ -122,7 +123,10 @@ async def _answer_private_question(update, context, topic, answer_started):
     answer = await answer_question(update, context, topic)
     answer_started.set()
     try:
-        await send_answer(update.message, answer, context.bot)
+        ids = await send_answer(update.message, answer, context.bot)
+        panel = context.application.bot_data.get("panel")
+        if panel and update.effective_user.id == panel.state.owner:
+            panel.report_delivered(update.message, topic, ids)
     except (TelegramError, asyncio.TimeoutError) as error:
         logger.warning("Private answer delivery unconfirmed (%s).", type(error).__name__)
 
@@ -284,7 +288,16 @@ async def chat(
                 if selection and (getattr(message, "reply_to_message", None) or getattr(message, "quote", None)):
                     intent_text = "read this aloud"
                 prior = group_history(history, message, getattr(context.bot, "id", None), before_time, seen) if group else history
-                scoped = lookup_history(history if getattr(message, "reply_to_message", None) else prior, update, context)
+                # A queued follow up may predate the previous answer. Only its
+                # already public question can carry over, never the later answer.
+                lookup_turns = history if getattr(message, "reply_to_message", None) else prior
+                if group and history and lookup_turns is prior:
+                    last = history[-1]
+                    if (last.get("lookup_query") and last.get("at", 0) <= _received_monotonic
+                            and last.get("message_id") and getattr(message, "message_id", None)
+                            and last["message_id"] < message.message_id and (not prior or prior[-1] is not last)):
+                        lookup_turns = [last]
+                scoped = lookup_history(lookup_turns, update, context)
                 recording = recording_turn(
                     context.chat_data, scope, speaker_key(update), message,
                     intent_text, style=style, has_media=bool(media or attachment(message)),
@@ -457,6 +470,7 @@ async def chat(
                     if not plan.offline:
                         search_request = plan.search_request
                 lookup = video or WebLookup(search_client, search_request, on_search_event, spoken=wants_voice)
+                photos = ()
                 if search_request is not None and not wants_voice:
                     messages[0]["content"] = (
                         SYSTEM_PROMPT
@@ -507,6 +521,11 @@ async def chat(
                     answer = await lookup.prefetch(messages)
                     if answer and not video:
                         answer = without_sources(answer)
+                    if (not answer and search_request and not prepared and not media
+                            and not wants_voice and not draft_session["stopped"]):
+                        text_request = messages[-1]
+                        photos = await illustrate(lookup, decision, intent_text, messages,
+                                                  context.application.bot_data["model_client"])
                     if draft_session["stopped"]:
                         return
                     tool_handler = None
@@ -597,6 +616,15 @@ async def chat(
                             draft_session["generation_task"] = generation_task
                         try:
                             answer = await generation_task
+                        except ImageUnavailable:
+                            if not photos or messages[-1] is text_request:
+                                raise
+                            messages[-1] = text_request
+                            await on_text_reset()
+                            answer = await generate_answer(
+                                messages, context.application.bot_data["model_client"],
+                                on_text_delta=on_text_delta, on_text_reset=on_text_reset, timings=model_timings,
+                            )
                         except asyncio.CancelledError:
                             if draft_session["stopped"]:
                                 logger.info("Telegram rich draft generation stopped.")
@@ -664,7 +692,8 @@ async def chat(
                 if delivered is None:
                     notice = "I couldn't finish the recording. Here's the rest.\n\n" if voice_ids else (
                         "I couldn't send that as audio.\n\n" if notify else "")
-                    delivered = await send_answer(update.message, notice + fallback, context.bot)
+                    delivered = await send_answer(update.message, notice + fallback, context.bot,
+                                                  **({"photos": photos} if photos else {}))
                     if voice_ids:
                         delivered = voice_ids + tuple(delivered or ())
                     count(context, "text out")
@@ -752,7 +781,7 @@ async def chat(
                         and not getattr(message, "quote", None)
                         and getattr(search_request, "intent", "") != "research_followup"):
                     query = getattr(search_request, "query", "")
-                    if len(query) <= 140:
+                    if len(query) <= 230:
                         public_query = query
                 record_turn(
                     history,

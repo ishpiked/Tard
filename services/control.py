@@ -189,6 +189,8 @@ class Control:
         return {"users": users, "groups": groups, "all": users + groups}
 
     def audience(self, target):
+        if target not in {"groups", "users", "all"}:
+            raise ValueError("Unknown broadcast audience.")
         return tuple(cid for cid in self._eligible_chats()
                      if target == "all" or (cid > 0) == (target == "users"))
 

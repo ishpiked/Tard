@@ -128,7 +128,7 @@ def add_slang_hint(messages, request, dictionary):
     term = max(_TERM.findall(text), key=lambda t: (t not in {"bruh", "ngl", "gng"}, len(t)), default=None)
     if not term or _SKIP.search(text) or lookup_declined(text):
         return
-    if conversation_cue(text) in {"listening", "editing", "correction"}:
+    if conversation_cue(text) in {"listening", "editing", "correction", "vocabulary"}:
         return
     if term == "no cap" and "no cap on" in text:
         return

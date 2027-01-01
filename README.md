@@ -390,7 +390,9 @@ administration is disabled and never grants access.
 get short chat replies using current totals. Tard supplies the model with
 verified ownership status and, for the owner, aggregate usage figures as
 needed. The report excludes contact lists, blocked IDs and broadcast drafts.
-These replies leave any open panel or draft in place.
+You can follow up with “about yours?”, “and groups?” or “by API?”.
+Tard remembers the report topic for up to three minutes in the same private
+thread. A change of subject clears it. These questions leave a draft in place.
 
 ### Managing Tard in chat
 
@@ -410,13 +412,18 @@ intent model to suggest a change. It replaces the target handle, ID or
 amount with a placeholder. A suggestion requires a direct reply to the
 preview before Tard applies it.
 
-Type “broadcast to groups: Maintenance starts at noon.” or reply to an
+Type “broadcast to groups: Maintenance starts at noon.” or
+`broadcast "Maintenance starts at noon." in every group`. With the second
+form only the quoted text goes to recipients. You can also reply to an
 existing message with “broadcast this to groups”. A selected quote takes
-precedence. You can also start with “broadcast”, choose the audience and
-send the draft as your next message. Review the text and recipient count.
+precedence. If the audience is missing or unclear, Tard asks you to choose.
+Review the text and recipient count.
 Say “groups only”, “replace it with Maintenance starts at two.” or “cancel”.
 Each edit creates a new preview. **Reply directly to the latest preview
 with “send it”** to confirm. A standalone yes cannot start delivery.
+Chat confirmations have a five second countdown. Reply “stop” to the
+countdown or say “stop broadcast” to cancel pending sends. Once delivery
+ends, a stop reply shows the actual counts. Sent messages stay in their chats.
 
 ### Optional dashboard
 
@@ -762,6 +769,7 @@ handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
 services/admin.py      Owner requests, follow ups and setting proposals
+services/broadcast.py  Broadcast recipients, message text and cancellation phrases
 services/control.py    Owner settings, access and usage totals
 services/greetings.py  Greeting prompts and scoped conversation excerpts
 services/reports.py    Conversational ownership and usage answers

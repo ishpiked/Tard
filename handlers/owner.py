@@ -11,14 +11,16 @@ from telegram import InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop
 
-from services import admin
+from services import admin, broadcast
 from services.conversation import message_text, selected_quote
 from services.messaging import is_valid_rich_html, plain_text, reply_answer, retry_seconds, rich_message_payload
 
 logger = logging.getLogger(__name__)
+_CANCEL_SECONDS = 5
 _HOME = [("Dashboard", "home")]
 _BACK = [("Cancel", "home")]
 _AUDIENCES = {"users": "Private chats", "groups": "Groups", "all": "All chats"}
+_RECIPIENT = {"users": "private chat", "groups": "group", "all": "chat"}
 _USAGE_VIEWS = {"usage": "By API", "modes": "By mode", "details": "API and mode"}
 _SCOPES = {"user": "User", "chat": "Chat", "global": "Global"}
 _BUTTON_STYLES = {"broadcast": "primary", "confirm": "success", "stop": "danger"}
@@ -229,12 +231,31 @@ class Panel:
         self.draft = None
         self.pending = None
         self.prompts = deque(maxlen=32)
+        self.report = None
+        self.last_turn = None
         self.task = None
         self.cancel = asyncio.Event()
+        self.receipts = deque(maxlen=20)
+        self.broadcast_thread = None
+        self.finished = 0
+        self.scheduled = False
         self.result = ""
         self.progress = ""
         self.actions = set()
         self.timer = None
+
+    def report_delivered(self, message, topic, ids):
+        if message.message_id == self.last_turn and ids:
+            self.report = (message.message_thread_id, topic, time.monotonic() + 180, tuple(ids))
+
+    def report_followup(self, message, parent, standalone):
+        if not self.report:
+            return None
+        thread, topic, expiry, ids = self.report
+        if (thread != message.message_thread_id or time.monotonic() >= expiry
+                or not (standalone or parent and parent.message_id in ids)):
+            return None
+        return admin.report_followup(message.text, topic)
 
     def clear(self):
         self.waiting = ""
@@ -387,23 +408,37 @@ class Panel:
 
     @property
     def sending(self):
-        return self.task is not None and not self.task.done()
+        return self.task is not None and not self.task.done() and not self.result
 
-    def start_broadcast(self, bot):
+    def broadcast_control(self, message, parent, standalone):
+        if self.broadcast_thread != message.message_thread_id:
+            return None
+        related = parent and parent.message_id in self.receipts and not message.external_reply
+        recent = self.finished and time.monotonic() - self.finished < 90
+        if related or (standalone and (self.sending or (recent and not (self.draft or self.pending or self.waiting)))):
+            return broadcast.control(message.text)
+
+    def start_broadcast(self, bot, *, thread=None, receipts=(), delay=0, audience_name=None):
         if not self.draft or self.sending:
             return False
         draft = self.draft
         self.clear()
+        self.prompts.extend(self.receipts)
+        self.receipts.clear()
+        self.receipts.extend(receipts)
+        self.broadcast_thread = thread
+        self.finished = 0
+        self.scheduled = delay > 0
         self.result = ""
         count = len(draft[1])
         self.progress = f"{_meter(0, count)}<br/>0 of {count:,} processed"
         self.cancel.clear()
-        self.task = asyncio.create_task(self.broadcast(bot, *draft))
+        self.task = asyncio.create_task(self.broadcast(bot, *draft, delay=delay, audience_name=audience_name))
         return True
 
     def broadcast_status(self):
         if self.sending:
-            label = "Stopping" if self.cancel.is_set() else "Sending"
+            label = "Stopping" if self.cancel.is_set() else "Queued" if self.scheduled else "Sending"
             return f"{label} · {self.progress.partition('<br/>')[2]}"
         if self.draft:
             return f"The draft is ready for <b>{_quantity(len(self.draft[1]), 'chat')}</b>. Nothing sent yet."
@@ -437,24 +472,42 @@ class Panel:
         if action == "welcomestatus":
             return await say(f"Group welcomes are <b>{'on' if state.welcomes else 'off'}</b>.")
         if action == "status":
-            return await say(self.broadcast_status())
+            ids = await say(self.broadcast_status())
+            if self.sending or (self.result and not self.draft):
+                self.receipts.extend(ids)
+            return
         if action == "confirm":
             if self.pending and self.pending.action.startswith(("approve", "handle/", "review/")):
                 return await say("Reply directly to the latest preview to confirm it.")
             return await say("There’s no current preview to confirm.")
         if action == "deliver":
-            if not self.start_broadcast(bot):
+            if not self.draft or self.sending:
                 return await say("That preview expired. Nothing sent.")
-            return await say("I’m sending it now. Say <b>stop broadcast</b> to stop remaining deliveries.")
+            preview_id = self.pending.message_id
+            audience_name = _RECIPIENT[self.pending.action.split("/")[1]]
+            count = len(self.draft[1])
+            ids = await say(f"I’ll send it to <b>{_quantity(count, audience_name)}</b> in {_CANCEL_SECONDS:g} seconds. "
+                            "Reply <b>stop</b> to cancel.")
+            if not ids or not self.start_broadcast(
+                    bot, thread=message.message_thread_id, receipts=(preview_id, *ids),
+                    delay=_CANCEL_SECONDS, audience_name=audience_name):
+                self.clear()
+                return await say("I couldn’t start the broadcast. Nothing sent.")
+            return
         if action == "stop" and self.sending:
             self.cancel.set()
+            if self.scheduled:
+                # The worker acknowledges cancellation as soon as the wait is interrupted.
+                return
             return await say("I’m stopping the remaining deliveries. Messages already sent will stay in their chats.")
+        if action == "finished":
+            return await say(f"That broadcast already ended. {self.result}<br/>I can’t recall delivered messages.")
         if action == "stop" and not (self.draft or self.waiting.startswith("compose/") or
                                      self.pending and self.pending.action.startswith(("compose/", "audience"))):
             return await say("There’s no broadcast to cancel.")
         if action == "clarify":
             return await say("Which setting do you want to change?")
-        if verb == "compose" and self.sending:
+        if verb in {"compose", "audience"} and self.sending:
             return await say(self.broadcast_status())
 
         self.clear()
@@ -523,7 +576,8 @@ class Panel:
             return await ask(f"Bot access for <code>{cid}</code> is <b>{outcome}</b>.",
                              "changed/access", (undo + "/" + target, value))
         if action == "audience":
-            return await ask("Who should get it? <b>Private chats</b>, <b>groups</b> or <b>everyone</b>?")
+            return await ask("Who should get it? <b>Private chats</b>, <b>groups</b> or <b>everyone</b>?"
+                             + (" I’ve kept your text." if value else ""))
         if verb == "compose":
             recipients = state.audience(target)
             if not recipients:
@@ -571,12 +625,19 @@ class Panel:
         elif action == "stop":
             self.cancel.set()
             action = "broadcast"
-        elif action == "confirm" and self.start_broadcast(bot):
+        elif action == "confirm" and self.start_broadcast(
+                bot, thread=query.message.message_thread_id, receipts=(query.message.message_id,)):
             action = "broadcast"
         await self.show(bot, action)
 
-    async def broadcast(self, bot, html, audience):
+    async def broadcast(self, bot, html, audience, *, delay=0, audience_name=None):
         sent = failed = 0
+        if delay:
+            try:
+                await asyncio.wait_for(self.cancel.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+            self.scheduled = False
         for index, cid in enumerate(audience, 1):
             if self.cancel.is_set():
                 break
@@ -606,17 +667,33 @@ class Panel:
                 break
             self.progress = (f"{_meter(index, len(audience))}<br/><b>{index:,} of {len(audience):,}</b> processed<br/>"
                              f"{sent:,} sent · {failed:,} failed or unconfirmed")
-            await asyncio.sleep(0.07)
-        self.result = (f"{sent:,} sent · {len(audience) - sent - failed:,} skipped"
+            if index < len(audience):
+                await asyncio.sleep(0.07)
+        self.finished = time.monotonic()
+        skipped = len(audience) - sent - failed
+        self.result = (f"{sent:,} sent · {skipped:,} skipped"
                        f"<br/>{failed:,} failed or unconfirmed")
-        summary = _page("Broadcast stopped" if self.cancel.is_set() else "Broadcast complete",
-                        highlight=self.result)
+        stopped = self.cancel.is_set()
+        summary = _page("Broadcast stopped" if stopped else "Broadcast complete", highlight=self.result)
         try:
             async with self.lock:
                 # Leave any new owner workflow alone if they navigated away during delivery.
                 if "broadcast/status" in self.actions:
                     return await self.render(bot, summary, [[("New broadcast", "broadcast")], _HOME])
-            await _send(bot, self.state.owner, summary)
+            if audience_name:
+                if stopped and not (sent or failed):
+                    summary = "<p>Cancelled before delivery. <b>Nothing sent.</b></p>"
+                else:
+                    lines = [f"Sent to <b>{_quantity(sent, audience_name)}</b>."]
+                    if skipped:
+                        lines.append(f"{skipped:,} skipped.")
+                    if failed:
+                        lines.append(f"{failed:,} failed or unconfirmed.")
+                    summary = "<p>" + " ".join(lines) + "</p>"
+            receipt = await _send(bot, self.state.owner, summary)
+            mid = receipt.get("message_id") if isinstance(receipt, dict) else getattr(receipt, "message_id", None)
+            if mid and self.task is asyncio.current_task():
+                self.receipts.append(mid)
         except Exception as error:
             logger.warning("Owner summary unavailable (%s).", type(error).__name__)
 
@@ -656,6 +733,7 @@ async def guard(update, context):
     try:
         async with panel.lock:
             if query:
+                panel.report = None
                 await panel.click(context.bot, query)
                 raise ApplicationHandlerStop
             if panel.expires and time.monotonic() >= panel.expires:
@@ -668,7 +746,14 @@ async def guard(update, context):
             previous_prompt = parent and parent.message_id in panel.prompts and not replying
             request = None
             suggested = False
-            if direct and command and not previous_prompt and not (current and panel.waiting):
+            if direct:
+                panel.last_turn = message.message_id
+            followup = panel.report_followup(message, parent, standalone) if direct and command else None
+            panel.report = None
+            control = panel.broadcast_control(message, parent, standalone) if direct and command else None
+            if control:
+                request = ("finished" if control == "stop" and not panel.sending else control, "")
+            elif direct and command and not previous_prompt and not (current and panel.waiting):
                 question = admin.question(command, candidate)
                 if (pending and (standalone or replying) and pending.thread == message.message_thread_id
                         and message.message_id > pending.message_id and (replying or not question)):
@@ -678,7 +763,9 @@ async def guard(update, context):
                             and pending.action.startswith(("adjust/", "set/", "ban/", "unban/"))):
                         # A later bare number must not answer a question the owner has moved past.
                         panel.clear()
+                    question = question or (followup if not candidate else None)
                     if question:
+                        panel.report = (message.message_thread_id, question, time.monotonic() + 180, ())
                         context.owner_question = question
                         return
                     if candidate and candidate[0].startswith("reference/"):
@@ -688,7 +775,8 @@ async def guard(update, context):
                                 and not getattr(parent, "has_protected_content", False)
                                 and not getattr(message, "external_reply", None)):
                             draft = selected_quote(message) or message_text(parent, full=True)
-                        request = ("compose/" + candidate[0].split("/")[1], draft)
+                        audience = candidate[0].split("/")[1]
+                        request = ("compose/" + audience if audience else "audience", draft)
                     elif candidate and (standalone or candidate[0] in admin.READ_ONLY or
                                         candidate[0] in {"status", "confirm", "welcomestatus"} or
                                         candidate[0].startswith("blocks/") or (replying and candidate[0] == "stop")):

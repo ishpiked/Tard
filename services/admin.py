@@ -3,33 +3,15 @@ import json
 import re
 from dataclasses import dataclass
 
+from services import broadcast
 from services.routing import classify_json
 
 
 STEPS = {"user": 1, "chat": 5, "global": 10}
-_AUDIENCE = (r"(?:all (?:of )?)?(?:(?:the|your|our|my) )?(?:users|private chats|dms|groups|group chats|chats)"
-             r"|every (?:user|group|chat)|everyone|everybody|all")
-_BROADCAST = re.compile(
-    rf"^(?:/?broadcast|announce|send (?:out )?a broadcast|send(?= (?:(?:(?:this|that|it)(?: message)?|a message) )?"
-    rf"to (?:{_AUDIENCE})\b))"
-    r"(?: (?P<ref>this|that|it|a message)(?: message)?(?= (?:only )?to |[:：,.\n!?]| (?:please|pls|plz)$|$))?"
-    rf"(?: (?:only )?to (?P<target>{_AUDIENCE})(?: only)?(?=$|[\s:：,.!?]))?"
-    r"(?=$|[\s:：,.!?])(?:\s*[:：,]\s*|\s+)?(?P<body>.*)$", re.I | re.S,
-)
-
-
-def _audience(text):
-    if "group" in text:
-        return "groups"
-    if "user" in text or "private" in text or "dms" in text:
-        return "users"
-    return "all"
-
-
 READ_ONLY = {"home", "activity", "usage/0", "modes/0", "details/0", "access", "limits", "broadcast"}
 _IDENTITY = re.compile(
     r"(?:(?:hey|yo|tard|bro|so|wait|tell me|can you tell me)[ ,]+)*"
-    r"(?:who(?:'s|s| is) (?:the |your |this bot's |tard's )?(?:bot )?owner(?: of (?:this bot|tard))?|"
+    r"(?:who(?:'s|s'?| is) (?:the |your |this bot's |tard's )?(?:bot )?owner(?: of (?:this bot|tard))?|"
     r"who (?:owns|runs|manages) (?:you|this bot|tard)|who (?:your|the) owner is|"
     r"am i (?:the |your |this bot's )?(?:bot )?owner|do i own (?:you|this bot)|"
     r"check (?:my )?owner access)[?.! ]*", re.I,
@@ -54,6 +36,28 @@ def question(command, candidate):
     return route.split("/")[0]
 
 
+def report_followup(text, previous):
+    """Resolve a short clarification against a recent private report, never a general chat."""
+    body = " ".join(text.casefold().replace("’", "'").split()).strip(" ?!.,")
+    body = re.sub(r"^(?:(?:no|nah|i mean|i meant|and|also|okay|ok|just|what about|how about|about)[, ]+)+", "", body)
+    body = re.sub(r"(?:,? (?:please|pls|too|then|only|rn))+$", "", body)
+    if body in {"you", "u", "your", "yours", "ur", "urs", "your own", "yourself", "this bot", "the bot", "tard"}:
+        return previous
+    body = re.sub(r"^(?:(?:your|the|our|ur|total|how many|how much) )+", "", body)
+    for topic, pattern in (
+        ("home", r"stats?|numbers|overview|statistics|all of it"),
+        ("audience", r"(?:users?|groups?|chats?|private chats?|dms?)(?: count| stats)?"),
+        ("activity", r"(?:messages?|replies|videos?|texts?|voice notes?|transcripts?|songs?)(?: count| stats)?"),
+        ("usage", r"(?:(?:tokens?|usage) )?(?:by |per |each )?(?:apis?|providers?)|tokens?(?: used| burnt| burned)?"),
+        ("modes", r"(?:(?:tokens?|usage) )?(?:by |per |each )?(?:modes?|features?)"),
+        ("details", r"(?:by |per )?(?:api and mode|mode and api)"),
+        ("limits", r"(?:(?:user|group|global|chat) )?(?:rate )?limits?"),
+    ):
+        if re.fullmatch(pattern, body):
+            return topic
+    return None
+
+
 def parse(text, username):
     """Parse a direct request locally. Draft text never goes to a classifier."""
     text = re.sub(r"^/owner(?:@" + re.escape(username or "") + r")?(?:\s+|$)", "", text, flags=re.I)
@@ -61,7 +65,7 @@ def parse(text, username):
         return "home", ""
     handle = re.escape(username or "tard")
     lead = re.match(
-        rf"^(?:(?:hey|yo|ok(?:ay)?|tard|@(?:tard|{handle})|bro|please|pls|plz|just|"
+        rf"^(?:(?:hey|yo|ok(?:ay)?|tard|@(?:tard|{handle})|bro|bruh|man|please|pls|plz|just|actually|"
         r"(?:can|could|will|would) (?:you|u)|go ahead and|i (?:want|need) (?:you )?to)[,\s]+)+", text, re.I,
     )
     if lead:
@@ -72,10 +76,13 @@ def parse(text, username):
         command = command.removesuffix("?")
     view = re.sub(
         r"^(?:(?:show|give|get|send|tell|pull up|open|display|check|fetch)(?: me)? |"
-        r"gimme |let me see |i (?:want to|wanna) see |what(?:'?s| are| is) )?(?:about )?"
-        r"(?:(?:the|my|your|our|this|all|current|overall|total|bot(?:'s)?|tard(?:'s)?) )*",
-        "", command.rstrip("?"),
+        r"gimme |let me see |i (?:want to|wanna) see |what(?:'?s'?|'?re| are| is| r) |"
+        r"how (?:about|are) |what about |can i see |lemme see )?(?:about )?"
+        r"(?:(?:the|my|your|ur|our|this|all|current|overall|total|bot(?:'s)?|tard(?:'s)?) )*",
+        "", command.rstrip("?! ."),
     )
+    view = re.sub(r"(?:,? (?:so far|till now|as of now|atm|looking like|look like|right now))+$", "", view)
+    view = re.sub(r"^what do (?:your|the|our|ur) ", "", view)
     if command in {"confirm broadcast", "send the broadcast", "send broadcast", "confirm the broadcast"}:
         return "confirm", ""
     if command in {"ban", "unban", "block", "unblock"}:
@@ -99,12 +106,16 @@ def parse(text, username):
                 or re.fullmatch(r"(?:group )?(?:welcomes?|welcome messages|greetings)(?: status)?", view)):
             return "welcomestatus", ""
     for route, pattern in (
-        ("home", r"(?:owner |admin |control )?(?:panel|dashboard)|stats?|statistics|overview|"
-                 r"(?:stats|statistics) (?:for|of) (?:the |this )?bot|enable|disable|"
+        ("home", r"(?:owner |admin |control )?(?:panel|dashboard)|stats?|statistics|overview|numbers|metrics|"
+                 r"(?:stats|statistics|numbers|metrics) (?:for|of|about|on) (?:the |this )?(?:bot|you|tard)|enable|disable|"
                  r"(?:user|group)(?: and (?:group|user))? counts?|"
+                 r"how many (?:groups|chats) (?:are|r) (?:you|u|we) in|"
+                 r"how many (?:people|users) (?:have )?(?:use|used|started|messaged) (?:you|u|this bot)|"
                  r"how many (?:users|groups|chats)(?: and (?:users|groups|chats))?"
-                 r"(?: (?:(?:do )?(?:you|we) have|does (?:the bot|this bot|tard) have|are there|use (?:you|this bot)))?"),
-        ("activity", r"activity(?: stats)?|usage stats|message stats|media stats|voice stats"),
+                 r"(?: (?:(?:do )?(?:you|we|u) (?:have|got)|does (?:the bot|this bot|tard) have|are there|use (?:you|this bot)))?"),
+        ("activity", r"activity(?: stats)?|usage stats|message stats|media stats|voice stats|"
+                     r"how many (?:voice notes?|transcripts?|messages?|videos?|songs?|replies)"
+                     r"(?: (?:have|did) (?:you|we) (?:sent|send|generated?|received?|process(?:ed)?|identify|identified))?"),
         ("usage/0", r"tokens?(?: usage| stats| (?:by|per) api| burned| burnt| used)?|api usage|"
                     r"how many tokens (?:(?:have|did) (?:you|we) (?:use|burn|used|burnt|burned)|"
                     r"(?:were |are )?(?:used|burned|burnt))"),
@@ -122,20 +133,9 @@ def parse(text, username):
         return "limits", ""
     if re.fullmatch(r"(?:stop|cancel|discard|abort) (?:the |my |this )?(?:broadcast|announcement|broadcast draft|sending)", command):
         return "stop", ""
-    broadcast = _BROADCAST.fullmatch(text)
-    if broadcast:
-        target = (broadcast["target"] or "").casefold()
-        audience = _audience(target)
-        draft = broadcast["body"].strip()
-        header = text[:broadcast.start("body")]
-        if not re.search(r"[:：,\n]\s*$", header) and re.match(
-                r"^(?:except|excluding|but not|and|or)\b" if target else r"^(?:only )?to\b", draft, re.I):
-            return "audience", ""
-        if not draft.strip(".!?") or (broadcast["ref"] and draft.lower() in {"please", "pls", "plz"}):
-            if broadcast["ref"] and broadcast["ref"] != "a message":
-                return "reference/" + audience, ""
-            return ("compose/" + audience if target else "broadcast"), ""
-        return "compose/" + audience, draft
+    draft = broadcast.parse(text)
+    if draft:
+        return draft
 
     welcomes = (r"(?:the )?(?:group )?(?:welcom(?:e|ing)(?: (?:messages?|msgs?|new (?:users|members)|people))?"
                 r"|welcomes|greetings?|greeting (?:people|new members))"
@@ -284,6 +284,8 @@ def followup(pending, text, *, replying):
         return None
     if answer in {"cancel", "never mind", "nevermind", "forget it", "discard", "cancel that", "cancel draft"}:
         return "cancel", ""
+    if verb in {"audience", "compose", "review"} and broadcast.control(answer) == "stop":
+        return "cancel", ""
     if verb in {"review", "approve", "handle"}:
         if answer in {"yes", "yeah", "yep", "go ahead", "do it", "confirm"} or (verb == "review" and answer in {
                 "send", "send it", "send it now", "yes send it", "yes, send it", "confirm broadcast",
@@ -296,17 +298,13 @@ def followup(pending, text, *, replying):
         if answer in {"no", "nope", "don't", "dont", "stop"}:
             return "cancel", ""
     if verb in {"review", "audience"}:
-        match = re.fullmatch(
-            rf"(?:(?:send (?:it )?to|change (?:it|audience) to) )?(?:only |just )?({_AUDIENCE})(?: only| instead)?",
-            answer,
-        )
-        if match:
-            return "compose/" + _audience(match[1]), value
+        if audience := broadcast.audience(answer):
+            return "compose/" + audience, value
     if verb == "review":
         match = re.fullmatch(r"(?:replace (?:it|text|the message)|change (?:it|the message)|edit)"
                              r"(?: (?:with|to)|:)?(?:\s+(.+))?", text, re.I | re.S)
         if match:
-            return "compose/" + target, match[1] or ""
+            return "compose/" + target, broadcast.literal(match[1] or "")
     if verb == "compose" and answer not in {"cancel broadcast", "stop broadcast", "broadcast status"}:
         if replying:
             return action, text

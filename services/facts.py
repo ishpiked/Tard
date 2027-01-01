@@ -4,6 +4,8 @@ import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit
 
+from services.crawler import detect_market_query
+
 
 def fold(text):
     return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
@@ -16,6 +18,11 @@ def reference_url(info):
         title = info.variants[0].title().replace(" Of ", " of ")
     elif info.relation == "obituaries":
         title = info.variants[-1]
+    elif info.relation == "capitalization":
+        market = detect_market_query(info.variants[0])
+        if market and market["kind"] == "stock" and re.fullmatch(r"[A-Z]{1,5}", market["symbol"]):
+            return f"https://stockanalysis.com/stocks/{market['symbol'].lower()}/market-cap/"
+        return ""
     else:
         return ""
     return "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"), safe="_")
@@ -51,6 +58,7 @@ def _obituaries(info, page):
             return False
 
     entries = []
+    general = role == "notable people"
     if (urlsplit(page.url).hostname == "en.wikipedia.org"
             and (info.variants[-1].casefold() in page.text[:600].casefold()
                  or info.variants[-1].casefold() == page.title.casefold())):
@@ -60,7 +68,7 @@ def _obituaries(info, page):
                 continue
             for line in section.text.splitlines():
                 entry = re.sub(r"\[\d+\]", "", line.removeprefix("- ")).strip()
-                if (line.startswith("- ") and "," in entry and profession.search(entry.split("(", 1)[0])
+                if (line.startswith("- ") and "," in entry and (general or profession.search(entry.split("(", 1)[0]))
                         and not _UNCONFIRMED.search(entry)):
                     entries.append(f"{day} {period}: {entry[:210]}")
         if entries:
@@ -81,9 +89,11 @@ def _obituaries(info, page):
             continue
         subject = sentence[:match.start()]
         # A role alone is not a person. Don't attach a relative's death to the celebrity.
-        if (not profession.search(subject) or re.search(r"['’]s (?:father|mother|child|wife|husband|son|daughter)\b", subject, re.I)
+        if ((not general and not profession.search(subject)) or re.search(r"['’]s (?:father|mother|child|wife|husband|son|daughter)\b", subject, re.I)
                 or not any(word.istitle() and word.lower() not in {"a", "an", "the", "famous", "another"}
                            for word in re.findall(r"\b[^\W\d_]+\b", profession.sub("", subject)))):
+            continue
+        if general and len(re.findall(r"\b[A-Z][^\W\d_]+", subject)) < 2:
             continue
         if match[3] != year:
             if match[3] or not page.published_at or page.published_at.strftime("%B %Y") != period:
@@ -133,7 +143,45 @@ def _valuation(info, page):
     return ""
 
 
+_MARKET_VALUE = re.compile(
+    r"\bmarket\s+cap(?:itali[sz]ation)?\b(?:\s*\([^()]{1,24}\))?(?: or net worth)?"
+    r"[\s:|=,–-]*(?:(?:is|of|at|stands at|reached|was|has reached|approximately|about|around)\s+){0,3}"
+    r"(?:US\$|USD|[$£€₹¥])?\s*\d[\d.,]*\s*(?:trillion|billion|million|crore|tn|bn|[tbm]|USD|EUR|GBP|INR)\b", re.I,
+)
+
+
+def _capitalization(info, page):
+    """Keep a company's value tied to its name and metric, even on quote pages."""
+    today = datetime.now(timezone.utc).date()
+    if page.published_at and not 0 <= (today - page.published_at.date()).days <= 14:
+        return ""
+    name = re.compile(rf"(?<!\w){re.escape(info.entities[0])}(?!\w)", re.I)
+    named = name.search(page.title)
+    for paragraph in (page.text, *page.tables, page.title):
+        for value in _MARKET_VALUE.finditer(paragraph):
+            before = re.split(r"[.!?]\s+|\n", paragraph[:value.start()][-140:])[-1]
+            if (not name.search(before) and not (named and len(before.strip(" |")) < 3)):
+                continue
+            snippet = (before + value[0]).strip()
+            if re.search(r"\b(?:forecast|target|projected|could|expected|net worth|combined|would|by 20\d\d)\b", before, re.I):
+                continue
+            date = re.match(r" as of ([A-Za-z]+ \d{1,2}, \d{4})", paragraph[value.end():])
+            if date:
+                try:
+                    if not 0 <= (today - datetime.strptime(date[1], "%B %d, %Y").date()).days <= 14:
+                        continue
+                    snippet += date[0]
+                except ValueError:
+                    continue
+            if any(int(year) < today.year - int(today.month == 1) for year in re.findall(r"\b(20\d{2})\b", before)):
+                continue
+            return snippet
+    return ""
+
+
 def supporting_passage(info, page):
+    if info.relation == "capitalization":
+        return _capitalization(info, page)
     if info.relation == "obituaries":
         return _obituaries(info, page)
     if info.relation == "valuation":

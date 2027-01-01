@@ -312,6 +312,12 @@ def plan_research_angles(
     ))
 
     info = getattr(request, "understanding", None)
+    if info and info.plan:
+        # Keep the requested fact intact even when a provider normally reduces
+        # questions to an entity name. Try the alternate on an independent index.
+        core = topic = query
+        add("public_question", query, "rasp" if include_rasp else "mwmbl")
+        add("public_alternate", info.variants[0], "mwmbl")
     if info and info.domain == "academic" and info.questions:
         for idx, variant in enumerate(info.variants):
             add(f"paper_{idx}", variant, "openalex")
@@ -323,6 +329,7 @@ def plan_research_angles(
             # Date terms already select the requested month, including archive searches.
             add("monthly_index", info.variants[0], "rasp" if include_rasp else "mwmbl")
             add("monthly_reports", info.variants[0], "bing_news")
+            add("monthly_obituaries", info.variants[1], "bing_news")
             add("monthly_coverage", info.variants[1], "yahoo_news")
             for idx, variant in enumerate(info.variants[1:]):
                 add(f"monthly_pages_{idx}", variant, "mwmbl")
@@ -685,6 +692,13 @@ def plan_linked_angles(
         seen.add(key)
         angles.append(ResearchAngle(angle.name, q, angle.kind, recent=angle.recent, section=angle.section))
 
+    info = getattr(request, "understanding", None)
+    if info and info.plan:
+        for idx, variant in enumerate(info.variants):
+            for provider in (("rasp", "mwmbl", "bing_news") if include_rasp else ("mwmbl", "bing_news", "ddg")):
+                add(ResearchAngle(f"linked_{provider}_{idx}", variant, provider, recent=info.current))
+        return tuple(angles[:max_angles]), ()
+
     if intent == "sports" and wants_fixture(query):
         # News about a team often mentions unrelated players or past games.
         # Keep the second pass focused on the actual schedule.
@@ -797,7 +811,20 @@ def recovery_angles(request, seen, *, searxng=False):
     if info.domain == "academic":
         pairs.extend(("openalex", query) for query in queries[:2])
     pairs.append(("bing_news", queries[0]))
-    if info.relation == "obituaries":
+    if info.plan:
+        # Longer searches sometimes return no pages. A compact lead still
+        # has to pass the original subject and property checks after reading.
+        terms = [t for t in _TOKEN_RE.findall(info.plan.alternate)
+                 if t.lower() not in _LINK_STOP_WORDS and t.lower() not in subject.lower().split()]
+        names = _TOKEN_RE.findall(subject)
+        if terms and names:
+            anchor = max(names, key=len) if not any(t.isdigit() for t in names) else subject
+            pairs.append(("mwmbl", f"{anchor} {terms[-1]}"))
+        pairs.extend(("mwmbl", query) for query in queries)
+        pairs.append(("ddg", queries[0]))
+        if searxng:
+            pairs.append(("searxng", request.query))
+    elif info.relation == "obituaries":
         pairs.extend(("yahoo_news", query) for query in queries[1:])
         pairs.extend(("mwmbl", query) for query in queries)
         pairs.append(("wiki", queries[-1]))
@@ -826,6 +853,7 @@ def select_linked_pages(
     related_terms: tuple[str, ...] = (),
     *,
     limit: int = 3,
+    aspect: str = "",
 ) -> list[str]:
     """Select highest-signal hop-2 linked URLs extracted from Wave 1 crawled pages."""
     if not crawled_pages or limit <= 0:
@@ -842,6 +870,8 @@ def select_linked_pages(
         if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
     }
     existing_canon = {canonicalize_url(u) for u in existing_urls}
+    property_terms = set(_TOKEN_RE.findall(aspect.lower())) - _LINK_STOP_WORDS
+    q_terms.update(property_terms)
 
     candidates: list[tuple[float, str, str]] = []
     seen_canon = set(existing_canon)
@@ -871,6 +901,10 @@ def select_linked_pages(
             if q_overlap == 0 and rel_overlap == 0:
                 continue
             score = q_overlap * 2.2 + rel_overlap * 1.4
+            if property_terms:
+                if not property_terms.intersection(hay_tokens):
+                    continue
+                score += 3 * len(property_terms & hay_tokens)
             if host != source_host:
                 score += 1.2  # Prefer independent cross-domain citations/primary sources.
             if any(seg in path.lower() for seg in ("/docs/", "/documentation/", "/release", "/spec", "/wiki/", "/abs/", "/blog/", "/article/", "/news/", "/benchmark")):

@@ -1,6 +1,7 @@
 """Recognize high-confidence conversational requests without another model call."""
 
 import re
+import unicodedata
 
 
 GROUP_ARRIVAL = "group_arrival"
@@ -42,6 +43,24 @@ _LOCAL_FOLLOWUP = re.compile(
     r"try a different (?:way|approach)|that didn't work|that doesn't work))(?: please)?[.!?]*", re.I,
 )
 _QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”|(?<!\w)[\x27‘][^\x27’\n]*[\x27’](?!\w)')
+# "What does this mean?" may refer to a link in the parent message.
+_TERM = r"(?!(?:this|that|it|he|she|they|you|we|these|those)\b)[^\W\d_]+(?:['-][^\W\d_]+)*"
+_VOCABULARY = re.compile(
+    r"(?:(?:(?:give|tell|teach|show|list) (?:me )?|gimme |what are |examples of |a list of )?"
+    r"(?:(?:some|a few|common|basic|popular|funny|mild|strong|useful|[0-9]{1,2}) ){0,3}"
+    r"(?:[\w'-]+ ){0,2}(?:(?:cuss|swear|curse|bad|dirty|rude|vulgar) ?words?|"
+    r"slang(?: words?| terms?| phrases?)?|profanity|insults?|gaali(?:s|ya+n)?|idioms?|greetings|phrases)"
+    r"(?: in [\w'-]+(?: [\w'-]+)?)?"
+    r"(?: with (?:english )?(?:meanings?|translations?|pronunciation|examples?|transliteration)"
+    r"(?: and (?:meanings?|translations?|pronunciation|examples?|transliteration))?)?"
+    rf"|(?:what does {_TERM} mean|(?:the )?meaning of {_TERM}|{_TERM} meaning)(?: in [\w'-]+)?"
+    r"|how (?:do (?:you|i)|to) say [\w' -]{1,65} in [\w'-]+"
+    r")(?: please| pls| plz)?", re.I,
+)
+_VOCABULARY_LOOKUP = re.compile(
+    r"\b(?:search|google|look up|check|verify|browse|find|research|online|sources?|cite|"
+    r"latest|new|current|recent|trending|viral|today|this (?:week|month|year)|news|20\d\d)\b", re.I,
+)
 _CELEBRATION = re.compile(
     r"^(?:(?:i|we) (?:just )?(?:got|have|heard|received) (?:some |really )?"
     r"(?:good|great|amazing) news|(?:i |we )?(?:just |finally )?(?:got (?:the job|promoted|accepted)|"
@@ -102,6 +121,18 @@ def unquote_query(text):
     return text[1:-1] if _QUOTED.fullmatch(text) else text
 
 
+def vocabulary_request(text):
+    """Recognize a complete language exercise without treating a quoted word as an instruction."""
+    if not text or len(text) > 200 or "\n" in text:
+        return False
+    body = " ".join(_QUOTED.sub("term", request_body(text)).split()).rstrip(" .!?")
+    # Combining marks in scripts such as Malayalam split regex words. Match a
+    # simplified copy only, keeping the original spelling in the model input.
+    if not body.isascii():
+        body = "".join(c for c in body if not unicodedata.category(c).startswith("M"))
+    return bool(_VOCABULARY.fullmatch(body) and not _VOCABULARY_LOOKUP.search(body))
+
+
 def local_task(text):
     """High confidence requests to work on supplied text or code, even if it contains a link."""
     body = request_body(text)
@@ -119,7 +150,7 @@ def greeting_or_math(text):
 def simple_conversation(text):
     """Only skip classification if a conversational cue covers the whole turn."""
     body = request_body(text).rstrip(" .!?")
-    if _CELEBRATION.fullmatch(body):
+    if _CELEBRATION.fullmatch(body) or vocabulary_request(text):
         return True
     match = _LISTEN.match(body)
     return bool(match and body[match.end():].lower() in {"", " to tell you", " to share"})
@@ -132,6 +163,8 @@ def conversation_cue(text):
         return None
     if _EDIT.match(body) or _COMPOSE.match(body):
         return "editing"
+    if vocabulary_request(text):
+        return "vocabulary"
     if _LISTEN.match(body):
         return "listening"
     if _CELEBRATION.match(body):
@@ -150,7 +183,7 @@ def lookup_declined(text):
 def skip_lookup(text):
     if lookup_declined(text) or local_task(text):
         return True
-    return conversation_cue(text) in {"editing", "listening", "acknowledgement", "celebration"}
+    return conversation_cue(text) in {"editing", "vocabulary", "listening", "acknowledgement", "celebration"}
 
 
 def lookup_start(masked):

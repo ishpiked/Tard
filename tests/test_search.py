@@ -73,6 +73,60 @@ def rasp_search_response(results, query="q"):
 
 
 class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overlapping_followups_use_only_their_own_topics_public_plan(self):
+        from services.model import ModelClients
+        requests, proposals = [], []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def discover(request, **kwargs):
+            requests.append(request.query)
+            if request.query == "Louvre opening hours":
+                started.set()
+                await release.wait()
+            hit = SearchResult(request.entity, "https://example.org/public", request.query)
+            return SearchOutcome("ok", (hit,), request.query)
+
+        async def classify(client, prompt, data):
+            proposals.append(data)
+            followup = data["latest"] == "and the weekend?"
+            subject = (data["prior"] if followup else data["latest"]).split(" ")[0]
+            aspect = "weekend hours" if followup else "opening hours"
+            return json.dumps({"intent": "followup" if followup else "lookup", "delivery": "text",
+                               "focus": "", "web": {"subject": subject, "aspect": aspect,
+                               "query": subject + " " + aspect, "alternate": subject + " visiting times"}})
+
+        context = self.make_context(SimpleNamespace(search=discover))
+        context.bot.id = 99
+        context.application.bot_data["model_client"] = ModelClients()
+
+        async def turn(text, thread, mid):
+            update = self.make_update(text)
+            update.effective_chat = SimpleNamespace(id=-7, type="supergroup", is_forum=True)
+            update.message.message_thread_id = thread
+            update.message.is_topic_message = True
+            update.message.message_id = mid
+            await chat(update, context)
+
+        with (patch("handlers.chat.is_addressed", return_value=True),
+              patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("services.routing.classify_json", side_effect=classify),
+              patch("handlers.chat.generate_answer", return_value="Assistant text must stay private."),
+              patch("handlers.chat.send_answer", side_effect=lambda msg, *args, **kw: (msg.message_id + 100,))):
+            first = asyncio.create_task(turn("Louvre visitor schedule?", 10, 1))
+            await asyncio.wait_for(started.wait(), 2)
+            follow = asyncio.create_task(turn("and the weekend?", 10, 2))
+            try:
+                await asyncio.wait_for(turn("Prado visitor schedule?", 20, 3), 2)
+                await turn("and the weekend?", 20, 4)
+            finally:
+                release.set()
+                await asyncio.gather(first, follow)
+        self.assertEqual(requests, ["Louvre opening hours", "Prado opening hours",
+                                    "Prado weekend hours", "Louvre weekend hours"])
+        self.assertEqual([item["prior"] for item in proposals], ["", "", "Prado opening hours", "Louvre opening hours"])
+        self.assertNotIn("Assistant text", str(proposals))
+
     def test_research_delivery_preserves_dates_and_code_removing_old_footers(self):
         report = ("In [2026], use `items[1]` in the example [1, 2].\n"
                   "The [main bridge](https://example.org/bridge) opens tomorrow [3].\n\n"

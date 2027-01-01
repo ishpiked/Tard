@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from config.settings import SEARCH_MAX_DIRECT_URLS
 from services.conversation import latest_request_text, rich_message, selected_quote
-from services.intent import local_task, lookup_declined, lookup_start, mask_quotes, request_body
+from services.intent import local_task, lookup_declined, lookup_start, mask_quotes, request_body, vocabulary_request
 
 
 _URL_CANDIDATE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -426,7 +426,7 @@ def plan_request(
 ) -> RequestPlan:
     """Single shared planner for chat and Guest Mode before any network activity."""
     from services.crawler import wants_fixture
-    from services.search import SearchRequest, build_search_request, specific_lookup
+    from services.search import SearchRequest, build_search_request, semantic_request, specific_lookup
 
     raw = request_text or ""
     # Keep the original message for Telegram's UTF-16 link offsets.
@@ -463,15 +463,20 @@ def plan_request(
             or re.search(r"(?m)^[ \t]*>|~~~|\x60", question)):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
+    if not urls and vocabulary_request(question):
+        return RequestPlan(operation="conversation", question=question, has_media=has_media)
     is_reply_target = False
     subject = _research_subject(research_context)
     local = purpose in {"chat", "analyze", "read", "extract"}
     if (question and not urls and not has_media and not getattr(message, "quote", None)
             and purpose not in {"analyze", "read", "extract"}):
         request = specific_lookup(question, prior_messages, subject)
+        if request is None:
+            request = semantic_request(question, prior_messages, decision)
         if request:
-            return RequestPlan(operation="research", question=question, subject=request.subject,
-                               is_reply_target=bool(subject), search_request=request)
+            return RequestPlan(operation="research" if request.requires_multiple else "search",
+                               question=question, subject=request.subject, time_range=request.time_range,
+                               is_reply_target=bool(subject or purpose == "followup"), search_request=request)
     can_resolve = not (local or urls or has_media or getattr(message, "quote", None))
     if question and can_resolve:
         from services.understanding import contextual_query, football_stat

@@ -10,6 +10,10 @@ from bot import _shutdown
 from config.settings import SYSTEM_PROMPT
 from handlers.chat import chat
 from handlers.guest import guest_chat
+from services.model import ModelClients
+from services.planner import plan_request
+from services.routing import Decision
+from services.search import SearchOutcome, build_search_request
 from services.slang import UrbanDictionary, add_slang_hint
 
 
@@ -65,7 +69,7 @@ class SlangTests(unittest.IsolatedAsyncioTestCase):
     async def test_exclusions_and_literal_uses(self):
         dictionary = Mock()
         for text in (
-            "What does rizz mean?", "Define bruh", "Stay offline, bro is so cooked",
+            "What does rizz mean?", "rizz meaning in Hindi", "Define bruh", "Stay offline, bro is so cooked",
             "I just need to vent, ngl", "I got some bad news bruh",
             "I cooked pasta today", "he cooked pasta today", "no cap on spending", "rewrite this: no cap",
             "ngl https://example.org", "someone said 'bruh'", "bruh @someone",
@@ -75,6 +79,84 @@ class SlangTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertNotIn("tone cue", prompt(text, dictionary))
         dictionary.associations.assert_not_called()
+
+    async def test_group_reply_and_guest_vocabulary_reach_the_answer_model(self):
+        parent = {
+            "message_id": 18, "date": 1, "chat": {"id": -8, "type": "supergroup"},
+            "from": {"id": 99, "is_bot": True, "first_name": "Tard"},
+            "text": "Yeah, I fumbled the spelling on a language I was explaining.",
+        }
+        for guest in (False, True):
+            message = {
+                "message_id": 19, "date": 2, "chat": parent["chat"], "reply_to_message": parent,
+                "from": {"id": 18, "is_bot": False, "first_name": "Alex"},
+                "text": ("@tardbot " if guest else "") + "Mallu cuss words",
+            }
+            if guest:
+                message["guest_query_id"] = "test"
+            update = Update.de_json({
+                "update_id": 1, "guest_message" if guest else "message": message,
+            }, Bot("99:TEST_TOKEN"))
+            search = AsyncMock(return_value=SearchOutcome("empty", (), "Mallu cuss words"))
+            send = AsyncMock(return_value={"message_id": 20})
+            context = SimpleNamespace(
+                bot=SimpleNamespace(username="tardbot", id=99, do_api_request=send), chat_data={},
+                application=SimpleNamespace(bot_data={
+                    "model_client": ModelClients(), "search_client": SimpleNamespace(search=search),
+                }),
+            )
+            reply = "In **Malayalam**, it depends on how harsh you want to sound."
+            generate = AsyncMock(return_value=reply)
+            with (
+                patch("services.routing.classify_json", new_callable=AsyncMock) as classify,
+                patch("handlers.chat._keep_typing", AsyncMock()),
+                patch("handlers.chat.generate_answer", generate),
+                patch("handlers.guest.GUEST_STREAM_EDIT_ENABLED", False),
+                patch("handlers.guest.generate_answer", generate),
+                patch("handlers.guest.answer_guest_query", AsyncMock()) as guest_send,
+            ):
+                await (guest_chat if guest else chat)(update, context)
+            classify.assert_not_awaited()
+            search.assert_not_awaited()
+            generate.assert_awaited_once()
+            messages = generate.await_args.args[0]
+            self.assertIn("plain meanings", messages[0]["content"])
+            self.assertIn("Malayalam", messages[-1]["content"])
+            self.assertIn("Possible conversational intent: vocabulary", messages[-1]["content"])
+            self.assertIn(parent["text"], messages[-1]["content"])
+            self.assertIn("Mallu cuss words", messages[-1]["content"])
+            self.assertNotIn("search_web", str(generate.await_args.kwargs.get("tool_schemas")))
+            if guest:
+                self.assertEqual(guest_send.await_args.args[2], reply)
+            else:
+                send.assert_awaited_once()
+                payload = send.await_args.args[1]
+                self.assertEqual(payload["reply_parameters"]["message_id"], 19)
+                self.assertIn("<b>Malayalam</b>", payload["rich_message"]["html"])
+
+    def test_language_exercises_override_implicit_lookup_but_preserve_explicit_research(self):
+        for text in (
+            "Mallu cuss words", "teach me some French slang", "what are some common Malayalam insults?",
+            "Give me 5 Malayalam swear words with English meanings", "Swear words in Malayalam",
+            "Hindi gaaliyan", "What does 'no cap' mean?", "How do you say good morning in Spanish?",
+            "മലയാളം slang", "Cuss words in മലയാളം",
+        ):
+            for intent in ("lookup", "research", "followup", ""):
+                with self.subTest(text=text, intent=intent):
+                    decision = Decision(intent, "text")
+                    plan = plan_request(None, text, decision=decision, allow_optional=True)
+                    self.assertIsNone(plan.search_request)
+                    self.assertIsNone(build_search_request(text, decision=decision, allow_optional=True))
+        for text in (
+            "Look up Malayalam swear words", "Find sources for Malayalam slang", "latest French slang",
+            "Which slang words are trending today?", "Mallu cuss words and then search for Paris weather",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNotNone(plan_request(None, text, decision=Decision("lookup", "text")).search_request)
+        parent = SimpleNamespace(text="https://example.org/article")
+        msg = SimpleNamespace(reply_to_message=parent)
+        self.assertEqual(plan_request(msg, "What does this mean?").urls, (parent.text,))
+        self.assertIsNone(plan_request(msg, "Explain Malayalam slang").search_request)
 
     async def test_dictionary_does_not_turn_negated_examples_into_opposite_cues(self):
         handler = AsyncMock(return_value=httpx.Response(200, json={"list": [

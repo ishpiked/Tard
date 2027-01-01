@@ -233,6 +233,152 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await self.admin(button=self.button("details/0"))
         self.button("home")
 
+    async def test_private_transcript_stats_group_preview_and_stop_via_dispatcher(self):
+        app = build_application("90:TEST_TOKEN")
+        app.bot_data.update(self.ctx.application.bot_data, model_client=object(), update_dedupe=UpdateDedupe())
+        for cid in (15, 16, -81, -82):
+            self.state.register(cid, None, True)
+        sent = []
+        bot_user = {"id": 90, "is_bot": True, "first_name": "Tard", "username": "Tardbot"}
+
+        async def telegram_api(url, method, request_data=None, **kwargs):
+            result = bot_user
+            if url.endswith("/sendRichMessage"):
+                params = request_data.json_parameters
+                cid = int(params["chat_id"])
+                body = json.loads(params["rich_message"])["html"]
+                result = {"message_id": 101 + 2 * len(sent), "date": 101, "from": bot_user,
+                          "chat": {"id": cid, "type": "private" if cid > 0 else "supergroup"},
+                          "text": plain_text(body)}
+                sent.append(result)
+            return 200, json.dumps({"ok": True, "result": result}).encode()
+
+        async def say(mid, text, parent=None):
+            raw = self.update(text=text, message_id=mid).to_dict()
+            raw["update_id"] = mid
+            if parent:
+                raw["message"]["reply_to_message"] = parent
+            await app.process_update(Update.de_json(raw, app.bot))
+            return sent[-1]
+
+        with (
+            patch("telegram.request.HTTPXRequest.do_request", side_effect=telegram_api),
+            patch("handlers.chat._keep_typing", AsyncMock()),
+            patch("handlers.chat.route_turn") as ordinary_chat,
+            patch("services.reports.generate_answer", side_effect=[
+                "You are.", "Stats on what exactly?", "I have zero visibility into my own numbers.",
+            ]) as report,
+        ):
+            async with app:
+                self.assertIn("You are", (await say(100, "whos' the owner"))["text"])
+                self.assertIn("2 groups", (await say(102, "what're the stats"))["text"])
+                self.assertIn("2 groups", (await say(104, "about your"))["text"])
+                self.assertEqual(report.await_count, 3)
+                preview = await say(106, 'broadcast "hi" in every groups')
+                self.assertIn("Groups · 2 recipients", preview["text"])
+                self.assertEqual(self.panel.draft, ("<p>hi</p>", (-81, -82)))
+                self.assertIsNone(self.panel.task)
+                receipt = await say(108, "send", preview)
+                self.assertIn("2 groups in 5 seconds", receipt["text"])
+                self.assertTrue(self.panel.scheduled)
+                await say(110, "stop", receipt)
+                await asyncio.wait_for(self.panel.task, 1)
+                self.assertIn("0 sent · 2 skipped", self.panel.result)
+                self.assertIn("Nothing sent", sent[-1]["text"])
+                self.assertTrue(all(item["chat"]["id"] == 12 for item in sent))
+                ordinary_chat.assert_not_awaited()
+
+    async def test_only_the_selected_groups_receive_literal_text_and_late_stop_reports_delivery(self):
+        for cid in (13, 14, -40, -41):
+            self.state.register(cid, None, True)
+        self.state.bans.add(-41)
+        await self.admin(text='broadcast "hi" in every groups')
+        self.assertEqual(self.panel.draft, ("<p>hi</p>", (-40,)))
+        self.bot.do_api_request.return_value = {"message_id": 26}
+        with patch("handlers.owner._CANCEL_SECONDS", 0):
+            await self.admin(text="send", reply=True)
+        await self.panel.task
+        self.assertIn("Sent to <b>1 group</b>", self.bot.do_api_request.await_args.args[1]["rich_message"]["html"])
+        deliveries = [(c.args[1]["chat_id"], c.args[1]["rich_message"]["html"])
+                      for c in self.bot.do_api_request.await_args_list if c.args[1]["chat_id"] != 12]
+        self.assertEqual(deliveries, [(-40, "<p>hi</p>")])
+        receipt = {"message_id": 26, "date": 77, "text": "sending", "chat": {"id": 12, "type": "private"},
+                   "from": {"id": 90, "is_bot": True, "first_name": "Tard"}}
+        await self.admin(text="stop", message_id=28, reply_to_message=receipt)
+        self.assertIn("already ended", self.answer())
+        self.assertIn("1 sent", self.answer())
+        self.assertFalse(self.panel.cancel.is_set())
+
+    async def test_missing_scope_keeps_only_the_body_and_never_defaults_to_all(self):
+        self.state.register(-22, None, True)
+        await self.admin(text='broadcast "Keep THIS" to the mods')
+        self.assertIsNone(self.panel.draft)
+        self.assertIn("Who should get it", self.answer())
+        await self.admin(text="only groups")
+        self.assertEqual(self.panel.draft, ("<p>Keep THIS</p>", (-22,)))
+        await self.admin(text="actually only send it to users")
+        self.assertEqual(self.panel.draft, ("<p>Keep THIS</p>", (12,)))
+        await self.admin(text="stop")
+        self.assertIsNone(self.panel.draft)
+        self.assertIsNone(self.panel.task)
+        with self.assertRaises(ValueError):
+            self.state.audience("unknown")
+
+    async def test_cannot_stop_a_new_run_from_an_old_receipt_or_forward(self):
+        self.state.register(-9, None, True)
+        parent = {"message_id": 22, "date": 77, "text": "preview", "chat": {"id": 12, "type": "private"},
+                  "from": {"id": 90, "is_bot": True, "first_name": "Tard"}}
+        self.bot.do_api_request.side_effect = ({"message_id": mid} for mid in range(22, 50, 2))
+        await self.admin(text='broadcast "first" to groups', message_id=21)
+        with patch("handlers.owner._CANCEL_SECONDS", 0):
+            await self.admin(text="send", message_id=23, reply_to_message=parent)
+        await self.panel.task
+        old = dict(parent, message_id=24)
+        await self.admin(text='broadcast "second" to groups', message_id=29)
+        preview = dict(parent, message_id=self.panel.pending.message_id)
+        await self.admin(text="send", message_id=31, reply_to_message=preview)
+        current = dict(parent, message_id=self.panel.receipts[-1])
+        await self.admin(text="stop", message_id=33, reply_to_message=old)
+        self.assertIn("no longer active", self.answer())
+        for fields in ({"user": 13}, {"message_thread_id": 55}, {"business_connection_id": "x"},
+                       {"forward_origin": {"type": "hidden_user", "date": 150, "sender_user_name": "A"}}):
+            await guard(self.update(text="stop", message_id=35, reply_to_message=current, **fields), self.ctx)
+        self.assertFalse(self.panel.cancel.is_set())
+        await self.admin(text="wait, stop it", message_id=37, reply_to_message=current)
+        await asyncio.wait_for(self.panel.task, 1)
+        self.assertIn("0 sent · 1 skipped", self.panel.result)
+
+    async def test_no_delivery_when_the_countdown_notice_times_out(self):
+        await self.admin(text='broadcast "hi" to users')
+        self.bot.do_api_request.side_effect = TimedOut()
+        with self.assertRaises(ApplicationHandlerStop):
+            await guard(self.update(text="send", reply=True), self.ctx)
+        self.assertIsNone(self.panel.task)
+
+    async def test_private_report_followups_are_short_lived_and_scoped(self):
+        await self.ask("what're your stats?", "I have **1** user.")
+        self.state.register(-12, None, True)
+        self.state.api("groq", "tts", "speech", {"total_tokens": 34})
+        facts, _ = await self.ask("what about groups?", "Just **1** group.")
+        self.assertEqual(facts["known_groups"], 1)
+        facts, _ = await self.ask("and tokens?", "I've used **34** tokens.")
+        self.assertIn("groq", facts["usage_breakdown"])
+        facts, _ = await self.ask("by mode?", "**34** on speech.", reply=True)
+        self.assertIn("speech", facts["usage_breakdown"])
+        for fields in ({"message_thread_id": 19}, {"user": 14}, {"chat": -13}):
+            await self.ask("stats", "**1** group.")
+            ctx = NS(bot=self.bot, application=self.ctx.application)
+            await guard(self.update(text="about your", **fields), ctx)
+            self.assertFalse(getattr(ctx, "owner_question", None))
+        await self.ask("stats", "**1** group.")
+        await guard(self.update(text="tell me about Mars"), self.ctx)
+        await guard(self.update(text="about your"), self.ctx)
+        self.assertFalse(getattr(self.ctx, "owner_question", None))
+        await self.ask("stats", "**1** group.")
+        with patch("handlers.owner.time.monotonic", return_value=self.panel.report[2] + 1):
+            await guard(self.update(text="about your"), self.ctx)
+        self.assertFalse(getattr(self.ctx, "owner_question", None))
+
     async def test_all_blocked_ids_reachable_and_exact_limits_persist(self):
         self.state.bans.update(range(101, 115))
         self.state.bans.add(-27)
@@ -419,6 +565,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await self.admin(text="broadcast this to groups: New build!\nReady?")
         self.assertEqual(self.panel.draft, ("<p>New build!<br>Ready?</p>", (-55,)))
         await self.admin(text="broadcast this is a test")
+        self.assertIsNone(self.panel.draft)
+        await self.admin(text="everyone")
         self.assertEqual(self.panel.draft[0], "<p>this is a test</p>")
 
     async def test_stalled_button_acknowledgement_does_not_discard_action(self):
@@ -592,7 +740,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.panel.task)
         self.state.bans.add(-55)
         self.state.register(-57, None, True)
-        await self.admin(text="send it", message_id=32, reply_to_message=parent)
+        with patch("handlers.owner._CANCEL_SECONDS", 0):
+            await self.admin(text="send it", message_id=32, reply_to_message=parent)
         await self.admin(text="send it", message_id=32, reply_to_message=parent)
         await self.panel.task
         posts = [call.args[1]["chat_id"] for call in self.bot.do_api_request.await_args_list
@@ -680,7 +829,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
             return {"message_id": 26}
 
         self.bot.do_api_request.side_effect = deliver
-        await self.admin(text="send it", reply=True)
+        with patch("handlers.owner._CANCEL_SECONDS", 0):
+            await self.admin(text="send it", reply=True)
         await asyncio.wait_for(started.wait(), 1)
         await self.admin(text="broadcast progress")
         self.assertIn("0 of 2 processed", self.answer())

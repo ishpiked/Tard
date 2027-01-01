@@ -10,7 +10,7 @@ from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from telegram import MessageEntity, ReplyParameters, User
+from telegram import InputFile, MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import _balance_streaming_html, clean_user_text, format_answer
@@ -42,9 +42,10 @@ _BLOCK_TAG_PATTERN = re.compile(
 
 
 class _RichHTMLValidator(HTMLParser):
-    def __init__(self, *, allow_draft_tags=False):
+    def __init__(self, *, allow_draft_tags=False, photo_ids=()):
         super().__init__(convert_charrefs=False)
         self.allow_draft_tags = allow_draft_tags
+        self.photo_sources = {f"tg://photo?id={key}" for key in photo_ids}
         self.stack = []
         self.character_count = 0
         self.block_count = 0
@@ -168,7 +169,7 @@ class _RichHTMLValidator(HTMLParser):
             if match is None or set(attrs) - {"src", "alt"}:
                 raise ValueError("Invalid custom emoji image attributes.")
         elif tag in {"img", "video", "audio", "tg-document"}:
-            if not self._safe_http_url(attrs.get("src")):
+            if not (tag == "img" and attrs.get("src") in self.photo_sources) and not self._safe_http_url(attrs.get("src")):
                 raise ValueError("Media must use a public HTTP or HTTPS URL.")
             if "tg-spoiler" in attrs:
                 self._bool_attribute(attrs["tg-spoiler"], "tg-spoiler")
@@ -1322,12 +1323,40 @@ def format_search_progress(event):
     return ""
 
 
+def _illustrate_reply(parameters, text, photos):
+    """Place trusted uploads after the most relevant complete paragraph."""
+    blocks = _top_level_blocks(text)
+    if not blocks:
+        return
+    terms = [set(re.findall(r"\w{4,}", plain_text(block).casefold())) for block in blocks]
+    paragraphs = [i for i, block in enumerate(blocks) if block.startswith(("<p>", "<ul>", "<ol>", "<table>"))]
+    slots = paragraphs or [len(blocks) - 1]
+    media = []
+    files = {}
+    for index, photo in enumerate(photos[:2]):
+        key = f"article{index}"
+        words = set(re.findall(r"\w{4,}", photo.caption.casefold()))
+        target = max(slots, key=lambda i: (len(words & terms[i]), i == slots[min(index, len(slots) - 1)]))
+        blocks[target] += (f'<figure><img src="tg://photo?id={key}"/>'
+                           f'<figcaption>{escape(photo.caption)}</figcaption></figure>')
+        media.append({"id": key, "media": {"type": "photo", "media": f"attach://{key}"}})
+        files[key] = InputFile(photo.data, filename=f"{key}.{photo.extension}")
+    illustrated = "".join(blocks)
+    try:
+        _RichHTMLValidator(photo_ids=files).validate(illustrated)
+    except (ValueError, AssertionError):
+        return
+    parameters["rich_message"] = {**rich_message_payload(illustrated), "media": media}
+    parameters.update(files)
+
+
 async def reply_answer(
     message,
     text,
     bot,
     reply_to_original=True,
     native_mentions=None,
+    photos=(),
 ):
     if not is_valid_rich_html(text):
         logger.warning(
@@ -1352,12 +1381,17 @@ async def reply_answer(
         parameters["message_thread_id"] = message.message_thread_id
     if message.business_connection_id is not None:
         parameters["business_connection_id"] = message.business_connection_id
+    if photos:
+        _illustrate_reply(parameters, text, photos)
 
     try:
         sent = await bot.do_api_request("sendRichMessage", parameters)
         mid = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
         return [mid] if isinstance(mid, int) else []
     except BadRequest:
+        if "media" in parameters["rich_message"]:
+            # A rejected upload has not delivered anything. A timeout is ambiguous.
+            return await reply_answer(message, text, bot, reply_to_original, native_mentions)
         logger.warning("Rich fallback (reason=telegram_rejected). Sending plain text.")
         return await reply_plain_answer(
             message,
@@ -1374,6 +1408,7 @@ async def send_answer(
     *,
     reply_to_original=True,
     native_mentions=None,
+    photos=(),
 ):
     answer = format_answer(answer)
     for token, details in (native_mentions or {}).items():
@@ -1411,6 +1446,7 @@ async def send_answer(
             bot,
             reply_to_original=reply_to_original and index == 0,
             native_mentions=native_mentions,
+            **({"photos": photos} if photos and index == 0 else {}),
         )
         delivered.extend(ids)
     return delivered

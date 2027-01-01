@@ -18,6 +18,14 @@ def publisher(url):
 
 
 @dataclass(frozen=True)
+class WebPlan:
+    subject: str
+    aspect: str
+    query: str
+    alternate: str
+
+
+@dataclass(frozen=True)
 class QueryProfile:
     task: str
     domain: str
@@ -32,6 +40,7 @@ class QueryProfile:
     variants: tuple[str, ...] = ()
     relation: str = ""
     questions: tuple[str, ...] = ()
+    plan: WebPlan | None = None
 
 
 _LEADERS = re.compile(
@@ -69,6 +78,31 @@ _DEATHS = re.compile(
 _DEATH_EVENT = re.compile(r"\b(?:died|dies|deaths?|passed away|obituar(?:y|ies))\b", re.I)
 _RELATIVE_MONTH = re.compile(r"\b(this|current|last|previous) month\b", re.I)
 _CORRECT_ROLE = re.compile(r"(?:no[,\s]+)?i (?:mean|meant)\s+(.+?)\s*[.!?]*$", re.I)
+_CAP = r"(?:market cap(?:itali[sz]ation)?|net cap|mcap)"
+_CAPITALIZATION = re.compile(
+    rf"^(?:(?:what(?:['’]?s| is)|how much is|show me|tell me|check|look up|the|current|latest)\s+)*"
+    rf"(?:{_CAP}\s+(?:of|for)\s+(.+?)|(.+?)(?:['’]s)?\s+(?:current |latest )?{_CAP})"
+    r"(?: right now| today| now)?$", re.I,
+)
+
+
+def _month(text):
+    """Interpret a month in a past event, keeping any explicit year."""
+    match = re.search(r"\b(?:in (?:the )?(?:month of )?|during |of |last )([a-z]{3,11})\b"
+                      r"(?:,?\s+((?:19|20)\d\d))?(?=[?!. ]*$)", text, re.I)
+    if not match:
+        return ""
+    word = match[1].title()
+    names = list(month_name)[1:]
+    found = [name for name in names if word in (name, name[:3])]
+    if not found and len(word) >= 5:
+        found = get_close_matches(word, names, n=1, cutoff=0.83)
+    if not found:
+        return ""
+    now = datetime.now().astimezone()
+    number = names.index(found[0]) + 1
+    year = match[2] or now.year - int(number > now.month or (number == now.month and match[0].lower().startswith("last ")))
+    return f"{found[0]} {year}"
 
 
 def obituary_query(text, prior=""):
@@ -76,7 +110,13 @@ def obituary_query(text, prior=""):
     correction = _CORRECT_ROLE.fullmatch(text)
     if correction and _DEATHS.fullmatch(correction[1]) and _DEATH_EVENT.search(prior):
         text = _DEATHS.sub(correction[1], prior, count=1)
-    if not (_DEATH_EVENT.search(text) and _DEATHS.search(text)):
+    if not _DEATH_EVENT.search(text):
+        return ""
+    role = _DEATHS.search(text)
+    if not role and not re.fullmatch(
+            r"(?:(?:list|show|tell me|find)(?: me)? )?(?:(?:who|which (?:notable |famous )?people) "
+            r"(?:died|passed away)|(?:notable )?(?:deaths|obituaries)) "
+            r"(?:(?:in|during|of) )?(?:the )?(?:month of )?(?:last )?[a-z]+(?: month|,? \d{4})?[?.! ]*", text, re.I):
         return ""
     if not (text.endswith("?") or _DEATHS.match(text)
             or re.search(r"\b(?:which|who|what|any|list|show|find|search|look up|check|names?)\b", text, re.I)):
@@ -88,13 +128,25 @@ def obituary_query(text, prior=""):
             month -= timedelta(days=1)
         text = _RELATIVE_MONTH.sub(f"{month_name[month.month]} {month.year}", text)
     if not _PERIOD.search(text):
-        return ""
+        period = _month(text)
+        if not period:
+            return ""
+        return f"{role[0] if role else 'notable people'} who died in {period}"
+    if not role:
+        return "notable people who died in " + _PERIOD.search(text)[0]
     return re.sub(r"\b(?:celebs?|famous (?:people|personalities)|public figures?)\b", "celebrity", text, flags=re.I)
 
 
 def fact_focus(text):
     """Return the relation and its subject separately for fact-specific searches."""
     text = text.strip(" .?!")
+    if cap := _CAPITALIZATION.fullmatch(text):
+        subject = cap[1] or cap[2]
+        if (re.fullmatch(r"[\w.'’& -]{1,70}", subject) and len(subject.split()) <= 6
+                and not re.search(r"\b(?:its?|their|them|his|her|of|and|compare|vs|what|is|in|was|why|how)\b", subject, re.I)):
+            return "capitalization", subject
+    if text.lower().startswith("notable people who died in ") and _PERIOD.search(text):
+        return "obituaries", "notable people"
     if (office := _OFFICE.search(text)) and not re.search(r"\b(?:former|was|first|previous|next|last|history|election)\b", text, re.I):
         return "officeholder", office[2].strip()
     if (role := _DEATHS.search(text)) and _PERIOD.search(text) and _DEATH_EVENT.search(text):
@@ -209,7 +261,11 @@ def profile(query, entity, intent, multiple):
     season, player = None, ""
     variants = []
     focus, subject = fact_focus(query)
-    if focus == "valuation":
+    if focus == "capitalization":
+        domain, topic, current = "business", focus, True
+        variants = [f"{subject} market cap", f"{subject} market capitalization today",
+                    f"{subject} market cap USD latest"]
+    elif focus == "valuation":
         domain, topic, player, current = "sports", focus, subject, True
         attribute = _FEE.search(query)[0]
         if attribute.lower() == "market price":
@@ -227,6 +283,8 @@ def profile(query, entity, intent, multiple):
         if subject == "celebrity":
             variants[:2] = [f"celebrity deaths {period}", f"actors singers who died in {period}",
                             f"entertainment obituaries {period}"]
+        elif subject == "notable people":
+            variants[:2] = [f"notable people who died {period} obituaries", f"notable deaths in {period}"]
     elif metric:
         now = datetime.now(timezone.utc)
         year = re.search(r"\b((?:19|20)\d{2})(?:[/–-]\d{2,4})?\b", query)

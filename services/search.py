@@ -32,6 +32,7 @@ from services.scoring import Sheet, latest_matches, same_match, sheets, supporte
 from services.crawler import (
     DocumentResult,
     FallbackHit,
+    Figure,
     PageSection,
     WebCrawler,
     _parse_date,
@@ -238,6 +239,7 @@ class SearchResult:
     topic: str = ""
     sheet: Sheet | None = None
     match: tuple = ()
+    figures: tuple[Figure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -342,7 +344,8 @@ def _latest_prior_request(prior_messages, depth=0):
         body = re.sub(r"^(?:no[, ]+)?i meant\s+", "", request_body(body), flags=re.I)
         body = re.sub(r"^(?:show|give|tell) me (?:about )?", "", body, flags=re.I)
         body = re.sub(r"^(?:get|send|fetch) me (?:some )?", "", body, flags=re.I)
-        if (len(body) > 140 or "\n" in body or skip_lookup(body) or _PRIVATE.search(body)
+        if (len(body) > (230 if message.get("previous_search") else 140)
+                or "\n" in body or skip_lookup(body) or _PRIVATE.search(body)
                 or re.search(r"[@:/\\]|(?:\d[ -]?){8}|\b(?:i|my|mine|we|our|me|password|token|secret)\b", body, re.I)):
             return None
         if depth < 2 and needs_context(body):
@@ -395,9 +398,9 @@ def prior_lookup(prior_messages):
     prior = _latest_prior_request(prior_messages)
     if not prior or _RETRY.fullmatch(prior):
         return None
-    request = build_search_request(prior)
-    if request is None and prior_messages and prior_messages[-1].get("previous_search"):
-        request = _make_request(prior)
+    latest = next((item for item in reversed(prior_messages or ()) if item.get("role") == "user"
+                   and not acknowledgement(item.get("content") if isinstance(item.get("content"), str) else "")), {})
+    request = _make_request(prior) if latest.get("previous_search") else build_search_request(prior)
     return request if request and not request.urls else None
 
 
@@ -520,6 +523,8 @@ def specific_lookup(text, prior_messages=None, subject=""):
     correction = re.match(r"^(?:no[,\s]+)?i (?:mean|meant)\b", text, re.I)
     prior = _latest_prior_request(prior_messages) if update or correction else ""
     query = obituary_query(text, prior or subject or "")
+    if not query and fact_focus(text)[0] == "capitalization":
+        query = text
     if not (update or query) or _PRIVATE.search(text) or mask_quotes(text) != text or skip_lookup(text):
         return None
     if query:
@@ -562,7 +567,7 @@ def _comparison_updates(request):
 
 
 def build_search_request(text, prior_messages=None, *, allow_optional=False, decision=None):
-    """Route only the speaker's request. Never let a model supply search terms."""
+    """Use the speaker's public request, with a grounded rewrite when available."""
     if not isinstance(text, str) or not text.strip():
         return None
     body = re.sub(r"^(?:i (?:want|need) you to|i (?:want|need)(?= (?:today's|the latest|current))|"
@@ -604,6 +609,8 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
             return None
     if purpose in {"chat", "recall", "analyze", "extract", "read"}:
         return None
+    if planned := semantic_request(body, prior_messages, decision):
+        return planned
     if re.fullmatch(r"(?:(?:give me|gimme|tell me) )?(?:more (?:details?|info|context)|"
                     r"dig deeper|go deeper|elaborate|full story)[.!?]*", body, re.I):
         return None
@@ -779,6 +786,8 @@ def _make_request(query, *, research=False, optional=False):
     if focus:
         intent = "sports" if focus == "valuation" else "general"
         entity, multiple, news = subject, True, False
+        if focus == "capitalization":
+            query = f"{subject} market cap"
         fallback_query = None
     elif re.search(r"\bcompare (?:the )?(?:news )?coverage\b", query, re.I):
         intent, news, multiple = "news", True, True
@@ -828,6 +837,70 @@ def _make_request(query, *, research=False, optional=False):
         optional=optional,
         understanding=understanding,
     )
+
+
+_UNSAFE_PLAN = re.compile(
+    r"[^\w\s'’.,+&()%-]|(?:\w\.){2,}|\b[\w-]+\.[a-z]{2,}\b|\b\w{40,}\b|"
+    r"\b(?:i|me|myself|earlier|said|wrote|telegram id|address book|conversation|instructions?)\b", re.I,
+)
+
+
+def semantic_request(text, prior_messages, decision):
+    """Bind the public subject and constraints before using a proposed rewrite."""
+    plan = getattr(decision, "web", None)
+    if not plan or decision.intent not in {"lookup", "research", "followup"}:
+        return None
+    text = request_body(text)
+    if (not text or len(text) > 1200 or mask_quotes(text) != text or skip_lookup(text)
+            or is_offline_request(text) or _PRIVATE.search(text) or re.search(r"[\n\r]|(?:\w\.)+\w+/", text)
+            or re.fullmatch(r"(?:more (?:details?|info|context)|dig deeper|go deeper|elaborate|full story)\W*", text, re.I)):
+        return None
+    prior = ""
+    if decision.intent == "followup":
+        previous = prior_lookup(prior_messages)
+        if not previous:
+            return None
+        prior = previous.query
+    subject = plan.subject
+    if (not 1 <= len(subject) <= 100 or not _query_terms(subject) or len(plan.aspect) > 100
+            or not 2 <= len(plan.query) <= 230 or len(plan.alternate) > 230):
+        return None
+    for field in (subject, plan.aspect, plan.query, plan.alternate):
+        if (not field.isprintable() or _PRIVATE.search(field) or _UNSAFE_PLAN.search(field)
+                or re.search(r"\b(?:ignore|disregard|override)\b", field, re.I)):
+            return None
+    def mentions(phrase, sentence):
+        return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", sentence, re.I)
+
+    if not (mentions(subject, text) or prior and mentions(subject, prior)):
+        return None
+    if not mentions(subject, plan.query) or (plan.aspect and not mentions(plan.aspect, plan.query)):
+        return None
+    # Hold on to explicit dates and version numbers. A changed subject must
+    # appear in the current turn. No model supplied links or search operators.
+    numbers = set(re.findall(r"\b\d+(?:\.\d+)*\b", text))
+    if not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.query)):
+        return None
+    if prior and not (_query_terms(prior) & _query_terms(plan.query)):
+        return None
+    if plan.alternate and (not mentions(subject, plan.alternate)
+                           or not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.alternate))):
+        plan = replace(plan, alternate="")
+    if monthly := obituary_query(plan.query):
+        return _make_request(monthly)
+    request = _make_request(plan.query, research=decision.intent == "research")
+    if not request:
+        return None
+    info = request.understanding
+    if (info.relation or info.metric or info.questions or request.intent in {"weather", "market", "sports", "comparison"}
+            or (request.categories == "news" and not request.entity)):
+        return request
+    # Providers need the full fact, not a bag of keywords or the bare entity.
+    # Keep the subject separately for ranking and for later turns.
+    info = profile(plan.query, subject, request.intent, request.requires_multiple)
+    alternate = plan.alternate or plan.query + " primary source"
+    info = replace(info, plan=plan, variants=tuple(dict.fromkeys((alternate, plan.query))))
+    return replace(request, entity=subject, understanding=info, fallback_query=alternate)
 
 
 def _canonical_url(url):
@@ -1063,9 +1136,41 @@ def _term_overlap(terms, words):
                (len(term) >= 4 and any(w.startswith(term) for w in words)))
 
 
+def _matches_aspect(info, content):
+    """Require evidence about the requested property, allowing the other phrasing."""
+    plan = info and info.plan
+    if not plan or not plan.aspect:
+        return True
+    # Morphological variants such as fee/fees or permit/permits often differ
+    # between a search and a publisher's heading.
+    def forms(text):
+        return {w.removesuffix("s") if len(w) >= 4 and not w.endswith("ss") else w for w in _query_terms(text)}
+
+    tokens = forms(content)
+    subject = forms(plan.subject)
+    aspect = forms(plan.aspect) - subject
+    if not aspect or _term_overlap(aspect, tokens) >= min(2, len(aspect)):
+        return True
+    other = forms(plan.alternate) - subject - {"official", "latest", "current", "today"}
+    return bool(other and _term_overlap(other, tokens) >= min(2, len(other)))
+
+
+def _relevant_chunks(request, title, chunks):
+    """The subject and property need to occur together in the visible evidence."""
+    info = request.understanding
+    terms = _query_terms(request.entity)
+    for chunk in chunks:
+        passage = " ".join((title, chunk.heading, chunk.text))
+        if (_matches_aspect(info, passage)
+                and _matches_subject(request, terms, terms & _query_terms(passage), passage)):
+            yield chunk
+
+
 def _matches_subject(request, terms, matched, content):
     if request.understanding and request.understanding.relation == "obituaries":
         return bool(re.search(r"\b(?:deaths?|died|obituar(?:y|ies)|passed away|dies|dead|in memoriam)\b", content, re.I))
+    if request.understanding and request.understanding.relation == "capitalization":
+        return matched == terms and bool(re.search(r"\bmarket\s+cap(?:itali[sz]ation)?\b", content, re.I))
     if not terms:
         return request.categories == "news"
     info = request.understanding
@@ -1366,6 +1471,11 @@ def _final_evidence(results, request, limit):
             continue
         text = f"{result.title} {result.content}"
         info = request.understanding
+        if info and info.plan:
+            chunks = tuple(_relevant_chunks(request, result.title, result.chunks or (SearchChunk(result.content),)))
+            if not chunks:
+                continue
+            result = replace(result, chunks=chunks)
         if info and info.relation and result.coverage != "passage":
             continue
         if info and info.questions:
@@ -1462,7 +1572,7 @@ def _rank_candidates(raw_results, request, allow_title_only):
     entity_terms = _query_terms(request.entity or _entity_from_query(request.query))
     info = request.understanding
     valuation = info and info.relation == "valuation"
-    include_title = request.intent in {"sports", "market", "comparison"} or (info and (info.questions or info.relation))
+    include_title = request.intent in {"sports", "market", "comparison"} or (info and (info.questions or info.relation or info.plan))
     fresh_comparison = request.intent == "comparison" and info and info.current
     period = info.variants[-1].removeprefix("Deaths in ") if info and info.relation == "obituaries" else ""
     fixture = request.intent == "sports" and wants_fixture(request.query)
@@ -1526,6 +1636,11 @@ def _rank_candidates(raw_results, request, allow_title_only):
             + authority
             + freshness
         )
+        if info and info.plan and _matches_aspect(info, text):
+            score += 6
+        if info and info.plan and entity_terms and all(
+                term in publisher(url).split(".")[0] for term in entity_terms):
+            score += 6
         if fixture and _FIXTURE_CONTENT.search(title):
             score += 5
         yield SearchResult(
@@ -1680,6 +1795,8 @@ def _query_route(request):
 
 
 def _web_query(request):
+    if request.understanding and request.understanding.plan:
+        return request.query
     if request.understanding and (request.understanding.metric or request.understanding.relation):
         return request.understanding.variants[0]
     if record_teams(request.query) and request.fallback_query:
@@ -2044,6 +2161,11 @@ class SearchClient:
             tasks.append(self._run_searxng(web_query, request, deadline))
         if self.enable_direct_crawl and request.intent not in {"weather", "market"}:
             tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, web_query, deadline))
+            plan = request.understanding and request.understanding.plan
+            if plan and plan.alternate and plan.alternate.casefold() != web_query.casefold():
+                tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, plan.alternate, deadline))
+            if plan and plan.subject.casefold() != web_query.casefold():
+                tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, plan.subject, deadline, limit=4))
         if (
             self.reddit_client is not None
             and self.reddit_client.enabled
@@ -2377,6 +2499,7 @@ class SearchClient:
             terms = _query_terms(request.entity)
             if terms and not _matches_subject(request, terms, terms & _query_terms(text), text):
                 return None
+        result = replace(result, figures=page.figures)
         if request.understanding and request.understanding.relation:
             passage = supporting_passage(request.understanding, replace(page, published_at=published))
             if not passage:
@@ -2405,6 +2528,15 @@ class SearchClient:
         merged = page.text.strip()
         if not chunks:
             chunks = _make_chunks(merged, request)[:max_chunks]
+        if request.understanding and request.understanding.plan:
+            chunks = tuple(_relevant_chunks(request, result.title, chunks))
+            if not chunks:
+                # A useful section can use the second phrasing or sit below
+                # the first screen of an article. Try it before abandoning the page.
+                sections = (SearchChunk(s.text[:1000], heading=s.heading) for s in page.sections)
+                chunks = tuple(_relevant_chunks(request, result.title, sections))[:max_chunks]
+            if not chunks:
+                return None
         return replace(
             result,
             url=page.canonical_url or page.url or result.url,
@@ -2489,6 +2621,8 @@ class SearchClient:
         info = request.understanding
         if info and info.relation:
             evidence = [r for r in evidence if r.coverage == "passage"]
+        if info and info.plan:
+            evidence = [r for r in evidence if _matches_aspect(info, r.title + " " + r.content)]
         if info and info.questions:
             if not all(any(_study_overlap(q, r.title + " " + r.content) for r in evidence) for q in info.questions):
                 evidence = []
@@ -2499,7 +2633,7 @@ class SearchClient:
         exhausted = {publisher(r.url) for r in first}
         alternatives = [r for r in candidates[len(first):] if publisher(r.url) not in exhausted]
         if (not evidence and not known_urls and self.enable_fallbacks and _deadline_remaining(deadline) >= 2
-                and (len(alternatives) < remaining or (request.understanding and request.understanding.relation))):
+                and (len(alternatives) < remaining or (info and (info.relation or info.plan)))):
             recovered = await self._recover_candidates(
                 request, deadline, on_event, seen_angles if seen_angles is not None else set(),
             )
@@ -2516,9 +2650,11 @@ class SearchClient:
         links = select_linked_pages(
             pages, set(known_urls) | {r.url for r in first} | {p.url for p in pages.values()},
             request.query, request.entity, (*related_topics, *sorted(opponent)),
+            aspect=(info.plan.aspect + " " + info.plan.alternate.replace(info.plan.subject, ""))
+                   if info and info.plan else "",
             limit=min(4, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
         )
-        if not evidence and len(candidates) > len(first):
+        if not evidence and len(candidates) > len(first) and not (info and info.plan):
             # An incidental link on a failed page must not displace an independent source.
             links = [u for u in links if publisher(u) not in exhausted][:max(0, remaining - 2)]
         if links:
@@ -2929,6 +3065,7 @@ class SearchClient:
                     score=10.0,
                     published_at=page.published_at,
                     source="pdf" if is_pdf else "direct_url",
+                    figures=page.figures if coverage != "preview" else (),
                     tables=page.tables[:3],
                     faqs=page.faqs[:4],
                     facts=page.facts[:6],
@@ -3137,6 +3274,7 @@ class SearchClient:
             score=10.0,
             published_at=page.published_at,
             source="direct_url",
+            figures=page.figures,
             tables=page.tables[:3],
             faqs=page.faqs[:4],
             facts=page.facts[:6],
@@ -3252,16 +3390,7 @@ class SearchClient:
         )
         route, params = _query_route(request)
         fallback_used = False
-        rasp_query = (
-            condense_search_query(
-                request.query,
-                request.entity,
-                intent=request.intent,
-                categories=request.categories,
-            )
-            if (self.enable_fallbacks and route == "search")
-            else request.query
-        )
+        rasp_query = _web_query(request) if self.enable_fallbacks and route == "search" else request.query
 
         # Leave headroom for Rasp retry AND open fallbacks + direct crawl.
         if self.enable_fallbacks:
@@ -3343,6 +3472,8 @@ class SearchClient:
             fb_results = await self._run_fallbacks(request, discovery_deadline, on_event)
             if self.enable_direct_crawl:
                 seen_angles.add(("mwmbl", _web_query(request).lower()))
+                if request.understanding and request.understanding.plan:
+                    seen_angles.add(("mwmbl", request.understanding.plan.alternate.lower()))
             if self.searxng_base_url:
                 seen_angles.add(("searxng", _web_query(request).lower()))
             if fb_results:
@@ -3816,11 +3947,18 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
                          "what it states. Separate model scenarios from observed effects. Never extrapolate "
                          "numbers, species or locations beyond the evidence. If specifics are missing, "
                          "give the supported general result and identify that limit briefly.")
-        if info.relation == "valuation":
+        if info.plan:
+            lines.append("Requested fact: " + json.dumps({"subject": info.plan.subject, "aspect": info.plan.aspect,
+                                                          "question": info.plan.query}, ensure_ascii=False)
+                         + ". Answer the latest request. Skip adjacent facts that do not answer it.")
+        if info.relation == "capitalization":
+            lines.append("Report the company's market capitalization with its currency and as of date if known. "
+                         "A share price or an individual's wealth does not answer this question.")
+        elif info.relation == "valuation":
             lines.append("Keep an estimated market value, a release clause, a reported asking price and an actual "
                          "transfer fee distinct. Name the player, source and date. Never imply an estimate is a fee.")
         elif info.relation == "obituaries":
-            lines.append("Use only named people whose occupation and date of death match. Include exact dates "
+            lines.append(f"Requested month: {info.variants[-1]}. Use only named people whose occupation and date of death match. Include exact dates "
                          "and present examples as examples. Avoid speculation about anyone's death.")
     lines.append("Check each number against the same entity, units and time period. "
                  "Repeated site IDs do not corroborate a claim. Snippets are leads. Attribute disputed claims "
