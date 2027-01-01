@@ -1324,23 +1324,44 @@ def format_search_progress(event):
 
 
 def _illustrate_reply(parameters, text, photos):
-    """Place trusted uploads after the most relevant complete paragraph."""
+    """Place trusted uploads beside a matching story, outside lists and paragraphs."""
     blocks = _top_level_blocks(text)
     if not blocks:
         return
-    terms = [set(re.findall(r"\w{4,}", plain_text(block).casefold())) for block in blocks]
-    paragraphs = [i for i, block in enumerate(blocks) if block.startswith(("<p>", "<ul>", "<ol>", "<table>"))]
-    slots = paragraphs or [len(blocks) - 1]
+    def keywords(value):
+        return set(re.findall(r"\w{3,}", value.casefold()))
+
+    slots = {}
+    for i, block in enumerate(blocks):
+        if block.startswith("<ul>") and not re.search(r"<(?:ul|ol)\b", block[4:]):
+            for item in re.finditer(r"<li>.*?</li>", block, re.S):
+                slots[i, item.end()] = keywords(plain_text(item.group()))
+        elif block.startswith(("<p>", "<ul>", "<ol>", "<table>")):
+            slots[i, len(block)] = keywords(plain_text(block))
+    if not slots:
+        slots[len(blocks) - 1, len(blocks[-1])] = set()
+    placements = {}
     media = []
     files = {}
     for index, photo in enumerate(photos[:2]):
         key = f"article{index}"
-        words = set(re.findall(r"\w{4,}", photo.caption.casefold()))
-        target = max(slots, key=lambda i: (len(words & terms[i]), i == slots[min(index, len(slots) - 1)]))
-        blocks[target] += (f'<figure><img src="tg://photo?id={key}"/>'
-                           f'<figcaption>{escape(photo.caption)}</figcaption></figure>')
+        words = keywords(photo.caption + " " + photo.title)
+        target = max(slots, key=lambda slot: (len(words & slots[slot]), slot not in placements))
+        credit = f" <cite>{escape(photo.publisher)}</cite>" if photo.publisher else ""
+        placements.setdefault(target, []).append(
+            f'<figure><img src="tg://photo?id={key}"/>'
+            f'<figcaption>{escape(photo.caption)}{credit}</figcaption></figure>')
         media.append({"id": key, "media": {"type": "photo", "media": f"attach://{key}"}})
         files[key] = InputFile(photo.data, filename=f"{key}.{photo.extension}")
+    for (i, pos), figures in sorted(placements.items(), reverse=True):
+        block = blocks[i]
+        insert = "".join(figures)
+        if block[pos:].strip() == "</ul>":
+            blocks[i] += insert
+        else:
+            if pos < len(block):
+                insert = "</ul>" + insert + "<ul>"
+            blocks[i] = block[:pos] + insert + block[pos:]
     illustrated = "".join(blocks)
     try:
         _RichHTMLValidator(photo_ids=files).validate(illustrated)
@@ -1391,7 +1412,8 @@ async def reply_answer(
     except BadRequest:
         if "media" in parameters["rich_message"]:
             # A rejected upload has not delivered anything. A timeout is ambiguous.
-            return await reply_answer(message, text, bot, reply_to_original, native_mentions)
+            retry = photos[:1] if len(photos) > 1 else ()
+            return await reply_answer(message, text, bot, reply_to_original, native_mentions, retry)
         logger.warning("Rich fallback (reason=telegram_rejected). Sending plain text.")
         return await reply_plain_answer(
             message,

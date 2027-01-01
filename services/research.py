@@ -810,18 +810,23 @@ def recovery_angles(request, seen, *, searxng=False):
         pairs.append(("searxng", queries[0]))
     if info.domain == "academic":
         pairs.extend(("openalex", query) for query in queries[:2])
-    pairs.append(("bing_news", queries[0]))
+    if request.intent == "comparison" and len(info.entities) == 2:
+        for side in info.entities:
+            if side.casefold() in subject.casefold() and re.fullmatch(r"[\w .'+-]{2,100}", side):
+                pairs.append(("mwmbl", side))
+    if info.current or not info.plan:
+        pairs.append(("bing_news", queries[0]))
     if info.plan:
         # Longer searches sometimes return no pages. A compact lead still
         # has to pass the original subject and property checks after reading.
-        terms = [t for t in _TOKEN_RE.findall(info.plan.alternate)
-                 if t.lower() not in _LINK_STOP_WORDS and t.lower() not in subject.lower().split()]
-        names = _TOKEN_RE.findall(subject)
-        if terms and names:
-            anchor = max(names, key=len) if not any(t.isdigit() for t in names) else subject
-            pairs.append(("mwmbl", f"{anchor} {terms[-1]}"))
-        pairs.extend(("mwmbl", query) for query in queries)
+        if info.domain == "technical":
+            pairs.append(("stackexchange", queries[0]))
         pairs.append(("ddg", queries[0]))
+        pairs.extend(("mwmbl", query) for query in queries)
+        if info.plan.aspect:
+            pairs.append(("mwmbl", f"{subject} {info.plan.aspect}"))
+        pairs.append(("wiki", subject))
+        pairs.append(("bing_news", queries[0]))
         if searxng:
             pairs.append(("searxng", request.query))
     elif info.relation == "obituaries":

@@ -1064,7 +1064,7 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.edit_message_text.await_count, 2)
         self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Final.")
 
-    async def test_rejected_guest_answer_is_not_counted_as_delivered(self):
+    async def test_rejected_guest_edits_do_not_send_a_second_answer(self):
         message = SimpleNamespace(text="Hello", guest_query_id="query",
                                   reply_to_message=None, external_reply=None, quote=None)
         update = SimpleNamespace(guest_message=message)
@@ -1075,12 +1075,13 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
             patch("handlers.guest.answer_guest_query", return_value=SimpleNamespace(inline_message_id="a")) as send,
             patch("handlers.guest.user_message", return_value={}),
             patch("handlers.guest.generate_answer", return_value="Final."),
-            patch("handlers.guest.count") as count,
+            self.assertLogs("handlers.guest", level="WARNING") as logs,
         ):
             await guest_chat(update, context)
         send.assert_awaited_once()
-        self.assertEqual(bot.edit_message_text.await_count, 2)
-        count.assert_not_called()
+        edits = bot.edit_message_text.await_args_list
+        self.assertEqual([call.kwargs["inline_message_id"] for call in edits], ["a", "a"])
+        self.assertIn("Guest plain edit rejected", logs.output[-1])
 
     async def test_guest_long_answer_has_bounded_fallback(self):
         bot = SimpleNamespace(edit_message_text=AsyncMock())

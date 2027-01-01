@@ -315,12 +315,8 @@ async def transcribe(clients, data, extension, *, full=False):
             )
         try:
             result = await clients.request("groq", model, recognize, 30)
-            if getattr(clients, "usage", None):
-                clients.usage.api("groq", model, "transcribe", getattr(result, "usage", None))
             text = getattr(result, "text", None)
             if isinstance(text, str) and text.strip():
-                if getattr(clients, "usage", None):
-                    clients.usage.totals["transcripts"] += 1
                 return text.strip()
         except (openai.APIError, asyncio.TimeoutError, ProviderUnavailable) as exc:
             if getattr(exc, "status_code", None) in (400, 401, 402, 403, 413, 415, 422):
@@ -380,7 +376,7 @@ async def _clip(clients, chunk, voice=SPEECH_VOICE):
         return response.content
 
     try:
-        clip = await clients.request("groq", ORPHEUS, synthesize, 20)
+        return await clients.request("groq", ORPHEUS, synthesize, 20)
     except openai.RateLimitError as error:
         # The shared client has already tried available backups. Respect a short explicit cooldown.
         delay = _retry_after(error)
@@ -391,10 +387,7 @@ async def _clip(clients, chunk, voice=SPEECH_VOICE):
         ready_at = time.monotonic() + delay
         while (remaining := ready_at - time.monotonic()) > 0:
             await asyncio.sleep(remaining)
-        clip = await clients.request("groq", ORPHEUS, synthesize, 20)
-    if getattr(clients, "usage", None):
-        clients.usage.api("groq", ORPHEUS, "speech")
-    return clip
+        return await clients.request("groq", ORPHEUS, synthesize, 20)
 
 
 async def speak(clients, text, voice=SPEECH_VOICE, *, tone=""):
@@ -430,6 +423,4 @@ async def speak(clients, text, voice=SPEECH_VOICE, *, tone=""):
             index += len(batch)
         for packet in stream.encode():
             target.mux(packet)
-    if getattr(clients, "usage", None):
-        clients.usage.totals["voice notes"] += 1
     return output.getvalue()

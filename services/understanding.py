@@ -23,6 +23,7 @@ class WebPlan:
     aspect: str
     query: str
     alternate: str
+    conceptual: bool = False
 
 
 @dataclass(frozen=True)

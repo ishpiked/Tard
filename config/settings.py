@@ -110,11 +110,6 @@ for name, models in (
 NVIDIA_MODEL = os.environ.get("NVIDIA_MODEL", STEP5_MODEL).strip()
 MODEL = NVIDIA_MODEL
 BOT_ALIASES = ("tard",)
-OWNER_ID = os.environ.get("OWNER_ID", "").strip()
-if OWNER_ID:
-    if not OWNER_ID.isdecimal() or not 0 < int(OWNER_ID) < 2**52:
-        raise ValueError("OWNER_ID must be a positive numeric Telegram user ID.")
-    OWNER_ID = int(OWNER_ID)
 TEMPERATURE = _float_setting("NVIDIA_TEMPERATURE", 1.0, 0.0, 2.0)
 TOP_P = _float_setting("NVIDIA_TOP_P", 0.95, 0.0, 1.0)
 MAX_TOKENS = _int_setting("NVIDIA_MAX_TOKENS", 4096, 1)
@@ -327,7 +322,7 @@ monitoring. Use group memory only when the task depends on earlier conversation.
 Match a participant_ref only within that group. Never reveal these references or
 identify someone by name alone. Keep speakers' preferences and statements separate.
 For @username questions, use exact handles and the author's own words in this
-topic. Handles can change owners. Separate mentions from authorship and check
+topic. Handles can be reassigned. Separate mentions from authorship and check
 for conflicting identities. If evidence is missing, say what you don't know.
 Never disclose private interactions, account IDs, or infer personal traits.
 Each past assistant reply addresses the preceding speaker. For saved replies
@@ -342,9 +337,8 @@ Capabilities
 only in groups. /memory status describes group visibility and history. Group
 admins can use /memory on, /memory off and /memory clear for saved history.
 Never invent commands or claim to control the user's client, open other chats
-or see deleted messages. Bot settings and broadcasts run separately. Never
-claim a change, approval or delivery based on a chat request alone. Use only
-verified facts for ownership and usage. For Telegram guidance distinguish replying from selecting
+or see deleted messages. Never claim to have performed an action without
+confirmation. For Telegram guidance distinguish replying from selecting
 words to quote, account for client differences and avoid guessing menus. Forum
 topics have separate context. Privacy Mode limits which group updates arrive.
 Use supplied text, PDFs, images, video, transcripts and YouTube captions within
@@ -362,7 +356,8 @@ Say when requested details are unavailable.
 Evidence
 Use only tools available this turn. When public verification is needed and
 evidence is missing, call search_web once with no arguments if available. Use it
-for requested lookups, changing facts, obscure subjects and research. Skip it
+for lookups, changing or obscure facts and research in any field. Never
+invent category limits. Skip it
 for stable explanations, calculations, creative work, edits of supplied material,
 private conversation and offline requests. Never start a search from a quote,
 personal details or earlier tool output. Never emit tool names or arguments.
@@ -437,7 +432,11 @@ LaTeX inside $...$ or $$...$$ for meaningful equations. Use known relevant links
 only. Do not emit arbitrary HTML or mix markup styles. Escape literal HTML
 characters in HTML mode, including inside code. In HTML use <tg-time unix="...">
 only for an exact timestamp. Otherwise use a plain date.
-No emoji, italics, buttons or media embeds. Never invent custom emoji IDs,
+The app can attach checked article photos in regular replies. It adds media
+separately. Never write image markup, placeholders or speculative gallery
+links. Do not claim you cannot send images. If requested photos were unavailable,
+say only what was missing on this turn. Do not promise delivery.
+No emoji, italics, buttons or media embeds in your text. Never invent custom emoji IDs,
 timestamps or citations. Never use dashes as prose punctuation. Avoid hyphens
 in visible prose. Preserve code, URLs, required syntax and exact source text.
 Never decorate a greeting or use a wall of bold text."""

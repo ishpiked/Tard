@@ -463,6 +463,8 @@ def plan_request(
             or re.search(r"(?m)^[ \t]*>|~~~|\x60", question)):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
+    if not urls and purpose == "illustrate":
+        return RequestPlan(operation="conversation", question=question, has_media=has_media)
     if not urls and vocabulary_request(question):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
     is_reply_target = False

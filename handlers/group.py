@@ -8,7 +8,6 @@ from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
 from services.budget import InputBudgetExceeded
-from services.control import count
 from services.conversation import topic_id
 from services.events import is_member
 from services.formatting import format_answer
@@ -30,10 +29,7 @@ def _is_group(chat):
     return getattr(chat, "type", None) in (ChatType.GROUP, ChatType.SUPERGROUP)
 
 
-def _welcomes(data, chat_id=None):
-    control = data.get("control")
-    if control:
-        return control.welcomes and chat_id not in control.bans
+def _welcomes(data):
     return data.get("group_welcomes", True)
 
 
@@ -282,7 +278,7 @@ async def generate_group_event_response(events, context):
     if not events:
         return
     event = events[0]
-    if not _welcomes(context.application.bot_data, event["chat_id"]):
+    if not _welcomes(context.application.bot_data):
         return
     intent = event["intent"]
     members_by_id = {}
@@ -370,7 +366,7 @@ async def generate_group_event_response(events, context):
         )
 
     try:
-        if not _welcomes(context.application.bot_data, event["chat_id"]):
+        if not _welcomes(context.application.bot_data):
             return
         delivered = await send_answer(
             source_message,
@@ -379,7 +375,6 @@ async def generate_group_event_response(events, context):
             reply_to_original=event.get("source_message") is not None,
             native_mentions=(native_mentions if intent == MEMBER_ARRIVAL else None),
         )
-        count(context, "text out")
         if (epoch, version) != greeting_version(context, scope):
             return
         remembered = _event_text(answer, members)

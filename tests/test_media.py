@@ -20,10 +20,9 @@ from telegram.error import TimedOut
 from handlers.chat import chat
 from handlers.guest import _generate_guest
 from services.addressing import ContextMedia
-from services.budget import RequestBudgets, check_input_budget
-from services.control import Control
+from services.budget import check_input_budget
 from services.media import MediaError, prepare
-from services.model import ModelClients, create_client, generate_answer
+from services.model import GenerationBudget, ModelClients, create_client, generate_answer
 from config.settings import NARRATION_PROMPT, OPENROUTER_VIDEO_MODELS
 from services.narration import Performance, narrate, performance_request
 from services.crawler import WebCrawler
@@ -101,25 +100,20 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.speech.time.monotonic", return_value=621):
             self.assertIsNone(turn("next sentence"))
 
-    async def test_stream_counts_final_usage_once_and_handles_unsupported_options(self):
-        usage = Control(None, 99, 1, RequestBudgets())
+    async def test_stream_applies_final_token_count_to_request_budget(self):
         def handle(req):
-            body = json.loads(req.content)
-            if "stream_options" in body and len(self.calls) > 1:
-                return httpx.Response(422, json={"error": {"message": "unsupported stream_options"}})
             chunk = {"id": "x", "model": "test", "created": 1, "object": "chat.completion.chunk",
                      "choices": [], "usage": {"prompt_tokens": 27, "completion_tokens": 8, "total_tokens": 35}}
             response = _stream("Just fine.")
-            if len(self.calls) == 1:
-                data = response.text.replace("data: [DONE]", "data: " + json.dumps(chunk) + "\n\ndata: [DONE]")
-                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=data)
-            return response
+            data = response.text.replace("data: [DONE]", "data: " + json.dumps(chunk) + "\n\ndata: [DONE]")
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=data)
+
         clients = self.clients(handle, "munito", backup=False)
-        clients.usage = usage
-        for _ in range(2):
+        budget = GenerationBudget()
+        with patch("services.model.GenerationBudget", return_value=budget):
             self.assertEqual(await generate_answer([{"role": "user", "content": "Hi"}], clients), "Just fine.")
-        self.assertEqual(len(self.calls), 3)
-        self.assertEqual(list(usage.usage.values()), [(2, 1, 27, 8, 35)])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(budget.output_tokens_used, 8)
 
     async def test_voice_scripts_bypass_chat_and_preserve_replies(self):
         clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
@@ -183,8 +177,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(len(req.content), 64000)
             return httpx.Response(200, json={"matches": [{"id": "abc"}], "track": {
                 "title": "A & B", "subtitle": "<artist>"}})
-        control = Control(None, 99, 1, RequestBudgets())
-        songs = Songs(control)
+        songs = Songs()
         await songs.http.aclose()
         songs.http = httpx.AsyncClient(transport=httpx.MockTransport(identify))
         self.addAsyncCleanup(songs.close)
@@ -201,8 +194,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MediaError, "temporarily unavailable"):
             await prepare(clip, "what song is this?", bot, None)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(control.usage["Shazam", "song", "identify"], (1, 0, 0, 0, 0))
-        self.assertEqual(control.totals["songs matched"], 2)
         message = _message(video=self.file, caption="what's this song?")
         update, context = self.conversation(message, None)
         context.bot = bot
@@ -566,7 +557,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             return _stream(edited)
 
         clients = self.clients(handle, "munito", "groq", backup=False)
-        clients.usage = Control(None, 99, 7, RequestBudgets())
         message = _message(text="Read this like an old man", quote=NS(text=source),
                            reply_to_message=_message(text="other private text"))
         update, context = self.conversation(message, clients)
@@ -581,7 +571,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tools", edit)
         self.assertEqual(json.loads(edit["messages"][1]["content"])["source"], source)
         self.assertEqual((audio["input"], audio["voice"]), (edited, "troy"))
-        self.assertEqual(clients.usage.usage["munito", edit["model"], "narration"][0], 1)
         message.reply_voice.assert_awaited_once()
 
     async def test_generated_speech_and_pending_recording_keep_their_own_voices(self):
@@ -1096,7 +1085,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         ]}})
         message = _message(text="read it out loud", reply_to_message=parent)
         clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
-        clients.usage = Control(None, 99, 7, RequestBudgets())
         update, context = self.conversation(message, clients)
         with (patch("handlers.chat._keep_typing", AsyncMock()),
               patch("handlers.chat.generate_answer", AsyncMock()) as generate):
@@ -1112,8 +1100,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             with av.open(io.BytesIO(call.kwargs["voice"])) as audio:
                 samples += sum(frame.samples for frame in audio.decode(audio=0))
         self.assertEqual(samples, len(chunks) * 4800)
-        self.assertEqual(clients.usage.totals["voice notes"], message.reply_voice.await_count)
-        self.assertEqual(clients.usage.usage["groq", ORPHEUS, "speech"][0], len(chunks))
         message.reply_text.assert_not_awaited()
         message.reply_document.assert_not_awaited()
 

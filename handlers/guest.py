@@ -51,7 +51,6 @@ from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
 from services.media import MediaError, attachment, media_slot, route_turn
-from services.control import count, count_input
 from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.slang import add_slang_hint
 from services.user import user_message
@@ -439,13 +438,10 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             request_text = "Summarize the attached captions."
         clarification = _guest_clarification(guest_message, request_text, getattr(context.bot, "username", None))
         if clarification:
-            if _allowed(update, context):
-                count_input(context, guest_message)
-            else:
+            if not _allowed(update, context):
                 clarification = BUDGET_EXCEEDED_MESSAGE
             try:
                 await answer_guest_query(update, context, clarification, plain=True)
-                count(context, "text out")
             except (TelegramError, asyncio.TimeoutError) as error:
                 logger.warning("Guest clarification unconfirmed (reason=%s).", type(error).__name__)
             return
@@ -577,7 +573,6 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
 
     search_client = context.application.bot_data.get("search_client")
     guest = update.guest_message
-    count_input(context, guest)
     if request_text == "/start":
         try:
             request = await user_message(update, context, "/start", include_discussion=False)
@@ -620,21 +615,17 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
     if prepared and prepared.formatted:
         if edit_stream is not None:
             await edit_stream.finish(prepared.formatted)
-            if not await edit_task:
-                return
+            await edit_task
         else:
             await answer_guest_query(update, context, prepared.formatted)
-        count(context, "text out")
         return
     if prepared and prepared.direct:
         plain = _bounded_plain(prepared.direct)
         if edit_stream is not None:
             await edit_stream.finish("<pre>" + html.escape(plain) + "</pre>")
-            if not await edit_task:
-                return
+            await edit_task
         else:
             await answer_guest_query(update, context, plain, plain=True)
-        count(context, "text out")
         return
     lookup = None
     try:
@@ -664,6 +655,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
                     intent_text,
                     "guest",
+                    layout=getattr(decision, "layout", ""),
                     search_intent=getattr(search_request, "intent", None) if search_request is not None else None,
                 ),
             },
@@ -729,11 +721,9 @@ async def _deliver_guest(update, context, answer, edit_stream, edit_task):
     try:
         if edit_stream is not None:
             await edit_stream.finish(answer)
-            if not await edit_task:
-                return
+            await edit_task
         else:
             await answer_guest_query(update, context, answer)
-        count(context, "text out")
     except Exception as error:
         logger.error(
             "Telegram guest answer delivery failed "

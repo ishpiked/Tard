@@ -23,7 +23,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.fail(f"Possible credential in {name}")
         for line in (root / ".env.example").read_text(encoding="utf-8").splitlines():
             key, _, value = line.partition("=")
-            if re.search(r"(?:TOKEN|API_KEY(?:_\d+)?|SECRET|CLIENT_ID|OWNER_ID)$", key.strip()) and value.strip():
+            if re.search(r"(?:TOKEN|API_KEY(?:_\d+)?|SECRET|_ID)$", key.strip()) and value.strip():
                 self.fail("Environment template contains a credential or account ID")
 
     def test_wrangler_state_is_ignored_and_not_tracked(self):

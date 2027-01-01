@@ -134,11 +134,15 @@ _PUBLISHER_RSS_FEEDS = {
         ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
         ("NPR", "https://feeds.npr.org/1004/rss.xml"),
         ("DW News", "https://rss.dw.com/rdf/rss-en-all"),
+        ("Sky News", "https://feeds.skynews.com/feeds/rss/world.xml"),
+        ("PBS News", "https://www.pbs.org/newshour/feeds/rss/world"),
     ),
     "news": (
         ("The Guardian", "https://www.theguardian.com/world/rss"),
         ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
         ("NPR", "https://feeds.npr.org/1001/rss.xml"),
+        ("France 24", "https://www.france24.com/en/rss"),
+        ("PBS News", "https://www.pbs.org/newshour/feeds/rss/world"),
     ),
     "technology": _TECH_RSS_FEEDS,
     "business": (
@@ -173,6 +177,8 @@ _PUBLISHER_RSS_FEEDS = {
         ("BBC Science", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
         ("ScienceDaily", "https://www.sciencedaily.com/rss/all.xml"),
         ("Ars Technica Science", "https://feeds.arstechnica.com/arstechnica/science"),
+        ("NASA", "https://www.nasa.gov/feed/"),
+        ("ESA", "https://www.esa.int/rssfeed/Our_Activities/Space_Science"),
     ),
     "india": (
         ("BBC India", "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"),
@@ -742,6 +748,7 @@ class FallbackHit:
     extra_facts: tuple[str, ...] = ()
     extra_tables: tuple[str, ...] = ()
     abstract: bool = False
+    figures: tuple[Figure, ...] = ()
 
 
 class _TTLCache:
@@ -883,6 +890,41 @@ def _photo_url(url):
         return ""
 
 
+def _responsive_image(attrs):
+    srcset = attrs.get("data-srcset") or attrs.get("data-lazy-srcset") or attrs.get("srcset") or ""
+    sizes = []
+    # CDNs use commas inside transformation URLs. Split at candidate boundaries.
+    for entry in re.split(r",\s+|(?<=\d[wx]),", srcset[:8000], maxsplit=23):
+        fields = entry.split()
+        if not fields or fields[0].lower().startswith("data:"):
+            continue
+        size = re.fullmatch(r"(\d{1,5}(?:\.\d{1,2})?)(w|x)", fields[-1])
+        width = float(size[1]) * (640 if size[2] == "x" else 1) if size else 800
+        if width >= 120:
+            sizes.append((abs(width - 1024), fields[0]))
+    return min(sizes)[1] if sizes else ""
+
+
+def _article_figure(base, src, caption, title):
+    try:
+        url = _photo_url(urljoin(base, src.strip())) if src else ""
+    except ValueError:
+        return None
+    if not url:
+        return None
+    caption = _clean_ws(caption)
+    if caption.lower() in {"ad", "ads", "logo", "icon", "pixel", "avatar"}:
+        return None
+    if len(caption) < 6 or caption.lower() in {"picture", "featured image", "article image"}:
+        if len(title) < 6:
+            return None
+        caption = "From " + title[:210]
+    if (len(caption) > 350 or re.search(
+            r"(?i)https?://|www\.|@|(?:^|\s)(?:advertisement|sponsored|click here|logo|avatar)\b", caption)):
+        return None
+    return Figure(url, caption)
+
+
 _DNS_CACHE = _TTLCache(max_entries=256, ttl_seconds=_DNS_CACHE_TTL_SECONDS)
 
 
@@ -982,6 +1024,7 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         "body": "",
         "faqs": [],
         "facts": [],
+        "images": [],
     }
 
     def visit(node):
@@ -997,6 +1040,15 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         kind = node.get("@type")
         kinds = kind if isinstance(kind, list) else ([kind] if kind else [])
         kinds_lower = {str(k).lower() for k in kinds}
+        if any(k.endswith(("article", "posting", "webpage", "product", "recipe")) for k in kinds_lower):
+            values = node.get("primaryImageOfPage") or node.get("image")
+            for value in (values if isinstance(values, list) else [values])[:6]:
+                src, caption = value, ""
+                if isinstance(value, dict):
+                    src = value.get("contentUrl") or value.get("url")
+                    caption = value.get("caption") or value.get("description") or ""
+                if isinstance(src, str) and isinstance(caption, str) and len(info["images"]) < 8:
+                    info["images"].append((src, caption))
 
         if not info["title"] and isinstance(node.get("headline"), str):
             info["title"] = _clean_ws(node["headline"])[:240]
@@ -1267,25 +1319,26 @@ class _StructuredHTMLParser(HTMLParser):
         self._all_sections: list[tuple[bool, PageSection]] = []
         self._photos = []
         self._figure = None
+        self._picture = None
         self._caption = False
 
-    def figures(self, url):
+    def figures(self, url, title, structured):
         images = {}
-        candidates = self._photos + [
-            (True, self.meta.get(key, ""), self.meta.get(key + ":alt", ""))
-            for key in ("og:image", "twitter:image")
-        ]
-        for main, src, caption in candidates:
-            caption = _clean_ws(caption)
-            if (not src or (self._seen_main and not main) or not 6 <= len(caption) <= 350
-                    or re.search(r"(?i)https?://|www\.|@|(?:^|\s)(?:advertisement|sponsored|click here)\b", caption)):
-                continue
-            try:
-                photo = _photo_url(urljoin(url, src.strip()))
-            except ValueError:
-                continue
+        candidates = [(src, caption) for main, src, caption in self._photos
+                      if (main or not self._seen_main) and caption]
+        candidates.extend(structured)
+        for key in ("og:image:secure_url", "og:image", "og:image:url", "twitter:image",
+                    "twitter:image:src", "image", "image_src"):
+            alt_key = key.split(":")[0] + ":image:alt"
+            candidates.append((self.meta.get(key, ""), self.meta.get(alt_key, "")))
+        # A lead photo inside the article can lack both alt text and a caption.
+        # Label it by its source, never by a guessed description of the scene.
+        lead = next((src for main, src, caption in self._photos if main and not caption), "")
+        candidates.append((lead, ""))
+        for src, caption in candidates:
+            photo = _article_figure(url, src, caption, title)
             if photo:
-                images.setdefault(photo, Figure(photo, caption))
+                images.setdefault(photo.url, photo)
             if len(images) == 8:
                 break
         return tuple(images.values())
@@ -1386,6 +1439,8 @@ class _StructuredHTMLParser(HTMLParser):
             href = (attrs_dict.get("href") or "").strip()
             if "canonical" in rel and href and not self.canonical_url:
                 self.canonical_url = href
+            if "image_src" in rel or attrs_dict.get("itemprop") == "image":
+                self.meta.setdefault("image_src", href)
             return
 
         if tag == "script":
@@ -1427,20 +1482,24 @@ class _StructuredHTMLParser(HTMLParser):
             self._seen_main = True
             self._in_main_depth += 1
 
-        if tag == "figure":
+        if tag == "picture":
+            self._picture = ""
+        elif tag == "source" and self._picture == "" and attrs_dict.get("type") != "image/avif":
+            self._picture = _responsive_image(attrs_dict)
+        elif tag == "figure":
             self._figure = []
             self._caption_parts = []
         elif tag == "figcaption" and self._figure is not None:
             self._caption = True
         elif tag == "img" and len(self._photos) < 40:
-            src = (attrs_dict.get("data-src") or attrs_dict.get("data-original")
+            src = (_responsive_image(attrs_dict) or self._picture
+                   or attrs_dict.get("data-src") or attrs_dict.get("data-original")
                    or attrs_dict.get("data-lazy-src") or attrs_dict.get("src") or "")
-            if (not src or src.startswith("data:")) and attrs_dict.get("srcset"):
-                src = attrs_dict["srcset"].split(",")[-1].strip().partition(" ")[0]
             if not src or src.startswith("data:") or any(
                     re.fullmatch(r"\d{1,2}", attrs_dict.get(dim, "")) for dim in ("width", "height")):
                 return
-            image = (self._in_main_depth > 0, src, attrs_dict.get("alt", ""))
+            alt = attrs_dict.get("alt") or attrs_dict.get("title") or ""
+            image = (self._in_main_depth > 0, src, alt)
             if self._figure is not None:
                 if len(self._figure) < 8:
                     self._figure.append(image)
@@ -1560,6 +1619,8 @@ class _StructuredHTMLParser(HTMLParser):
             # Ignore stray unmatched closing tags instead of corrupting skip depth.
             return
 
+        if tag == "picture":
+            self._picture = None
         if tag == "figcaption":
             self._caption = False
         if tag == "figure" and self._figure is not None:
@@ -1929,7 +1990,7 @@ def _build_html_page(raw_text: str, url: str, *, relaxed: bool = False) -> Crawl
         word_count=word_count,
         quality_score=quality,
         blocked=is_blocked,
-        figures=() if is_blocked else parser.figures(url),
+        figures=() if is_blocked else parser.figures(url, title, ld["images"]),
         links=links,
         canonical_url=canonical,
         meta_refresh=meta_refresh,
@@ -3606,6 +3667,30 @@ async def fetch_wikipedia_fallback(
     return hits
 
 
+def _feed_figures(item, title):
+    """Use only images associated with this specific publisher feed entry."""
+    media = "{http://search.yahoo.com/mrss/}"
+    images = {}
+    for element in item.iter():
+        if element.tag in {media + "content", media + "thumbnail"}:
+            if element.get("medium", "image") != "image" or not element.get("type", "image/").startswith("image/"):
+                continue
+        elif element.tag == "enclosure" or (element.tag == "{http://www.w3.org/2005/Atom}link"
+                                             and element.get("rel") == "enclosure"):
+            if not element.get("type", "").startswith("image/"):
+                continue
+        else:
+            continue
+        src = element.get("url") or element.get("href", "")
+        caption = element.findtext(media + "title", "") or element.get("alt", "")
+        photo = _article_figure("", src, _clean_ws(re.sub(r"<[^>]+>", " ", caption)), title)
+        if photo:
+            images.setdefault(photo.url, photo)
+        if len(images) == 3:
+            break
+    return tuple(images.values())
+
+
 async def fetch_bbc_rss_fallback(
     client: httpx.AsyncClient,
     query: str,
@@ -3638,6 +3723,7 @@ async def fetch_bbc_rss_fallback(
                 content=desc[:1200] or title,
                 source="bbc_rss",
                 published_at=pub,
+                figures=_feed_figures(item, title),
             ))
     if query and section in {"news", "world", "india", "asia", "technology", "business", "science", "sport", "football", "cricket"}:
         q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology", "india", "world", "sport", "sports"}
@@ -4895,6 +4981,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
+                        figures=_feed_figures(item, t),
                     ))
         if items:
             for item in items[:10]:
@@ -4915,6 +5002,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
+                        figures=_feed_figures(item, t),
                     ))
         elif not out:
             ns = {"atom": "http://www.w3.org/2005/Atom"}
@@ -4938,6 +5026,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
+                        figures=_feed_figures(entry, t),
                     ))
         return out
 

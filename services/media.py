@@ -163,8 +163,6 @@ async def _ocr(clients, encoded, filename, mode):
                 await asyncio.sleep(2)
     if result.get("status") not in {None, "completed"}:
         raise MediaError("I couldn't read that document. Try a smaller PDF or a clear image.")
-    if getattr(clients, "usage", None):
-        clients.usage.api("munito", model, "ocr", result.get("usage"))
     pages = result.get("pages")
     if not isinstance(pages, list) or not pages:
         raise MediaError("The document service returned no pages.")

@@ -239,7 +239,6 @@ class ModelClients:
         self._catalog_until = 0
         self.backups = backups or {}
         self.cooldowns = {}
-        self.usage = None
 
     async def native_video_models(self):
         if self.openrouter is None:
@@ -400,7 +399,6 @@ async def _stream_completion(
     tools=None,
     on_text_delta=None,
     budget=None,
-    usage=None,
     mode="chat",
     on_text_reset=None,
 ):
@@ -419,7 +417,6 @@ async def _stream_completion(
                 tools,
                 on_text_delta,
                 budget,
-                usage,
                 mode,
             )
         except EmptyStreamError as error:
@@ -464,7 +461,6 @@ async def _stream_once(
     tools=None,
     on_text_delta=None,
     budget=None,
-    usage=None,
     mode="chat",
 ):
     if budget is None:
@@ -504,19 +500,9 @@ async def _stream_once(
     pending = ""
     output = _StreamOutputTracker(budget)
     stream = None
-    reported = None
     try:
-        if usage:
-            request["stream_options"] = {"include_usage": True}
-        try:
-            stream = await client.chat.completions.create(**request)
-        except openai.APIStatusError as error:
-            if "stream_options" not in request or error.status_code not in (400, 422):
-                raise
-            del request["stream_options"]
-            stream = await client.chat.completions.create(**request)
+        stream = await client.chat.completions.create(**request)
         async for chunk in stream:
-            reported = getattr(chunk, "usage", None) or reported
             output.note_usage(getattr(chunk, "usage", None))
             if not chunk.choices:
                 continue
@@ -552,7 +538,6 @@ async def _stream_once(
             if not streamed_calls:
                 continue
             for streamed_call in streamed_calls:
-                reported = getattr(streamed_call, "usage", None) or reported
                 output.note_usage(getattr(streamed_call, "usage", None))
                 index = getattr(streamed_call, "index", None)
                 if not isinstance(index, int):
@@ -578,8 +563,6 @@ async def _stream_once(
                         call["function"][field] += value
                         output.note_text(value)
     finally:
-        if usage and stream is not None:
-            usage.api(provider, model, mode, reported)
         output.finalize()
         if stream is not None and hasattr(stream, "close"):
             try:
@@ -774,12 +757,6 @@ async def _run_attempts(
 
         try:
             async def complete(slot):
-                mode = capability or "chat"
-                if mode in {"chat", "tool"} and any(
-                    isinstance(m.get("content"), str) and "Search evidence follows." in m["content"]
-                    for m in messages[-2:]
-                ):
-                    mode = "research"
                 return await _stream_completion(
                     messages,
                     slot,
@@ -788,8 +765,7 @@ async def _run_attempts(
                     tools,
                     on_text_delta,
                     budget,
-                    usage=client.usage if isinstance(client, ModelClients) else None,
-                    mode=mode,
+                    mode=capability,
                     on_text_reset=on_text_reset,
                 )
 
@@ -908,8 +884,7 @@ async def _public_video(client, part, question, budget, deadline):
         if remaining < 1 or not budget.can_attempt() or budget.attempts_used >= budget.max_attempts - reserve:
             break
         async def complete(slot):
-            return await _stream_completion(messages, slot, model, "openrouter", budget=budget,
-                                            usage=client.usage, mode="video")
+            return await _stream_completion(messages, slot, model, "openrouter", budget=budget, mode="video")
         try:
             result = await client.request(
                 "openrouter", model, complete, min(22, remaining / (len(models) - index)),

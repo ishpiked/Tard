@@ -9,7 +9,6 @@ from telegram.ext import ContextTypes
 
 from services.addressing import is_addressed
 from services.budget import BUDGET_EXCEEDED_MESSAGE, INPUT_TOO_LARGE_MESSAGE, InputBudgetExceeded
-from services.control import count, count_input
 from services.conversation import history_cutoff, scope_key
 from services.greetings import (
     GROUP_START, PRIVATE_START, greeting_messages, greeting_version,
@@ -31,11 +30,8 @@ async def _typing(bot, chat_id, thread_id):
         logger.debug("Welcome indicator skipped (%s).", type(error).__name__)
 
 
-def _allowed(update, data, group):
-    control = data.get("control")
-    if control and control.blocked(update):
-        return False
-    return not group or (control.welcomes if control else data.get("group_welcomes", True))
+def _allowed(data, group):
+    return not group or data.get("group_welcomes", True)
 
 
 async def _messages(update, context, scope, group, cutoff):
@@ -108,7 +104,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
     try:
         bot_data = context.application.bot_data
         group = getattr(update.effective_chat, "type", None) in {"group", "supergroup"}
-        if not _allowed(update, bot_data, group):
+        if not _allowed(bot_data, group):
             return
         budgets = bot_data.get("request_budgets")
         if budgets is not None and not budgets.allow(
@@ -122,12 +118,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
         version = greeting_version(context, scope)
         cutoff = history_cutoff(update.message, received)
         try:
-            count_input(context, update.message)
             _, messages = await asyncio.gather(
                 _typing(context.bot, *scope),
                 _messages(update, context, scope, group, cutoff),
             )
-            if version != greeting_version(context, scope) or not _allowed(update, bot_data, group):
+            if version != greeting_version(context, scope) or not _allowed(bot_data, group):
                 return
             answer = await generate_answer(messages, bot_data["model_client"])
         except InputBudgetExceeded:
@@ -136,7 +131,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
         except Exception as error:
             log_generation_error(error)
             answer = None
-        if version != greeting_version(context, scope) or not _allowed(update, bot_data, group):
+        if version != greeting_version(context, scope) or not _allowed(bot_data, group):
             return
         if not isinstance(answer, str) or not answer.strip() or answer == BUDGET_LIMIT_MESSAGE:
             answer = "Hey, I'm here. Give me a moment to get back up to speed."
@@ -146,7 +141,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
             # The greeting may already be visible. Never send a second message on timeout.
             logger.warning("Welcome delivery unconfirmed (%s).", type(error).__name__)
         else:
-            count(context, "text out")
             if version == greeting_version(context, scope):
                 remember_greeting(context, scope, plain_text(answer).strip())
     except BaseException:

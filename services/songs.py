@@ -90,8 +90,7 @@ def _samples(data, extension):
 
 
 class Songs:
-    def __init__(self, usage=None):
-        self.usage = usage
+    def __init__(self):
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(4, connect=2), follow_redirects=False)
         self.recognizer = Shazam(http_client=self, segment_duration_seconds=_WINDOW_SECONDS)
         self._cooldown = 0
@@ -106,8 +105,6 @@ class Songs:
             raise ValueError("Unsupported recognition request.")
         if self._cooldown > time.monotonic():
             raise SongError(_BUSY)
-        if self.usage:
-            self.usage.api("Shazam", "song", "identify")
         response = await self.http.post(url, headers=headers, json=json)
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "")
@@ -155,9 +152,6 @@ class Songs:
         except (av.error.FFmpegError, ValueError, asyncio.TimeoutError):
             raise SongError("I couldn't decode the audio. Try a shorter MP4 or MP3 clip.") from None
         try:
-            result = await asyncio.wait_for(self._match(clips), 7)
+            return await asyncio.wait_for(self._match(clips), 7)
         except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             raise SongError("Song recognition is unavailable right now. Please try again later.") from None
-        if self.usage:
-            self.usage.totals["songs matched"] += 1
-        return result

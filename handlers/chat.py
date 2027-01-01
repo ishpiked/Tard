@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 
 from telegram import Update
 from telegram.constants import ChatAction, ChatType
@@ -31,6 +32,7 @@ from services.conversation import (
     record_turn,
     remember_group_activity,
     scope_key,
+    selected_quote,
     speaker_key,
     strip_bot_triggers,
 )
@@ -51,17 +53,15 @@ from services.messaging import (
 )
 from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, generation_failure, log_generation_error
 from services.media import MediaError, Prepared, attachment, media_slot, route_turn
-from services.control import count, count_input
 from services.profile import (
     PROFILE_PHOTO_TOOL,
     execute_profile_photo_tool,
     photo_followup,
     profile_photo_requested,
 )
-from services.reports import answer_question
 from services.planner import plan_request
 from services.rich import presentation_guidance
-from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
+from services.search import WEB_SEARCH_TOOL, WebLookup, prior_lookup, without_sources
 from services.slang import add_slang_hint
 from services.narration import performance_request
 from services.speech import (
@@ -117,18 +117,6 @@ async def _keep_typing(context, chat_id, answer_started, thread_id=0, action=Cha
             await asyncio.wait_for(answer_started.wait(), timeout=4)
         except asyncio.TimeoutError:
             pass
-
-
-async def _answer_private_question(update, context, topic, answer_started):
-    answer = await answer_question(update, context, topic)
-    answer_started.set()
-    try:
-        ids = await send_answer(update.message, answer, context.bot)
-        panel = context.application.bot_data.get("panel")
-        if panel and update.effective_user.id == panel.state.owner:
-            panel.report_delivered(update.message, topic, ids)
-    except (TelegramError, asyncio.TimeoutError) as error:
-        logger.warning("Private answer delivery unconfirmed (%s).", type(error).__name__)
 
 
 async def _record_voice(context, scope, message, spoken, style):
@@ -229,9 +217,6 @@ async def chat(
 
     own_claim = None if _queued else claim
     try:
-        control = context.application.bot_data.get("control")
-        if control and control.blocked(update):
-            return
         current_text = (update.effective_message.text or update.effective_message.caption
                         or message_text(update.effective_message, full=True))
         if not current_text.strip() and subtitle_file(update.effective_message):
@@ -247,9 +232,6 @@ async def chat(
         ):
             await update.effective_message.reply_text(BUDGET_EXCEEDED_MESSAGE)
             return
-        question = getattr(context, "owner_question", None)
-        if not question:
-            count_input(context, update.effective_message)
         lock = conversation_lock(context, update, per_user=True)
         async with lock, media_slot(context, update.effective_message):
             message = update.effective_message
@@ -257,7 +239,7 @@ async def chat(
             group = update.effective_chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
             before_time = history_cutoff(message, _received_wall)
             seen = set()
-            previous = None if question else pending_image(update, context, scope, current_text)
+            previous = pending_image(update, context, scope, current_text)
             if not current_text.strip():
                 if not attachment(message) and not request_image(message):
                     return
@@ -272,9 +254,6 @@ async def chat(
             )
             lookup = None
             try:
-                if question:
-                    await _answer_private_question(update, context, question, answer_started)
-                    return
                 history = conversation_history(context, update)
                 history_version = conversation_version(context, update)
                 username = getattr(context.bot, "username", None)
@@ -315,12 +294,6 @@ async def chat(
                         songs=context.application.bot_data.get("songs"),
                         crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                     )
-                    if (not prepared and not media and getattr(decision, "intent", "") == "botinfo"
-                            and update.effective_chat.type == ChatType.PRIVATE and message.text
-                            and not (getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)
-                                     or getattr(message, "sender_chat", None) or message.business_connection_id)):
-                        await _answer_private_question(update, context, "botinfo", answer_started)
-                        return
                 if prepared:
                     if prepared.spoken:
                         transcript = prepared.request
@@ -328,7 +301,6 @@ async def chat(
                         styled = prepared.request != transcript
                     if prepared.formatted:
                         await send_answer(message, prepared.formatted, context.bot)
-                        count(context, "text out")
                         return
                     if prepared.reading:
                         spoken = spoken_answer(intent_text, prepared.reading, literal=True)
@@ -350,7 +322,6 @@ async def chat(
                     if prepared.direct:
                         if len(prepared.direct.encode("utf-16-le")) <= 8000:
                             await message.reply_text(prepared.direct, parse_mode=None, disable_web_page_preview=True)
-                            count(context, "text out")
                         else:
                             await message.reply_document(document=prepared.direct.encode("utf-8"),
                                                          filename="extraction.md", write_timeout=20)
@@ -385,6 +356,7 @@ async def chat(
                         "content": VOICE_PROMPT if wants_voice else SYSTEM_PROMPT + "\n\n" + presentation_guidance(
                             intent_text,
                             update.effective_chat.type,
+                            layout=getattr(decision, "layout", ""),
                         ),
                     },
                     *prior_messages,
@@ -446,18 +418,19 @@ async def chat(
 
                 video = None if prepared or recall else video_lookup(message, intent_text, on_search_event, bot=context.bot)
                 search_request = None
+                previous_photos = None
+                photo_reply = getattr(decision, "intent", "") == "illustrate"
                 searchable = not prepared or (search_client is not None and prepared.can_search())
                 if not recall and searchable and not video and not photo_needed:
                     research_context = None
                     parent = getattr(message, "reply_to_message", None)
-                    if parent is not None:
-                        rm_store = context.application.bot_data.get("research_memory")
-                        if rm_store is not None:
-                            research_context = rm_store.get(
-                                chat_id=update.effective_chat.id,
-                                thread_id=scope[1],
-                                message_id=getattr(parent, "message_id", None),
-                            )
+                    rm_store = context.application.bot_data.get("research_memory")
+                    if parent is not None and rm_store is not None and not getattr(parent, "has_protected_content", False):
+                        research_context = rm_store.get(
+                            chat_id=update.effective_chat.id,
+                            thread_id=scope[1],
+                            message_id=getattr(parent, "message_id", None),
+                        )
                     plan = plan_request(
                         None if prepared and prepared.spoken else message,
                         current_text,
@@ -469,6 +442,22 @@ async def chat(
                     )
                     if not plan.offline:
                         search_request = plan.search_request
+                        if search_request and search_request.optional and getattr(decision, "visual", False):
+                            search_request = replace(search_request, optional=False)
+                        if (not search_request and not prepared and not media and not wants_voice
+                                and not getattr(message, "has_protected_content", False)
+                                and not getattr(message, "external_reply", None)
+                                and (photo_reply or (parent and not getattr(decision, "intent", "")))):
+                            previous_photos = research_context
+                            if (not parent and not getattr(message, "quote", None) and rm_store is not None
+                                    and scoped and prior and prior[-1].get("speaker") == speaker_key(update)
+                                    and prior[-1].get("answer_ids")):
+                                previous_photos = rm_store.get(
+                                    chat_id=update.effective_chat.id, thread_id=scope[1],
+                                    message_id=prior[-1]["answer_ids"][0],
+                                )
+                            if (photo_reply and not previous_photos and scoped and scoped[-1].get("previous_search")):
+                                search_request = prior_lookup(scoped)
                 lookup = video or WebLookup(search_client, search_request, on_search_event, spoken=wants_voice)
                 photos = ()
                 if search_request is not None and not wants_voice:
@@ -479,6 +468,7 @@ async def chat(
                             intent_text,
                             update.effective_chat.type,
                             search_intent=getattr(search_request, "intent", None),
+                            layout=getattr(decision, "layout", ""),
                         )
                     )
 
@@ -521,11 +511,16 @@ async def chat(
                     answer = await lookup.prefetch(messages)
                     if answer and not video:
                         answer = without_sources(answer)
-                    if (not answer and search_request and not prepared and not media
+                    if ((search_request or previous_photos) and not prepared and not media
                             and not wants_voice and not draft_session["stopped"]):
                         text_request = messages[-1]
+                        reply = ""
+                        if previous_photos:
+                            reply = message_text(parent) if parent else prior[-1]["assistant"]["content"]
                         photos = await illustrate(lookup, decision, intent_text, messages,
-                                                  context.application.bot_data["model_client"])
+                                                  context.application.bot_data["model_client"],
+                                                  previous=previous_photos, excerpt=selected_quote(message) or "",
+                                                  reply=reply)
                     if draft_session["stopped"]:
                         return
                     tool_handler = None
@@ -696,7 +691,6 @@ async def chat(
                                                   **({"photos": photos} if photos else {}))
                     if voice_ids:
                         delivered = voice_ids + tuple(delivered or ())
-                    count(context, "text out")
                 answer_ids = tuple(delivered) if isinstance(delivered, (tuple, list)) else ()
                 logger.info(
                     "Telegram answer delivery (duration_ms=%.1f).",
@@ -741,6 +735,7 @@ async def chat(
                             query=getattr(search_request, "query", "") or "",
                             subject=getattr(search_request, "subject", "") or getattr(search_request, "entity", "") or "",
                             results=outcome.results or (),
+                            visible_sources=getattr(lookup, "visible_sources", set()),
                         )
                     except Exception:
                         pass

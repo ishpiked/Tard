@@ -10,6 +10,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from services.crawler import Figure
 from services.planner import canonicalize_url
 
 _MAX_ENTRIES = 256
@@ -40,6 +41,7 @@ class StoredSource:
     topic: str = ""
     published_at: str = ""
     coverage: str = ""
+    figures: tuple[Figure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,14 +75,15 @@ class ResearchMemoryStore:
         for key, _ in sorted(self._entries.items(), key=lambda item: item[1].created_at)[: len(self._entries) - self.max_entries]:
             self._entries.pop(key, None)
 
-    def remember(self, *, chat_id, thread_id, message_ids, query: str, subject: str = "", results=()) -> None:
+    def remember(self, *, chat_id, thread_id, message_ids, query: str, subject: str = "", results=(),
+                 visible_sources=None) -> None:
         if not chat_id or not message_ids:
             return
         now = _now()
         self._prune(now)
         sources = []
         seen = set()
-        for result in results or ():
+        for index, result in enumerate(results or (), 1):
             url = str(getattr(result, "url", "") or "").strip()
             canon = canonicalize_url(url) or url
             if not canon or canon in seen:
@@ -94,6 +97,9 @@ class ResearchMemoryStore:
                 published_at = published.isoformat()
             elif published:
                 published_at = _clean(str(published), 64)
+            visible = visible_sources is None or str(getattr(result, "source_id", "") or index) in visible_sources
+            readable = (getattr(result, "crawled", False)
+                        and getattr(result, "coverage", "") not in {"preview", "snippet", "metadata_only"})
             sources.append(StoredSource(
                 source_id=_clean(getattr(result, "source_id", "") or "", 16),
                 url=url,
@@ -103,6 +109,7 @@ class ResearchMemoryStore:
                 topic=_clean(getattr(result, "topic", "") or "", 80),
                 published_at=published_at,
                 coverage=_clean(getattr(result, "coverage", "") or "", 24),
+                figures=tuple(getattr(result, "figures", ())[:4]) if visible and readable else (),
             ))
         ctx = StoredResearchContext(
             chat_id=int(chat_id),

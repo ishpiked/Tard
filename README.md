@@ -23,9 +23,8 @@ context when available, and Telegram rich messages.
 - Follows recent group discussion by topic and distinguishes members even when
   their names match or change. Searchable history requires `/memory on`.
 - Reads photos, image documents, YouTube captions and uploaded subtitles.
-- Notices when Tard joins or a person arrives. Arrival replies are generated
-  through the normal model and rich-message pipeline. Native user mentions are
-  used for new members, and short join bursts are grouped into one reply.
+- Group greetings are off by default. When enabled, Tard mentions new
+  members and groups arrivals close together into a single reply.
 - Supports Guest Mode updates and answers them with Telegram's guest-query API.
   Replied-to text, rich content, and available quote context are included;
   guest requests do not read or write regular conversation history.
@@ -181,17 +180,41 @@ When a reply selects part of a message, unrelated links outside the selection
 stay closed. A request to summarize the bot's last answer does not reopen
 the articles used for research. Supply a public link to request a page summary.
 
-The classifier can select a verbatim part of the question. Tard supplies the
-screened query for both automatic lookups and the optional `search_web` tool.
-The model cannot supply arbitrary text, URLs, or chat history to that tool.
-An explicit request to stay offline disables both paths.
+For a public question in any field, the model can propose the subject, the
+specific fact to check, a search query and an alternate phrasing. Tard checks
+that the subject comes from the question or an eligible prior public request.
+It screens the proposed wording for private data, URLs and missing numbers.
+The optional `search_web` tool takes no arguments. An explicit request to
+stay offline disables both paths.
+
+If you send a follow up while your first search is running, Tard can use
+your public query in the same topic when the first search finishes.
+Another speaker’s request and the later answer stay out of the lookup.
 
 Tard checks whether the results address the question and come from distinct
-publishers. With fallbacks enabled, a single thin result can trigger further
+publishers. When a planned search has time and page slots left, the model
+can review the opened passages and reject off topic results. This check
+uses at most 2.5 seconds of the search budget. The reviewer can only select
+existing records. With fallbacks enabled, a single thin result can trigger further
 lookups through public feeds, specialist APIs and the configured SearXNG
 instance. With crawling enabled, Tard can also send a screened public topic
 to Mwmbl for discovery. It must read a matching page before relying on a Mwmbl
 result. Supplied URLs go through the separate document reader.
+
+In private chats and groups, you can ask for an illustrated briefing or
+reply to a research answer to request pictures. Tard selects up to two
+photos from readable articles used for that answer. It checks responsive
+images, article metadata and publisher feeds, then validates the host,
+access policy, size and format. It tries ranked alternatives if a download
+fails or repeats another photo. Telegram receives the files inside the
+final rich reply with captions and publisher names. When a caption is
+missing, the label identifies the article. Ask for text only to skip
+illustrations. Voice and Guest Mode replies omit photos.
+
+The model can see the photos when its input budget allows. Image bytes
+stay out of conversation history. The in-memory research store keeps up
+to four image references per eligible source for up to two hours, scoped
+to the chat, topic and delivered message. Guest Mode has no such history.
 
 A follow up such as “Who scored the most?” can inherit the competition
 from the same speaker's earlier question or a precise reply to a saved
@@ -216,16 +239,18 @@ slot. For a single current headline Tard opens dated articles and favors
 stories with similar headlines from different publishers. This is an
 editorial selection from available sources. “Today” uses the bot's local
 calendar date. When the first articles are blocked or undated, Tard can
-try another publisher within the remaining time and page limits.
+try another publisher within the remaining time and page limits. When a
+comparison covers only one side, the reader prioritizes the missing side.
 
 When pages are blocked or irrelevant, Tard can spend remaining page slots
 on other publishers discovered with different searches. Site restrictions,
 the deadline and the total page budget still apply. The reader can also
-recover a product offer from structured data on a short page.
+check tables, facts and FAQ entries when the article body misses a requested
+property. The same subject and property checks apply to those entries.
 
 For scientific scenarios Tard separates questions about a shared subject
 and can retain research abstracts when full articles are unavailable.
-Abstracts are labelled separately. If retrieval fails for a general science
+Abstracts are labelled separately. If retrieval fails for a general conceptual
 question, Tard can still explain principles without supplying unverified
 figures or citations. Requests for current data or explicit sources still
 report a failed check.
@@ -357,7 +382,8 @@ completed exchanges with the sender in the same conversation over the past
 parameters stay out of the greeting prompt. Guest greetings use only the
 current update.
 
-Automatic group welcomes and group start replies are off by default.
+The `group_welcomes` flag in [bot.py](bot.py) defaults to `False` for both
+automatic group welcomes and group start replies.
 When enabled, an addressed `/start` can use up to three short excerpts from
 the current topic's recent discussion. The bot greets the sender without
 treating them as a new member. Pausing memory disables discussion excerpts.
@@ -370,99 +396,6 @@ that update type is enabled. Duplicate join signals are suppressed. Recent
 discussion is supplied to arrival replies only while group memory is enabled.
 Tard uses up to four greetings from the same conversation in the last ten
 minutes to vary its openings. It paces event replies per group during bursts.
-
-## Private administration
-
-Set `OWNER_ID` to the owner's positive numeric Telegram user ID and restart.
-Leave it empty to disable administration and its contact and usage tables.
-The configured owner can manage Tard by typing in a private chat. Telegram
-user IDs determine access. Group messages, forwards, messages sent through
-another bot and business messages cannot operate the controls. All chat
-prompts and panel buttons expire after ten minutes. A new control request
-replaces the previous prompt.
-
-Ask “who owns you?” or “am I the owner?” in a private chat. Tard checks
-the sender's Telegram account and answers conversationally. Ask “what's my
-Telegram ID?” separately to see your own ID. The check works even when
-administration is disabled and never grants access.
-
-“Show me your stats”, “how many users do we have?” and “tokens by mode”
-get short chat replies using current totals. Tard supplies the model with
-verified ownership status and, for the owner, aggregate usage figures as
-needed. The report excludes contact lists, blocked IDs and broadcast drafts.
-You can follow up with “about yours?”, “and groups?” or “by API?”.
-Tard remembers the report topic for up to three minutes in the same private
-thread. A change of subject clears it. These questions leave a draft in place.
-
-### Managing Tard in chat
-
-| Ask Tard | What happens |
-| --- | --- |
-| “Turn off group welcomes” | Tard saves the setting and replies with the new status. |
-| “Raise the rate limit by 3” | Answer “per user”, “per chat” or “global” to select the scope. |
-| “Set the chat limit to 45” | The receipt shows the previous and current limits. Reply “make it 50” to adjust it again. |
-| “Block a group” | Send its negative Telegram ID. A positive ID identifies a user. |
-| “Unban @username” | Tard checks its last known contacts, shows the matching ID and asks you to reply “yes”. Use a numeric ID if the handle is missing or ambiguous. |
-| “Show blocked users” | Tard lists matching IDs locally. Ask for “blocked users page 2” to continue. |
-| “Broadcast status” or “stop broadcast” | Check delivery counts or stop the remaining sends. |
-
-Reply directly to the latest change receipt with “undo that” to reverse
-a setting or access change. For less familiar wording Tard can ask the
-intent model to suggest a change. It replaces the target handle, ID or
-amount with a placeholder. A suggestion requires a direct reply to the
-preview before Tard applies it.
-
-Type “broadcast to groups: Maintenance starts at noon.” or
-`broadcast "Maintenance starts at noon." in every group`. With the second
-form only the quoted text goes to recipients. You can also reply to an
-existing message with “broadcast this to groups”. A selected quote takes
-precedence. If the audience is missing or unclear, Tard asks you to choose.
-Review the text and recipient count.
-Say “groups only”, “replace it with Maintenance starts at two.” or “cancel”.
-Each edit creates a new preview. **Reply directly to the latest preview
-with “send it”** to confirm. A standalone yes cannot start delivery.
-Chat confirmations have a five second countdown. Reply “stop” to the
-countdown or say “stop broadcast” to cancel pending sends. Once delivery
-ends, a stop reply shows the actual counts. Sent messages stay in their chats.
-
-### Optional dashboard
-
-Say “open dashboard” to use the buttons. The same access rules apply.
-
-* **Dashboard** shows known users and groups, broadcast reach, text inputs and replies,
-  voice notes, reported tokens, the number of bans and welcome status. It
-  includes the update time and a shortcut to any active broadcast. The
-  welcome switch controls group arrivals and group start replies.
-* **Activity** shows accepted text requests including captions, successful
-  text responses, videos, transcripts, generated voice notes, song matches and
-  the eligible audience by chat type, with inactive and banned contacts
-  accounted for separately. Totals start when tracking is enabled.
-  Administrative traffic and broadcasts do not count as AI responses.
-* **Token usage** groups calls by API, by mode or by both. The largest totals
-  appear first, with each category's share of reported usage across all pages.
-  When only some calls report tokens, the panel shows how many.
-  Missing counts are excluded. Speech can use several API calls per note.
-* **Access** lists blocked IDs in pages of eight. Reply to the panel with a
-  positive user ID or negative group ID to ban or unban it. Bans prevent bot
-  use and broadcasts. Telegram membership stays unchanged.
-* **Rate limits** lets you adjust requests per user, per chat and globally
-  for the configured rolling window. Use the step buttons or tap the current
-  limit and reply with an integer from 1 to 1,000,000. Changes preserve recent
-  usage and are saved immediately.
-* **Broadcast** targets known active private chats, groups or both. Reply
-  to the panel with up to 3,000 characters of text. The preview escapes
-  markup and preserves line breaks. Check the audience, replace the text if
-  needed and confirm to send. Refresh to see progress. The final counts
-  replace the progress screen or arrive separately if you navigated away.
-  New contacts are excluded after preview. Inactive and banned recipients
-  are checked again before sending. Stop cancels remaining deliveries.
-  The bot paces sends and never retries an ambiguous timeout.
-
-The SQLite file at `GROUP_MEMORY_DB_PATH` stores bot settings, bans, observed
-chat IDs, current usernames when available, reachability and aggregate counters.
-Counts and contacts flush every 15 seconds and on clean shutdown. Use persistent
-storage and one polling instance. Older subscribers cannot be reconstructed.
-Broadcast drafts expire in memory. Keep the database private.
 
 ## Conversation and privacy
 
@@ -740,8 +673,7 @@ readable text and preserves the surrounding formatting.
 
 The renderer reads incoming structured blocks and sends HTML. It filters
 unapproved media and maps. The rich format supports URL, copy and disabled
-buttons. The owner panel uses a separate inline keyboard for callbacks.
-HTML widgets are unsupported.
+buttons. HTML widgets are unsupported.
 
 The regression suite checks outgoing payloads. Appearance on live Telegram
 clients remains unverified.
@@ -760,7 +692,6 @@ shared for the application's lifetime and closed during shutdown.
 ```text
 bot.py                 Application setup and polling
 config/settings.py     Environment loading, endpoint, model, and prompt
-handlers/owner.py      Private owner controls
 handlers/chat.py       Regular chat messages
 handlers/guest.py      Guest Mode messages
 handlers/memory.py     Group memory controls and ingestion
@@ -768,11 +699,7 @@ handlers/reset.py      Conversation reset command
 handlers/start.py      Start command
 runtime/reload.py      Optional development reloader
 services/addressing.py Group mention and reply checks
-services/admin.py      Owner requests, follow ups and setting proposals
-services/broadcast.py  Broadcast recipients, message text and cancellation phrases
-services/control.py    Owner settings, access and usage totals
 services/greetings.py  Greeting prompts and scoped conversation excerpts
-services/reports.py    Conversational ownership and usage answers
 services/conversation.py Chat/topic-scoped bounded history and reply context
 services/formatting.py Markdown-to-rich-HTML normalization
 services/group_memory.py Recent topic discussion and opt-in SQLite history
@@ -788,6 +715,7 @@ services/understanding.py Screened query interpretation and follow ups
 services/scoring.py    Football statistics and completed match checks
 services/research.py   Multi source discovery and linked pages
 services/crawler.py    Public page reader and structured providers
+services/figures.py    Article photo selection and vision input
 services/routing.py    Conversation, research and media intent selection
 services/facts.py      Passage checks for fact specific lookups
 services/search.py     Bounded search and evidence formatting

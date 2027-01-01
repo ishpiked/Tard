@@ -602,6 +602,8 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if not masked.strip() or skip_lookup(body) or _PRIVATE.search(body):
         return None
     purpose = getattr(decision, "intent", "")
+    if purpose == "illustrate":
+        return None
     if purpose not in {"recall", "analyze", "extract", "read"} and masked == body:
         if specific := specific_lookup(body, prior_messages):
             return specific
@@ -616,9 +618,11 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
         return None
     # Layout instructions stay in the model request, never in location or product fields.
     if masked == body:
+        suffix = r"(?:\s+with\s+[^,?!.\d]{1,70})?" if _NEWS_CATEGORY.search(body) else ""
         body = masked = re.sub(
             r"(?:,\s*|\s+)(?:in|as|using) (?:a |an )?(?:compact |short )?"
-            r"(?:table|(?:\d+ )?(?:bullets?|bullet points?|sentences?|words)|plain text|list)[.!?]*$",
+            r"(?:table|(?:\d+ )?(?:bullets?|bullet points?|sentences?|words)|plain text|list)"
+            + suffix + r"[.!?]*$",
             "", body, flags=re.I,
         )
     if period := _FORECAST_PERIOD.fullmatch(body):
@@ -647,7 +651,9 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if purpose == "retry" or _RETRY.fullmatch(body):
         return prior_lookup(prior_messages)
     if purpose == "headlines" and body == masked:
-        if _NEWS_CATEGORY.search(body) and not re.search(r"\b(?:i|we|me|you|said|told)\b", body, re.I):
+        presentation = getattr(decision, "visual", False) or getattr(decision, "layout", "")
+        if (_NEWS_CATEGORY.search(body) and not (presentation and _entity_from_query(body))
+                and not re.search(r"\b(?:i|we|me|you|said|told)\b", body, re.I)):
             return _make_request(body, research=True)
         return _make_request("world news today", research=True)
     if purpose == "followup" and masked == body and len(body) <= 160 and not re.search(
@@ -874,11 +880,15 @@ def semantic_request(text, prior_messages, decision):
 
     if not (mentions(subject, text) or prior and mentions(subject, prior)):
         return None
-    if not mentions(subject, plan.query) or (plan.aspect and not mentions(plan.aspect, plan.query)):
+    if not mentions(subject, plan.query):
+        return None
+    aspect = _word_forms(plan.aspect)
+    if plan.aspect and not mentions(plan.aspect, plan.query) and not (aspect and aspect <= _word_forms(plan.query)):
         return None
     # Hold on to explicit dates and version numbers. A changed subject must
     # appear in the current turn. No model supplied links or search operators.
-    numbers = set(re.findall(r"\b\d+(?:\.\d+)*\b", text))
+    constraints = re.sub(r"\b\d{1,2}\s+(?:bullets?|bullet points?|sentences?|words)\b", "", text, flags=re.I)
+    numbers = set(re.findall(r"\b\d+(?:\.\d+)*\b", constraints))
     if not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.query)):
         return None
     if prior and not (_query_terms(prior) & _query_terms(plan.query)):
@@ -898,6 +908,11 @@ def semantic_request(text, prior_messages, decision):
     # Providers need the full fact, not a bag of keywords or the bare entity.
     # Keep the subject separately for ranking and for later turns.
     info = profile(plan.query, subject, request.intent, request.requires_multiple)
+    if plan.conceptual and (decision.intent != "lookup" or request.requires_multiple or numbers
+                            or info.domain not in {"general", "technical", "academic"}
+                            or info.current or _AUTOMATIC_SEARCH.search(text) or _RESEARCH.search(text)
+                            or _extract_explicit_query(text) or _TIME_SENSITIVE_NEWS.search(text)):
+        plan = replace(plan, conceptual=False)
     alternate = plan.alternate or plan.query + " primary source"
     info = replace(info, plan=plan, variants=tuple(dict.fromkeys((alternate, plan.query))))
     return replace(request, entity=subject, understanding=info, fallback_query=alternate)
@@ -1136,22 +1151,22 @@ def _term_overlap(terms, words):
                (len(term) >= 4 and any(w.startswith(term) for w in words)))
 
 
+def _word_forms(text):
+    # Singular and plural forms can differ between a question, query and publisher's heading.
+    return {w.removesuffix("s") if len(w) >= 4 and not w.endswith("ss") else w for w in _query_terms(text)}
+
+
 def _matches_aspect(info, content):
     """Require evidence about the requested property, allowing the other phrasing."""
     plan = info and info.plan
     if not plan or not plan.aspect:
         return True
-    # Morphological variants such as fee/fees or permit/permits often differ
-    # between a search and a publisher's heading.
-    def forms(text):
-        return {w.removesuffix("s") if len(w) >= 4 and not w.endswith("ss") else w for w in _query_terms(text)}
-
-    tokens = forms(content)
-    subject = forms(plan.subject)
-    aspect = forms(plan.aspect) - subject
+    tokens = _word_forms(content)
+    subject = _word_forms(plan.subject)
+    aspect = _word_forms(plan.aspect) - subject
     if not aspect or _term_overlap(aspect, tokens) >= min(2, len(aspect)):
         return True
-    other = forms(plan.alternate) - subject - {"official", "latest", "current", "today"}
+    other = _word_forms(plan.alternate) - subject - {"official", "latest", "current", "today"}
     return bool(other and _term_overlap(other, tokens) >= min(2, len(other)))
 
 
@@ -1293,7 +1308,7 @@ def _headline(result, request):
     return title
 
 
-def _headline_answer(request, outcome):
+def _headline_answer(request, outcome, visible_sources=None):
     # Prefer a story covered by distinct publishers. Rank is the tie breaker.
     choices = []
     for i, result in enumerate(outcome.results, 1):
@@ -1310,6 +1325,8 @@ def _headline_answer(request, outcome):
                     and len(terms & other) >= max(3, min(len(terms), len(other)) / 2)})
 
     title, sid, _, _ = max(choices, key=coverage)
+    if visible_sources is not None:
+        visible_sources.add(sid)
     return resolve_search_citations(f"{title} [{sid}]", outcome)
 
 
@@ -1366,7 +1383,12 @@ def _merge_results(primary, fallback):
     seen = {}
     for result in ranked:
         canonical = _canonical_url(result.url)
-        if not canonical or canonical in seen:
+        if not canonical:
+            continue
+        if canonical in seen:
+            existing, normalized = seen[canonical]
+            if result.figures and not existing.figures and result.url == existing.url:
+                seen[canonical] = replace(existing, figures=result.figures), normalized
             continue
         normalized = re.sub(r"\W+", " ", result.content.lower()).strip()
         if not result.sheet and normalized and any(
@@ -1652,6 +1674,7 @@ def _rank_candidates(raw_results, request, allow_title_only):
             author=hit.author if hit else "",
             facts=hit.extra_facts if hit else (),
             tables=hit.extra_tables if hit else (),
+            figures=hit.figures if hit else (),
             score=score,
             published_at=published_at,
             source=item_source,
@@ -1874,12 +1897,14 @@ class SearchClient:
         max_research_angles=SEARCH_RESEARCH_MAX_ANGLES,
         searxng_base_url=None,
         searxng_api_key=None,
+        model_client=None,
     ):
         # Backward-compatible positional usage: SearchClient(api_key, http_client=...)
         if base_url is None and isinstance(api_key, str) and api_key.startswith(("http://", "https://")):
             base_url = api_key
             api_key = None
         self.api_key = api_key
+        self.model_client = model_client
         self.base_url = (base_url or "").rstrip("/")
         self.deadline_seconds = deadline_seconds
         self.rasp_timeout_seconds = (
@@ -2489,17 +2514,24 @@ class SearchClient:
         )
 
     def _merge_crawled_page(self, result, page, request):
-        if page.blocked or page.source_adapter == "preview" or not (page.text.strip() or page.tables):
+        planned = request.understanding and request.understanding.plan
+        structured = ()
+        if planned:
+            structured = (*page.tables[:3], *page.facts[:8], *(f"{q} {a}" for q, a in page.faqs[:5]))
+        if page.blocked or page.source_adapter == "preview" or not (page.text.strip() or page.tables or structured):
             return None
         published = page.published_at or result.published_at
         if _outside_window(published, request):
             return None
         if request.entity and request.intent != "research_followup":
-            text = f"{page.title} {page.text} {' '.join(page.tables[:2])}"
+            text = f"{page.title} {page.text} {' '.join(structured or page.tables[:2])}"
             terms = _query_terms(request.entity)
             if terms and not _matches_subject(request, terms, terms & _query_terms(text), text):
                 return None
-        result = replace(result, figures=page.figures)
+        figures = {}
+        for figure in (*page.figures, *result.figures):
+            figures.setdefault(figure.url, figure)
+        result = replace(result, figures=tuple(figures.values())[:8])
         if request.understanding and request.understanding.relation:
             passage = supporting_passage(request.understanding, replace(page, published_at=published))
             if not passage:
@@ -2528,15 +2560,19 @@ class SearchClient:
         merged = page.text.strip()
         if not chunks:
             chunks = _make_chunks(merged, request)[:max_chunks]
-        if request.understanding and request.understanding.plan:
+        if planned:
             chunks = tuple(_relevant_chunks(request, result.title, chunks))
             if not chunks:
                 # A useful section can use the second phrasing or sit below
                 # the first screen of an article. Try it before abandoning the page.
                 sections = (SearchChunk(s.text[:1000], heading=s.heading) for s in page.sections)
                 chunks = tuple(_relevant_chunks(request, result.title, sections))[:max_chunks]
+            if not chunks and structured:
+                rows = (SearchChunk(s[:1000]) for s in structured)
+                chunks = tuple(_relevant_chunks(request, result.title, rows))[:max_chunks]
             if not chunks:
                 return None
+            merged = merged or "\n".join(c.text for c in chunks)
         return replace(
             result,
             url=page.canonical_url or page.url or result.url,
@@ -2587,7 +2623,7 @@ class SearchClient:
         if not budget or not self.enable_direct_crawl:
             return results
         single = _single_headline(request)
-        if single:
+        if single or _daily_briefing(request):
             candidates.sort(key=lambda r: not _fresh_story(r, request))
         # Don't spend the first wave on several articles behind the same
         # publisher's gate. Preserve rank within each pass.
@@ -2622,7 +2658,17 @@ class SearchClient:
         if info and info.relation:
             evidence = [r for r in evidence if r.coverage == "passage"]
         if info and info.plan:
-            evidence = [r for r in evidence if _matches_aspect(info, r.title + " " + r.content)]
+            evidence = [r for r in evidence if _matches_aspect(
+                info, " ".join([r.title, r.content, *(c.text for c in r.chunks)]))]
+            remaining_time = _deadline_remaining(deadline)
+            if evidence and self.model_client is not None and remaining_time > 3:
+                from services.routing import assess_passages
+
+                rejected = await assess_passages(self.model_client, info.plan, evidence, min(2.5, remaining_time - 2))
+                if rejected:
+                    opened = tuple(r for r in opened if r.url not in rejected)
+                    rest = [r for r in rest if r.url not in rejected]
+                    evidence = [r for r in evidence if r.url not in rejected]
         if info and info.questions:
             if not all(any(_study_overlap(q, r.title + " " + r.content) for r in evidence) for q in info.questions):
                 evidence = []
@@ -2632,8 +2678,22 @@ class SearchClient:
                 " ".join((r.content, *r.facts, *r.tables)), re.I)]
         exhausted = {publisher(r.url) for r in first}
         alternatives = [r for r in candidates[len(first):] if publisher(r.url) not in exhausted]
-        if (not evidence and not known_urls and self.enable_fallbacks and _deadline_remaining(deadline) >= 2
-                and (len(alternatives) < remaining or (info and (info.relation or info.plan)))):
+        thin_briefing = _daily_briefing(request) and not single and len(_domains(
+            [r for r in evidence if _fresh_story(r, request)])) < 3
+        missing = []
+        if info and len(info.entities) == 2:
+            for side in info.entities:
+                terms = _query_terms(side) - _INTENT_WORDS
+                if terms and not any(terms <= _query_terms(r.title + " " + r.content) for r in evidence):
+                    missing.append(terms)
+
+        def covers_gap(result):
+            return any(terms <= _query_terms(result.title + " " + result.content) for terms in missing)
+
+        need_more = not evidence or thin_briefing or bool(missing)
+        if (need_more and not known_urls and self.enable_fallbacks and _deadline_remaining(deadline) >= 2
+                and (len(alternatives) < remaining or (info and (info.relation or info.plan))
+                     or (missing and not any(map(covers_gap, alternatives))))):
             recovered = await self._recover_candidates(
                 request, deadline, on_event, seen_angles if seen_angles is not None else set(),
             )
@@ -2641,7 +2701,7 @@ class SearchClient:
             fresh = [r for r in recovered if _canonical_url(r.url) not in seen and self._can_read_page(r)]
             # Prefer other publishers, but a failed article needn't rule out the entire site.
             fresh = list(_select_results(fresh, request, limit=len(fresh)))
-            fresh.sort(key=lambda r: publisher(r.url) in exhausted)
+            fresh.sort(key=lambda r: (not covers_gap(r), publisher(r.url) in exhausted))
             fresh = fresh[:remaining]
             candidates[len(first):len(first)] = fresh
             rest = fresh + rest
@@ -2654,7 +2714,7 @@ class SearchClient:
                    if info and info.plan else "",
             limit=min(4, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
         )
-        if not evidence and len(candidates) > len(first) and not (info and info.plan):
+        if need_more and len(candidates) > len(first) and not (info and info.plan):
             # An incidental link on a failed page must not displace an independent source.
             links = [u for u in links if publisher(u) not in exhausted][:max(0, remaining - 2)]
         if links:
@@ -2666,8 +2726,8 @@ class SearchClient:
         # initial reads failed. Count attempts, including blocked pages.
         linked = {_canonical_url(url) for url in links}
         more = [r for r in candidates[len(first):] if _canonical_url(r.url) not in linked]
-        if not evidence or len({publisher(r.url) for r in evidence}) < 2:
-            more.sort(key=lambda r: publisher(r.url) in exhausted)
+        if need_more or len({publisher(r.url) for r in evidence}) < 2:
+            more.sort(key=lambda r: (not covers_gap(r), publisher(r.url) in exhausted))
         more = more[:remaining - len(links)]
         urls = links + [r.url for r in more]
         if not urls:
@@ -3518,7 +3578,7 @@ class SearchClient:
         return primary
 
 
-def create_search_client():
+def create_search_client(*, model_client=None):
     import os
 
     base_url = (os.environ.get("RASP_BASE_URL") or "").strip()
@@ -3532,6 +3592,7 @@ def create_search_client():
         )
     searxng_api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
     return SearchClient(
+        model_client=model_client,
         api_key=api_key,
         base_url=base_url,
         deadline_seconds=SEARCH_DEADLINE_SECONDS,
@@ -3644,7 +3705,8 @@ class WebLookup:
             await self._run()
         if self.outcome.status != "ok":
             info = self.request.understanding
-            if (info and info.questions and not info.current and self.outcome.status in {"empty", "timeout", "http"}
+            if (info and (info.questions or (info.plan and info.plan.conceptual)) and not info.current
+                    and not self.request.urls and self.outcome.status in {"empty", "timeout", "http"}
                     and not re.search(r"\b(?:cite|sources?|references?|links?|verify|fact.check)\b", self.request.query, re.I)):
                 # A stable explanation can still be useful. Never treat this as a successful lookup.
                 note = ("\nNo sources were verified for this question. Briefly explain only well established "
@@ -3657,7 +3719,7 @@ class WebLookup:
             return search_failure_message(self.outcome)
 
         if _single_headline(self.request):
-            headline = _headline_answer(self.request, self.outcome)
+            headline = _headline_answer(self.request, self.outcome, self.visible_sources)
             if headline:
                 return headline
             self.outcome = replace(self.outcome, status="empty", results=())
@@ -3950,7 +4012,9 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
         if info.plan:
             lines.append("Requested fact: " + json.dumps({"subject": info.plan.subject, "aspect": info.plan.aspect,
                                                           "question": info.plan.query}, ensure_ascii=False)
-                         + ". Answer the latest request. Skip adjacent facts that do not answer it.")
+                         + ". Answer the latest request. Skip adjacent facts that do not answer it. "
+                         "Distinguish standing rules from temporary exceptions. Never infer a normal schedule, "
+                         "price or policy from a one time change.")
         if info.relation == "capitalization":
             lines.append("Report the company's market capitalization with its currency and as of date if known. "
                          "A share price or an individual's wealth does not answer this question.")

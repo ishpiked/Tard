@@ -7,12 +7,14 @@ from itertools import product
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import openai
 
 from services.crawler import CrawledPage, PageSection
 from services.facts import supporting_passage
+from services.model import ModelClients
 from services.planner import plan_request
 from services.research import plan_research_angles, recovery_angles
-from services.routing import Decision, _parse
+from services.routing import Decision, _parse, decide
 from services.search import (
     SearchClient, SearchOutcome, SearchResult, WebLookup, _final_evidence, _web_query,
     build_search_request, format_search_evidence,
@@ -49,6 +51,100 @@ def decision(subject, aspect, alternate, *, followup=False):
 
 
 class SemanticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_retrieval_allows_only_stable_concepts_without_specifics(self):
+        from types import SimpleNamespace
+
+        raw = json.dumps({"intent": "lookup", "delivery": "text", "focus": "", "web": {
+            "subject": "rainbows", "aspect": "formation", "query": "rainbows formation",
+            "alternate": "rainbows optics", "conceptual": True}})
+        client = SimpleNamespace(search=AsyncMock(return_value=SearchOutcome("empty", (), "rainbows formation")))
+        for text in ("Why do rainbows form?", "Find sources on rainbows formation",
+                     "Search for rainbows formation", "Any rainbows today?"):
+            req = plan_request(None, text, decision=_parse(raw, text)).search_request
+            lookup = WebLookup(client, req, None)
+            messages = [{"role": "system", "content": "Respond."}, {"role": "user", "content": text}]
+            reply = await lookup.prefetch(messages)
+            if text.startswith("Why"):
+                self.assertIsNone(reply)
+                self.assertTrue(lookup.background_only)
+                self.assertIn("No sources were verified", messages[0]["content"])
+                self.assertIn("Light", lookup.resolve("Light is refracted by water droplets."))
+                self.assertNotIn("42", lookup.resolve("The angle is 42 degrees."))
+            else:
+                self.assertFalse(lookup.background_only, text)
+                self.assertIn("verify", reply)
+
+    async def test_classifier_recovers_from_failed_provider_with_fenced_json(self):
+        calls = []
+
+        def respond(req):
+            calls.append(req.url.host)
+            if len(calls) == 1:
+                return httpx.Response(503, json={})
+            choice = dict(intent="illustrate", delivery="text", focus="", visual=True, web=None, layout="")
+            raw = "\x60\x60\x60json\n" + json.dumps(choice) + "\n\x60\x60\x60"
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": raw}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            clients = ModelClients(*(openai.AsyncOpenAI(base_url="https://" + host, http_client=http,
+                                                        api_key="test", max_retries=0)
+                                     for host in ("first.example", "second.example")))
+            choice = await decide(clients, "Can we see what those looked like?", reply="message")
+        self.assertEqual(calls, ["first.example", "second.example"])
+        self.assertEqual(choice, Decision("illustrate", "text", visual=True))
+
+    def test_presentation_independent_of_subject_date_and_delivery(self):
+        text = "gimme some news, in bullet points with some visuals attached if possible"
+        for route in (None, Decision("headlines", "text", visual=True, layout="bullets")):
+            req = plan_request(None, text, decision=route).search_request
+            self.assertEqual((req.intent, req.time_range, req.entity), ("news", "day", ""))
+            self.assertNotIn("visuals", req.query)
+        for subject, aspect, query, alt in (
+                ("Bergen ferry", "ticket prices", "Bergen ferry prices of tickets", "Bergen ferry fares"),
+                ("Nikon Z8", "battery capacity", "Nikon Z8 capacity of battery", "Nikon Z8 battery rating"),
+                ("Louvre", "wheelchair access", "Louvre access for wheelchair users", "Louvre accessible entrance"),
+                ("Axolotl", "", "Axolotl", "Axolotl anatomy")):
+            route = Decision("lookup", web=WebPlan(subject, aspect, query, alt), visual=True, layout="bullets")
+            question = f"{subject} {aspect}, in 3 bullet points"
+            req = plan_request(None, question, decision=route).search_request
+            self.assertEqual((req.query, req.entity, req.understanding.plan), (query, subject, route.web))
+            dated = plan_request(None, question + " for 2025", decision=route).search_request
+            self.assertFalse(dated and dated.understanding.plan)
+
+    async def test_structured_evidence_is_checked_against_the_requested_property(self):
+        req = plan_request(None, "Bergen ferry ticket prices?",
+                           decision=decision("Bergen ferry", "ticket prices", "fares")).search_request
+        lead = SearchResult("Bergen ferry", "https://port.example/faq", "Visitor details")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            service = SearchClient(http_client=http)
+            for fields in ({"tables": ("Tickets | Price\nAdult | 70 NOK",)},
+                           {"faqs": (("What are the ferry fares?", "An adult pays 70 NOK."),)},
+                           {"facts": ("Fares start at 70 NOK.",)}):
+                page = CrawledPage(lead.url, title=lead.title, text="Welcome to Bergen ferry.", **fields)
+                opened = service._merge_crawled_page(lead, page, req)
+                evidence = _final_evidence((opened,), req, 3)
+                self.assertIn("70 NOK", format_search_evidence(SearchOutcome("ok", evidence, req.query), request=req))
+            other = CrawledPage(lead.url, title=lead.title, tables=("Departure | Arrival\n9 AM | 2 PM",))
+            self.assertIsNone(service._merge_crawled_page(lead, other, req))
+
+    async def test_recovery_reserves_last_read_for_missing_comparison_subject(self):
+        req = build_search_request("compare Seattle vs Portland")
+        self.assertIn("Portland", {a.query for a in recovery_angles(req, set())})
+        opened = SearchResult("Seattle", "https://first.example/a", "Seattle population records.", crawled=True)
+        duplicate = SearchResult("Seattle", "https://other.example/b", "Seattle parks.", score=99)
+        missing = SearchResult("Portland", "https://second.example/c", "Portland population records.")
+        from services.crawler import WebCrawler
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            crawler = WebCrawler(http, verify_dns=False)
+            crawler.crawl_many = AsyncMock(return_value={missing.url: CrawledPage(
+                missing.url, title=missing.title, text=missing.content)})
+            service = SearchClient(http_client=http, enable_fallbacks=True, enable_direct_crawl=True,
+                                   enable_research=True, crawler=crawler, max_crawl_pages=2)
+            with (patch.object(service, "_enrich_with_articles_pages", return_value=((opened,), {})),
+                  patch.object(service, "_recover_candidates", return_value=(duplicate, missing))):
+                await service._read_research_pages((opened,), req, asyncio.get_running_loop().time() + 8, None)
+            self.assertEqual(crawler.crawl_many.await_args.args[0], [missing.url])
+
     def test_public_plans_independent_of_topic_and_phrasing(self):
         leads = ("", "hey ", "yo, ", "before I go, ", "curious about ", "can you check ",
                  "please tell me ", "I'm wondering about ", "any idea about ", "quick one, ")
@@ -147,6 +243,36 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[:2], ["/search=Bergen ferry departures", "/search=Bergen ferry timetable"])
         self.assertEqual(result.status, "ok")
         self.assertIn("8 AM", format_search_evidence(result, request=req))
+
+    async def test_semantic_review_reopens_discovery_when_a_keyword_match_misses_the_question(self):
+        from services.routing import assess_passages
+
+        req = plan_request(None, "When does the Louvre normally open?",
+                           decision=decision("Louvre", "opening hours", "visitor timetable")).search_request
+        exception = SearchResult("Louvre opening hours", "https://press.example/storm",
+                                 "Opening hours were shortened during a storm last year.", crawled=True)
+        regular = SearchResult("Louvre opening hours", "https://museum.example/hours",
+                               "The museum opens daily at nine except Tuesdays.", crawled=True)
+        for raw in ('{"useful":[0]}', '{"useful":[true]}', '{"useful":[], "query":"untrusted"}', "bad json"):
+            with patch("services.routing.classify_json", return_value=raw):
+                self.assertFalse(await assess_passages(object(), req.understanding.plan, [exception], 1))
+
+        from types import SimpleNamespace
+        crawler = SimpleNamespace(crawl_many=AsyncMock(return_value={
+            regular.url: CrawledPage(regular.url, title=regular.title, text=regular.content),
+        }))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            service = SearchClient(http_client=http, enable_fallbacks=True, enable_direct_crawl=True,
+                                   enable_research=True, crawler=crawler, model_client=object())
+            with (patch("services.routing.classify_json", return_value='{"useful":[]}') as judge,
+                  patch.object(service, "_enrich_with_articles_pages", return_value=((exception,), {})),
+                  patch.object(service, "_recover_candidates", return_value=(regular,)) as recover):
+                results = await service._read_research_pages(
+                    (exception,), req, asyncio.get_running_loop().time() + 10, None,
+                )
+            judge.assert_awaited_once()
+            recover.assert_awaited_once()
+            self.assertEqual([r.url for r in results], [regular.url])
 
     async def test_concurrent_searches_share_only_identical_work(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:

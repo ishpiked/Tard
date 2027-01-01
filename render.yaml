@@ -13,8 +13,6 @@ services:
         value: 3.12.10
       - key: BOT_TOKEN
         sync: false
-      - key: OWNER_ID
-        sync: false
       - key: MUNITO_API_KEY
         sync: false
       - key: MUNITO_API_KEY_2
