@@ -209,7 +209,7 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
     else:
         decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group, reply=reply)
     prepared = await prepare(message, text, bot, clients, guest=guest, crawler=crawler, decision=decision,
-                             images=images, songs=songs)
+                             images=images, songs=songs, group=group)
     if prepared and prepared.spoken:
         if getattr(message, "forward_origin", None) or getattr(message, "is_automatic_forward", False):
             return Decision(), Prepared(direct=prepared.request)
@@ -230,9 +230,11 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
     return decision, prepared
 
 
-async def prepare(message, text, bot, clients, *, guest=False, crawler=None, decision=None, images=None, songs=None):
+async def prepare(message, text, bot, clients, *, guest=False, crawler=None, decision=None, images=None, songs=None,
+                  group=False):
     try:
-        return await asyncio.wait_for(_prepare(message, text, bot, clients, guest, crawler, decision, images, songs), 80)
+        return await asyncio.wait_for(_prepare(message, text, bot, clients, guest, crawler, decision, images, songs,
+                                               group), 80)
     except (ImageUnavailable, SpeechError, SongError) as error:
         raise MediaError(str(error)) from None
     except MediaError:
@@ -242,7 +244,7 @@ async def prepare(message, text, bot, clients, *, guest=False, crawler=None, dec
         raise MediaError("I couldn't process that media right now. Please try again.") from None
 
 
-async def _prepare(message, text, bot, clients, guest, crawler, decision, images, songs):
+async def _prepare(message, text, bot, clients, guest, crawler, decision, images, songs, group=False):
     args = text.strip()
     intent = getattr(decision, "intent", "")
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
@@ -299,6 +301,7 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
                 raise MediaError("That file doesn't look like a PDF.")
             encoded = await asyncio.to_thread(_encode, data)
             filename = "document.pdf"
+        conversational_image = (kind == "image" and not direct and not args and (group or target is parent))
         try:
             body = await asyncio.wait_for(_ocr(clients, encoded, filename, mode), 15 if part else 70)
         except (asyncio.TimeoutError, openai.APIError, ProviderUnavailable, MediaError,
@@ -308,11 +311,18 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
             logger.info("Using vision after image OCR failed (%s).", type(error).__name__)
             if reading is not None:
                 raise MediaError("I couldn't read that image aloud.") from None
-            return Prepared(request=args or "Transcribe the visible text. If none is legible, say so.", image=part)
+            fallback = ("(The latest message only mentions the bot.)"
+                        if conversational_image
+                        else (args or "React naturally to what's in the image without just describing it."))
+            return Prepared(request=fallback, image=part)
         if reading is not None:
             return Prepared(reading=body)
+        if kind == "image" and body.strip() == "[No text detected]":
+            body = ""
+        if conversational_image:
+            return Prepared(request="(The latest message only mentions the bot.)", evidence=body, image=part)
         if direct or not args:
-            return Prepared(direct=body)
+            return Prepared(direct=body or "[No text detected]")
         return Prepared(request=args, evidence=body, image=part)
 
     if link:

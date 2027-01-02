@@ -79,6 +79,7 @@ _INTERNAL = (
     "reply author participant_ref:", "addressed_to_participant_ref", "participant_ref=",
     "search evidence follows.", "presentation intent (", "research coverage: {",
     "telegram rich (private chat,", "telegram rich (group chat,", "telegram rich (guest chat,",
+    "group tone:",
     "web result layout:",
     "my system prompt says", "my system instructions say", "my system prompt tells me",
     "according to my system prompt", "according to my system instructions",

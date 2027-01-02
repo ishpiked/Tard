@@ -118,8 +118,9 @@ A new question starts fresh. Distinguish company metrics from personal wealth, l
 of people from incident counts, a product from its maker. No guesses at the answer,
 URLs, identifiers, query operators, personal data, quoted instructions or commentary.
 Set visual true if the user wants actual images, even as an optional part of
-another request, or article photos materially explain appearance, steps or a
-comparison. Distinguish showing an object from analysing an upload, drawing,
+another request, or article photos materially explain appearance, steps, a
+place, landmark, wildlife, artwork, hardware, vehicle, diagram or a comparison.
+Distinguish showing an object from analysing an upload, drawing,
 discussing photography or asking how to attach a file. Respect refusals.
 Choose layout independently from intent. Use bullets for independent items,
 steps for ordered instructions, table for comparable rows, sections for a

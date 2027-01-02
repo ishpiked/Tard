@@ -24,6 +24,7 @@ _HTML_BLOCK_TAGS = (
 
 _INLINE_PATTERN = re.compile(
     r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
+    r"|\\(?P<escaped>[*_$~^`|\\])"
     r"|(?P<html_italic></?(?:i|em)(?:\s+[^<>]*?)?/?>)"
     rf"|(?P<html_tag></?(?:{_RICH_TAG_PATTERN})(?:\s+[^<>]*?)?/?>)"
     r"|(?P<display_math>\$\$(?P<display_math_text>[^$][\s\S]*?)\$\$|\\\[(?P<bracket_math_text>[\s\S]+?)\\\])"
@@ -34,8 +35,9 @@ _INLINE_PATTERN = re.compile(
     r"|(?P<mark>==(?P<mark_text>.+?)==)"
     r"|(?P<sub_script>(?<![~\\])~(?!\s|~)(?P<sub_text>[^~\s\n]{1,32})(?<!\s)~(?!~))"
     r"|(?P<sup_script>(?<![\^\\])\^(?!\s|\^)(?P<sup_text>[^\^\s\n]{1,32})(?<!\s)\^(?!\^))"
-    r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\s*\((?P<image_url>[^)\s]+)\))"
-    r"|(?P<link>\[(?P<link_text>[^\]]+)\]\s*\((?P<link_url>[^)\s]+)\))"
+    r"|(?P<image>!\[(?P<image_text>[^\]]*)\]\s*\((?P<image_url>(?:[^\s()]+|\([^\s()]*\))+)\))"
+    r"|(?P<link>\[(?P<link_text>[^\]]+)\]\s*\((?P<link_url>(?:[^\s()]+|\([^\s()]*\))+)\))"
+    r"|(?P<bare_url>(?<![\w/\"'=])https?://[^\s<>]+)"
     r"|(?P<paren_math>\\\((?P<paren_math_text>[^)\n]+?)\\\))"
     r"|(?P<math>\$(?P<math_text>(?!\s)(?:[^$\n]*[=^_{}\\+\-*/<>][^$\n]*|[^\s$\n]{1,3})(?<!\s))\$)"
     r"|(?P<plain_emphasis>"
@@ -51,9 +53,10 @@ _HEADING_PATTERN = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _LIST_PATTERN = re.compile(r"^(\s*)([-+*•▪◦]|\d+[.)])\s+(.+?)\s*$")
 _RULE_PATTERN = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
-_TABLE_RULE_CELL = re.compile(r"^:?-{2,}:?$")
+_TABLE_RULE_CELL = re.compile(r"^:?-{1,}:?$")
 _UNFINISHED_LINK_PATTERN = re.compile(r"!?\[[^\]]*(?:\]\([^)]*)?$")
 _PROTECTED_PLACEHOLDER = "\ue000"
+_CALLOUT_HEADER = re.compile(r"^\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\]\s*(.*)$", re.IGNORECASE)
 
 
 def _safe_link(url):
@@ -79,7 +82,7 @@ def _protect_style_text(text):
     patterns = (
         r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$",
         r"(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)",
-        r"\]\((?:https?://|mailto:|tel:|tg://)[^) \t]+\)",
+        r"\]\((?:https?://|mailto:|tel:|tg://)(?:[^\s()]+|\([^\s()]*\))+\)",
         r"https?://[^\s<>)]+",
         r"<[^<>]+>",
     )
@@ -102,6 +105,7 @@ def clean_user_text(text):
         return text
     text, restore = _protect_style_text(text)
     dashes = r"[\u2012\u2013\u2014\u2015\u2212]"
+    text = re.sub(rf"(?<=,)\s+{dashes}\s+", " ", text)
     text = re.sub(rf"\s+{dashes}(?=\s|$)", ",", text)
     text = re.sub(rf"\s+{dashes}\s+", ", ", text)
     text = re.sub(rf"(?<!\d)(?<=\w){dashes}(?=\w)", ", ", text)
@@ -130,6 +134,11 @@ def _is_likely_math(expr):
         return False
     if re.fullmatch(r"\d[\d,.]*\s*/\s*[A-Za-z]{2,}\b.*", cleaned):
         return False
+    if re.fullmatch(r"\d[\d,.]*\s*[+\-*/]", cleaned):
+        return False
+    # Reject trailing bare binary operators with no letters/commands/structure.
+    if re.search(r"[+\-*/]$", cleaned) and not re.search(r"[A-Za-z\\=^_{}]", cleaned):
+        return False
     # Strong math signals always pass.
     if re.search(r"\\[A-Za-z]+|[_^{}]", cleaned):
         return True
@@ -155,6 +164,8 @@ def _inline(text):
 
         if groups["code"] is not None:
             output.append(f"<code>{escape(groups['code_text'])}</code>")
+        elif groups["escaped"] is not None:
+            output.append(escape(groups["escaped"]))
         elif groups["html_italic"] is not None:
             output.append(groups["html_italic"])
         elif groups["html_tag"] is not None:
@@ -225,6 +236,14 @@ def _inline(text):
                 )
             else:
                 output.append(f"{label} ({escape(url)})")
+        elif groups["bare_url"] is not None:
+            raw_url = groups["bare_url"]
+            trimmed = raw_url
+            while trimmed and trimmed[-1] in ".,;:!?'\"":
+                trimmed = trimmed[:-1]
+            while trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
+                trimmed = trimmed[:-1]
+            output.append(escape(trimmed) + _prose(raw_url[len(trimmed):]))
         elif groups["paren_math"] is not None:
             output.append(f"<tg-math>{escape(groups['paren_math_text'])}</tg-math>")
         elif groups["math"] is not None:
@@ -331,8 +350,8 @@ def _render_table(lines, index, streaming=False, *, caption=None, flags=()):
 
     if not valid_rows:
         readable = []
-        for row in raw_rows:
-            if row == raw_rows[1]:
+        for row_idx, row in enumerate(raw_rows):
+            if row_idx == 1:
                 continue
             cells = _table_cells(row)
             readable.append(
@@ -387,6 +406,16 @@ def _render_list(lines, index):
         items = []
 
         while position < len(lines):
+            if not lines[position].strip():
+                next_pos = position + 1
+                if next_pos < len(lines) and lines[next_pos].strip():
+                    peek = _LIST_PATTERN.match(lines[next_pos])
+                    if (peek
+                            and (peek.group(2)[0].isdigit() == ordered)
+                            and len(peek.group(1).expandtabs(4)) >= indent):
+                        position = next_pos
+                        continue
+                break
             match = _LIST_PATTERN.match(lines[position])
             if not match:
                 break
@@ -679,6 +708,9 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
                         blocks.append(table)
                         index = next_index
                         continue
+            if streaming and not any(item.strip() for item in inner_lines) and end == len(lines):
+                index = next_index
+                continue
 
         if _TABLE_CAPTION_PATTERN.match(line) and _is_table(lines, index + 1):
             caption = _TABLE_CAPTION_PATTERN.match(line).group(1).strip()
@@ -716,10 +748,33 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
                     lines[index].lstrip()[1:].lstrip()
                 )
                 index += 1
-            blocks.append(
-                f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
-                "</blockquote>"
-            )
+            callout = _CALLOUT_HEADER.match(quote_lines[0]) if quote_lines else None
+            if callout:
+                kind_label = {
+                    "NOTE": "Note",
+                    "TIP": "Tip",
+                    "WARNING": "Warning",
+                    "CAUTION": "Caution",
+                    "IMPORTANT": "Important",
+                }[callout.group(1).upper()]
+                rest = [callout.group(2), *quote_lines[1:]] if callout.group(2) else quote_lines[1:]
+                body_html = []
+                for item in rest:
+                    item_stripped = item.strip()
+                    list_match = _LIST_PATTERN.match(item_stripped)
+                    if list_match:
+                        marker = list_match.group(2)
+                        prefix = f"{marker} " if marker[0].isdigit() else "• "
+                        body_html.append(f"{prefix}{_inline(list_match.group(3))}")
+                    else:
+                        body_html.append(_inline(item))
+                tail = ("<br/>" + "<br/>".join(body_html)) if body_html else ""
+                blocks.append(f"<blockquote><b>{kind_label}</b>{tail}</blockquote>")
+            else:
+                blocks.append(
+                    f"<blockquote>{'<br/>'.join(_inline(item) for item in quote_lines)}"
+                    "</blockquote>"
+                )
             continue
 
         if _is_table(lines, index):
@@ -921,6 +976,12 @@ def _streaming_source(text):
                 output.append(body[index])
                 index += 1
                 continue
+            if marker in {"*", "~~", "==", "||"} and marker not in open_markers:
+                following = body[index + len(marker)] if index + len(marker) < len(body) else ""
+                if following.isspace() or not following:
+                    output.append(body[index])
+                    index += 1
+                    continue
             if marker == "++" and marker not in open_markers:
                 previous = body[index - 1] if index else ""
                 following = body[index + 2] if index + 2 < len(body) else ""

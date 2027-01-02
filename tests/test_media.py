@@ -429,6 +429,73 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             extracted = await prepare(message, "", _bot(raw), clients)
             self.assertIn("confidential material", extracted.direct)
 
+    async def test_captioned_image_reply_and_group_bare_mention_talk_to_image(self):
+        from services.model import _echoes_prompt
+        from services.rich import presentation_guidance
+
+        def handle_no_text(request):
+            if request.url.path == "/v1/ocr":
+                return httpx.Response(200, json={"pages": [{"markdown": "[No text detected]"}]})
+            return _choice("chat")
+
+        clients = self.clients(handle_no_text, "munito")
+        photo = NS(width=64, height=64, file_id="img1")
+        data = io.BytesIO()
+        Image.new("RGB", (64, 64)).save(data, "PNG")
+
+        parent = _message(
+            photo=[photo], caption="bro paid 400 bucks for this",
+            from_user=NS(id=55, full_name="Sam", username="sam", is_bot=False),
+        )
+        parent.message_id = 9
+        reply = _message(text="@tard", reply_to_message=parent,
+                         chat=NS(id=-1001, type="supergroup"))
+        reply.message_id = 10
+        update, context = self.conversation(reply, clients)
+        update.effective_chat = reply.chat
+        context.bot = _bot(data.getvalue())
+        context.bot.username = "tardbot"
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.send_answer", AsyncMock()) as send,
+              patch("handlers.chat.generate_answer", return_value="four hundred for that shit is tragic") as model):
+            await chat(update, context)
+        send.assert_awaited_once()
+        system_msg = model.await_args.args[0][0]["content"]
+        parts = model.await_args.args[0][-1]["content"]
+        self.assertIn("Group tone:", system_msg)
+        self.assertIn("silent evidence", system_msg)
+        self.assertIn("talk directly to what's in the picture", system_msg)
+        self.assertEqual(parts[1]["type"], "image_url")
+        self.assertIn("Caption on the image being replied to from Sam (@sam):\nbro paid 400 bucks for this",
+                      parts[0]["text"])
+        self.assertNotIn("[No text detected]", parts[0]["text"])
+
+        # Group image with bare @tard and failing OCR falls back conversationally, never "Transcribe".
+        def handle_fail(request):
+            if request.url.path == "/v1/ocr":
+                return httpx.Response(503, json={"error": "down"})
+            return _choice("chat")
+
+        fail_clients = self.clients(handle_fail, "munito")
+        group_img = _message(photo=[photo], caption="@tard", reply_to_message=None,
+                             chat=NS(id=-1001, type="supergroup"))
+        group_img.message_id = 11
+        update2, context2 = self.conversation(group_img, fail_clients)
+        update2.effective_chat = group_img.chat
+        context2.bot = _bot(data.getvalue())
+        context2.bot.username = "tardbot"
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("handlers.chat.send_answer", AsyncMock()) as send2,
+              patch("handlers.chat.generate_answer", return_value="wild pic") as model2):
+            await chat(update2, context2)
+        send2.assert_awaited_once()
+        self.assertNotIn("Transcribe the visible text", str(model2.await_args.args[0][-1]["content"]))
+        self.assertEqual(model2.await_args.args[0][-1]["content"][1]["type"], "image_url")
+
+        # Group tone hint is guarded against prompt echoing and absent in DMs.
+        self.assertTrue(_echoes_prompt(presentation_guidance("yo", "group")))
+        self.assertNotIn("Group tone:", presentation_guidance("yo", "private"))
+
     def test_narrator_and_tone_are_request_scoped(self):
         for text, voice, tone in (
             ("read this aloud in an old man's voice", "troy", ""),

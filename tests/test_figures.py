@@ -644,3 +644,100 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
                 ("https://film.example/og-premiere.jpg", "Red carpet premiere"),
             ],
         )
+
+    def test_picture_prefers_desktop_source_and_keeps_multiple_uncaptioned_article_images(self):
+        html = """<html><head><title>Orbital Station</title></head><body>
+        <article>
+            <p>The orbital station welcomed a new crew module this week.</p>
+            <picture>
+                <source media="(max-width: 500px)" srcset="/mobile-crop.jpg 400w">
+                <source media="(min-width: 800px)" srcset="/desktop-hero.jpg 1200w">
+                <img src="/fallback.jpg" alt="Station solar wings">
+            </picture>
+            <img src="/module-one.jpg" alt="">
+            <img src="/module-two.jpg" alt="">
+            <img src="/module-three.jpg" alt="">
+        </article></body></html>"""
+        photos = extract_page_content(html, "https://space.example/station").figures
+        names = [f.url.rsplit("/", 1)[1] for f in photos]
+        self.assertEqual(names[0], "desktop-hero.jpg")
+        self.assertNotIn("mobile-crop.jpg", names)
+        self.assertIn("module-one.jpg", names)
+        self.assertIn("module-two.jpg", names)
+        self.assertIn("module-three.jpg", names)
+
+    async def test_wikipedia_visual_request_dedupes_resize_urls_and_supports_explicit_count(self):
+        from services.figures import _candidates, _photo_dedupe_key, _requested_photo_count
+        self.assertEqual(_requested_photo_count("tell me about Mars with 3 photos"), 3)
+        self.assertEqual(_requested_photo_count("show 4 pics please"), 4)
+        self.assertEqual(_requested_photo_count("news with pictures"), 2)
+        self.assertEqual(
+            _photo_dedupe_key("https://www.cdn.example/img.jpg?w=800&q=80"),
+            _photo_dedupe_key("https://cdn.example/img.jpg?w=1200&q=85"),
+        )
+        self.assertNotEqual(
+            _photo_dedupe_key("https://cdn.example/image?id=1&w=800"),
+            _photo_dedupe_key("https://cdn.example/image?id=2&w=800"),
+        )
+        src = SearchResult(
+            "Terracotta Army", "https://en.wikipedia.org/wiki/Terracotta_Army",
+            "Sculptures depicting the armies of Qin Shi Huang.", source="wikipedia",
+            crawled=False, coverage="abstract",
+            figures=(
+                Figure("https://upload.wikimedia.org/army.jpg?w=800", "From Terracotta Army"),
+                Figure("https://upload.wikimedia.org/army.jpg?w=1200", "Excavated warriors in Pit 1"),
+                Figure("https://upload.wikimedia.org/chariot.jpg", "Bronze chariot display"),
+            ),
+        )
+        cands = list(_candidates([src]).values())
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(cands[0][1].caption, "Excavated warriors in Pit 1")
+
+        req = build_search_request("Search for Terracotta Army")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            crawler = WebCrawler(http, verify_dns=False)
+            crawler.read_photo = AsyncMock(side_effect=[jpeg("red"), jpeg("blue")])
+            lookup = WebLookup(NS(crawler=crawler), req, None)
+            lookup.outcome = SearchOutcome("ok", (src,), req.query)
+            lookup.visible_sources = {"1"}
+            messages = [{"role": "system", "content": "Respond"}, {"role": "user", "content": "q"}]
+            with patch("services.figures.classify_json", return_value=None):
+                photos = await illustrate(lookup, Decision("lookup", visual=False),
+                                          "what does the Terracotta Army look like", messages, None)
+            self.assertEqual(len(photos), 2)
+            self.assertIn("Attached for:", messages[0]["content"])
+
+    async def test_smart_placement_uses_headings_skips_lead_in_and_routes_chunks(self):
+        from services.messaging import _assign_photos_to_chunks, _illustrate_reply
+        html = (
+            "<h2>Falcon Launch</h2><p>It lifted off at dawn carrying satellites.</p>"
+            "<h2>Lunar Lander</h2><p>It entered orbit successfully overnight.</p>"
+        )
+        photos = (
+            Illustration("Spacecraft in orbit", jpeg("blue"), "jpg", title="Lunar Lander", publisher="space.example"),
+            Illustration("Liftoff pad view", jpeg("red"), "jpg", title="Falcon Launch", publisher="news.example"),
+        )
+        params = {}
+        _illustrate_reply(params, html, photos)
+        rendered = params["rich_message"]["html"]
+        self.assertLess(rendered.index("article1"), rendered.index("Lunar Lander"))
+        self.assertLess(rendered.index("Lunar Lander"), rendered.index("article0"))
+
+        lead_html = "<p>Here are the updates:</p><p>Detailed overview of the regional harbour project.</p>"
+        params = {}
+        _illustrate_reply(params, lead_html, (Illustration("Unrelated view", jpeg("green"), "jpg"),))
+        lead_rendered = params["rich_message"]["html"]
+        self.assertLess(lead_rendered.index("Detailed overview"), lead_rendered.index("<figure>"))
+
+        chunks = ["<p>Alpha semiconductor foundry update.</p>", "<p>Pacific harbour ferry terminal opens.</p>"]
+        assigned = _assign_photos_to_chunks(chunks, (
+            Illustration("Harbour ferry", jpeg("blue"), "jpg", title="Ferry terminal"),
+            Illustration("Chip wafer", jpeg("red"), "jpg", title="Semiconductor foundry"),
+        ))
+        self.assertEqual([p.title for p in assigned[0]], ["Semiconductor foundry"])
+        self.assertEqual([p.title for p in assigned[1]], ["Ferry terminal"])
+
+        # Empty caption + publisher has no leading space in figcaption.
+        params = {}
+        _illustrate_reply(params, "<p>Harbour ferry.</p>", (Illustration("", jpeg("blue"), "jpg", publisher="port.example"),))
+        self.assertIn("<figcaption><cite>port.example</cite></figcaption>", params["rich_message"]["html"])

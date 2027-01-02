@@ -436,6 +436,17 @@ class _GeneratedRichGate(HTMLParser):
         self.map_coordinates = set(map_coordinates)
         self.output = []
         self.media_stack = []
+        self._figures = []
+
+    def _emit(self, chunk):
+        if self._figures:
+            self._figures[-1]["parts"].append(chunk)
+        else:
+            self.output.append(chunk)
+
+    def _mark_figure_media(self):
+        for frame in self._figures:
+            frame["has_media"] = True
 
     def _keep_media(self, tag, attrs):
         values = dict(attrs)
@@ -446,16 +457,23 @@ class _GeneratedRichGate(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         raw = self.get_starttag_text()
+        if tag == "figure":
+            self._figures.append({"raw": raw, "has_media": False, "parts": []})
+            return
+        if tag == "figcaption" and self._figures:
+            self._emit(("figcaption_open", raw))
+            return
         if tag in self._MEDIA:
             keep = self._keep_media(tag, attrs)
             if tag != "img":
                 self.media_stack.append((tag, keep))
             if keep:
-                self.output.append(raw)
+                self._mark_figure_media()
+                self._emit(raw)
             elif tag == "img":
                 alternative = dict(attrs).get("alt")
                 if alternative:
-                    self.output.append(escape(alternative))
+                    self._emit(escape(alternative))
             return
         if tag == "tg-map":
             values = dict(attrs)
@@ -464,21 +482,23 @@ class _GeneratedRichGate(HTMLParser):
             except (KeyError, TypeError, ValueError):
                 return
             if key in self.map_coordinates:
-                self.output.append(raw if raw.rstrip().endswith("/>") else raw[:-1] + "/>")
+                self._mark_figure_media()
+                self._emit(raw if raw.rstrip().endswith("/>") else raw[:-1] + "/>")
             return
         if tag in {"tg-collage", "tg-slideshow"} and not self.media_urls:
             return
-        self.output.append(raw)
+        self._emit(raw)
 
     def handle_startendtag(self, tag, attrs):
         raw = self.get_starttag_text()
         if tag in self._MEDIA:
             if self._keep_media(tag, attrs):
-                self.output.append(raw)
+                self._mark_figure_media()
+                self._emit(raw)
             elif tag == "img":
                 alternative = dict(attrs).get("alt")
                 if alternative:
-                    self.output.append(escape(alternative))
+                    self._emit(escape(alternative))
             return
         if tag == "tg-map":
             values = dict(attrs)
@@ -487,41 +507,70 @@ class _GeneratedRichGate(HTMLParser):
             except (KeyError, TypeError, ValueError):
                 return
             if key in self.map_coordinates:
-                self.output.append(raw)
+                self._mark_figure_media()
+                self._emit(raw)
             return
-        self.output.append(raw)
+        self._emit(raw)
 
     def handle_endtag(self, tag):
+        if tag == "figure" and self._figures:
+            frame = self._figures.pop()
+            if frame["has_media"]:
+                rendered = "".join(
+                    item[1] if isinstance(item, tuple) else item
+                    for item in frame["parts"]
+                )
+                self._emit(frame["raw"] + rendered + "</figure>")
+            else:
+                # Drop empty figure/figcaption chrome when all media inside was removed.
+                readable = "".join(
+                    item for item in frame["parts"]
+                    if not isinstance(item, tuple)
+                )
+                if readable.strip():
+                    self._emit(readable)
+            return
+        if tag == "figcaption" and self._figures:
+            self._emit(("figcaption_close", "</figcaption>"))
+            return
         if tag in self._MEDIA:
             for index in range(len(self.media_stack) - 1, -1, -1):
                 media_tag, keep = self.media_stack[index]
                 if media_tag == tag:
                     del self.media_stack[index:]
                     if keep:
-                        self.output.append(f"</{tag}>")
+                        self._emit(f"</{tag}>")
                     break
             return
         if tag == "tg-map":
             return
         if tag in {"tg-collage", "tg-slideshow"} and not self.media_urls:
             return
-        self.output.append(f"</{tag}>")
+        self._emit(f"</{tag}>")
 
     def handle_data(self, data):
-        self.output.append(data)
+        self._emit(data)
 
     def handle_entityref(self, name):
-        self.output.append(f"&{name};")
+        self._emit(f"&{name};")
 
     def handle_charref(self, name):
-        self.output.append(f"&#{name};")
+        self._emit(f"&#{name};")
 
     def handle_comment(self, data):
-        self.output.append(f"<!--{data}-->")
+        self._emit(f"<!--{data}-->")
 
     def sanitize(self, text):
         self.feed(text)
         self.close()
+        while self._figures:
+            frame = self._figures.pop()
+            readable = "".join(
+                item for item in frame["parts"]
+                if not isinstance(item, tuple)
+            )
+            if readable.strip():
+                self._emit(readable)
         return "".join(self.output)
 
 
@@ -914,19 +963,69 @@ def _top_level_blocks(text):
     return blocks
 
 
+def _strip_dangling_anchors(chunks):
+    """If internal #anchor links span split chunks, keep their label text intact."""
+    cleaned = []
+    for chunk in chunks:
+        try:
+            validator = _RichHTMLValidator()
+            validator.validate(chunk)
+            cleaned.append(chunk)
+            continue
+        except (ValueError, AssertionError) as error:
+            if "unresolved anchor link" not in str(error).lower():
+                return None
+        targets = set(re.findall(r'<(?:a|tg-reference)\s+name="([A-Za-z0-9_-]{1,64})">', chunk))
+        patched = re.sub(
+            r'<a\s+href="#([A-Za-z0-9_-]{1,64})">([\s\S]*?)</a>',
+            lambda m: m.group(0) if m.group(1) in targets else m.group(2),
+            chunk,
+        )
+        if not is_valid_rich_html(patched):
+            return None
+        cleaned.append(patched)
+    return cleaned
+
+
 def _split_rich_answer(text):
     if is_valid_rich_html(text):
         return [text]
+
+    raw_blocks = _top_level_blocks(text)
+    # Keep zero-length anchor markers attached to the block they label.
+    grouped_blocks = []
+    pending_anchor = ""
+    for block in raw_blocks:
+        if re.fullmatch(r'\s*<a\s+name="[A-Za-z0-9_-]{1,64}"></a>\s*', block):
+            pending_anchor += block
+            continue
+        grouped_blocks.append(pending_anchor + block)
+        pending_anchor = ""
+    if pending_anchor:
+        if grouped_blocks:
+            grouped_blocks[-1] += pending_anchor
+        else:
+            grouped_blocks.append(pending_anchor)
 
     chunks = []
     current = ""
     current_chars = 0
     current_blocks = 0
-    for block in _top_level_blocks(text):
+    cross_chunk_anchors = False
+    for block in grouped_blocks:
         try:
             validated = _rich_validator(block)
-        except (ValueError, AssertionError):
-            return None
+        except (ValueError, AssertionError) as error:
+            if "unresolved anchor link" not in str(error).lower():
+                return None
+            cross_chunk_anchors = True
+            # Measure without cross-chunk anchor resolution; validate chunks below.
+            validated = _RichHTMLValidator()
+            patched = re.sub(r'<a\s+href="#[A-Za-z0-9_-]{1,64}">([\s\S]*?)</a>', r"\1", block)
+            try:
+                validated.validate(patched)
+            except (ValueError, AssertionError):
+                return None
         block_chars = validated.character_count
         block_count = validated.block_count
         if current and (
@@ -943,15 +1042,23 @@ def _split_rich_answer(text):
         current_blocks += block_count
     if current:
         chunks.append(current)
-    return chunks or None
+    if not chunks:
+        return None
+    if cross_chunk_anchors:
+        return _strip_dangling_anchors(chunks)
+    return chunks
 
 
 def _split_large_block(block):
-    """Keep long paragraphs and code rich without slicing a tag or entity."""
+    """Keep long paragraphs, blockquotes and code rich without slicing a tag or entity."""
     if len(block) <= MAX_RICH_MESSAGE_LENGTH:
         return []
-    match = re.fullmatch(r'(<p>|<pre>(?:<code(?: class="language-[\w+-]+")?>)?)([^<]+)(</p>|(?:</code>)?</pre>)',
-                         block)
+    match = re.fullmatch(
+        r'(<p>|<blockquote(?: expandable)?>|<pre>(?:<code(?: class="language-[\w+-]+")?>)?)'
+        r'([^<]+)'
+        r'(</p>|</blockquote>|(?:</code>)?</pre>)',
+        block,
+    )
     if not match:
         return []
     opening, body, closing = match.groups()
@@ -1350,34 +1457,124 @@ def format_search_progress(event):
     return ""
 
 
+_SLOT_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "these", "those",
+    "have", "has", "had", "was", "were", "are", "not", "but", "you", "your",
+    "about", "into", "over", "after", "under", "more", "some", "any", "what",
+    "when", "where", "which", "who", "how", "why", "can", "could", "would",
+    "should", "will", "just", "like", "also", "very", "here", "there", "its",
+    "their", "them", "they", "our", "out", "new", "one", "two", "all", "been",
+    "being", "said", "says", "now", "only", "most", "both", "such", "other",
+})
+
+
+def _slot_tokens(value):
+    cleaned = re.sub(r"^from\s+", "", (value or "").strip(), flags=re.I)
+    return [w for w in re.findall(r"[a-z0-9]{2,}", cleaned.casefold())
+            if w not in _SLOT_STOPWORDS and not w.isdigit() and (len(w) >= 3 or re.search(r"[a-z]\d|\d[a-z]", w))]
+
+
+def _slot_bigrams(tokens):
+    return set(zip(tokens, tokens[1:])) if len(tokens) >= 2 else set()
+
+
+def _slot_score(photo_tokens, photo_bigrams, slot_entry, idf):
+    primary, heading, bigrams, _ = slot_entry
+    shared_primary = photo_tokens & primary
+    shared_heading = (photo_tokens & heading) - shared_primary
+    score = sum(idf.get(tok, 1.0) for tok in shared_primary)
+    score += sum(idf.get(tok, 1.0) * 0.5 for tok in shared_heading)
+    score += len(photo_bigrams & bigrams) * 1.5
+    return score
+
+
+def _figure_caption_html(photo):
+    caption = (photo.caption or "").strip()
+    publisher = (photo.publisher or "").strip()
+    if not caption and not publisher:
+        return ""
+    parts = []
+    if caption:
+        parts.append(escape(caption))
+    if publisher:
+        parts.append(f"<cite>{escape(publisher)}</cite>")
+    return f"<figcaption>{' '.join(parts)}</figcaption>"
+
+
 def _illustrate_reply(parameters, text, photos):
     """Place trusted uploads beside a matching story, outside lists and paragraphs."""
     blocks = _top_level_blocks(text) if text else [""]
     if not blocks:
         return
-    def keywords(value):
-        return set(re.findall(r"\w{3,}", value.casefold()))
 
     slots = {}
+    current_heading = []
     for i, block in enumerate(blocks):
+        if re.match(r"^<h[1-6]\b", block, re.I):
+            current_heading = _slot_tokens(plain_text(block))
+            continue
         if block.startswith("<ul>") and not re.search(r"<(?:ul|ol)\b", block[4:]):
-            for item in re.finditer(r"<li>.*?</li>", block, re.S):
-                slots[i, item.end()] = keywords(plain_text(item.group()))
-        elif block.startswith(("<p>", "<ul>", "<ol>", "<table>")):
-            slots[i, len(block)] = keywords(plain_text(block))
+            items = list(re.finditer(r"<li>.*?</li>", block, re.S))
+            for item in items:
+                toks = _slot_tokens(plain_text(item.group()))
+                slots[i, item.end()] = (set(toks), set(current_heading), _slot_bigrams(toks), False)
+        elif block.startswith(("<p>", "<ul>", "<ol>", "<table>", "<blockquote>")):
+            readable = plain_text(block)
+            toks = _slot_tokens(readable)
+            is_lead_in = (
+                block.startswith("<p>")
+                and readable.rstrip().endswith(":")
+                and len(readable) <= 140
+                and i + 1 < len(blocks)
+            )
+            slots[i, len(block)] = (set(toks), set(current_heading), _slot_bigrams(toks), is_lead_in)
     if not slots:
-        slots[len(blocks) - 1, len(blocks[-1])] = set()
+        slots[len(blocks) - 1, len(blocks[-1])] = (set(), set(), set(), False)
+
+    # Weight rare/distinctive tokens higher than words repeated across every slot.
+    doc_freq = {}
+    num_slots = len(slots)
+    for primary, heading, _, _ in slots.values():
+        for tok in primary | heading:
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+    idf = {tok: 1.0 + math.log((num_slots + 1.0) / (freq + 1.0)) for tok, freq in doc_freq.items()}
+
+    ordered_slots = list(slots)
+    non_lead_slots = [s for s in ordered_slots if not slots[s][3]]
+    fallback_slots = non_lead_slots or ordered_slots
+
     placements = {}
     media = []
     files = {}
-    for index, photo in enumerate(photos[:2]):
+    for index, photo in enumerate(photos[:4]):
         key = f"article{index}"
-        words = keywords(photo.caption + " " + photo.title)
-        target = max(slots, key=lambda slot: (len(words & slots[slot]), slot not in placements))
-        credit = f" <cite>{escape(photo.publisher)}</cite>" if photo.publisher else ""
+        caption_toks = _slot_tokens(photo.caption)
+        title_toks = _slot_tokens(photo.title)
+        photo_tokens = set(caption_toks) | set(title_toks)
+        photo_bigrams = _slot_bigrams(caption_toks) | _slot_bigrams(title_toks)
+
+        scored = [
+            (_slot_score(photo_tokens, photo_bigrams, slots[slot], idf), slot)
+            for slot in ordered_slots
+        ]
+        best_score = max((s for s, _ in scored), default=0.0)
+        if best_score > 0.0:
+            target = max(
+                ordered_slots,
+                key=lambda slot: (
+                    _slot_score(photo_tokens, photo_bigrams, slots[slot], idf),
+                    not slots[slot][3],
+                    slot not in placements,
+                ),
+            )
+        else:
+            # Avoid splitting a short colon lead-in from its list/table when there is no match.
+            unused = [s for s in fallback_slots if s not in placements]
+            target = unused[-1] if (unused and len(photos) == 1) else (unused[0] if unused else fallback_slots[-1])
+
         placements.setdefault(target, []).append(
             f'<figure><img src="tg://photo?id={key}"/>'
-            f'<figcaption>{escape(photo.caption)}{credit}</figcaption></figure>')
+            f'{_figure_caption_html(photo)}</figure>')
         media.append({"id": key, "media": {"type": "photo", "media": f"attach://{key}"}})
         files[key] = InputFile(photo.data, filename=f"{key}.{photo.extension}")
     for (i, pos), figures in sorted(placements.items(), reverse=True):
@@ -1396,6 +1593,34 @@ def _illustrate_reply(parameters, text, photos):
         return
     parameters["rich_message"] = {**rich_message_payload(illustrated), "media": media}
     parameters.update(files)
+
+
+def _assign_photos_to_chunks(chunks, photos):
+    """Route each photo to the best-matching chunk when a reply splits into several messages."""
+    if not photos or len(chunks) <= 1:
+        return {0: tuple(photos)} if photos else {}
+    chunk_entries = []
+    doc_freq = {}
+    for chunk in chunks:
+        toks = _slot_tokens(plain_text(chunk))
+        tset = set(toks)
+        chunk_entries.append((tset, set(), _slot_bigrams(toks), False))
+        for tok in tset:
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+    num_chunks = len(chunks)
+    idf = {tok: 1.0 + math.log((num_chunks + 1.0) / (freq + 1.0)) for tok, freq in doc_freq.items()}
+    assigned = {}
+    for photo in photos[:4]:
+        caption_toks = _slot_tokens(photo.caption)
+        title_toks = _slot_tokens(photo.title)
+        ptoks = set(caption_toks) | set(title_toks)
+        pbigrams = _slot_bigrams(caption_toks) | _slot_bigrams(title_toks)
+        best_idx = max(
+            range(num_chunks),
+            key=lambda idx: (_slot_score(ptoks, pbigrams, chunk_entries[idx], idf), idx == 0),
+        )
+        assigned.setdefault(best_idx, []).append(photo)
+    return {idx: tuple(items) for idx, items in assigned.items()}
 
 
 def _reply_parameters(message, reply_to_original):
@@ -1421,7 +1646,8 @@ async def reply_photos(message, bot, photos):
             # Only a definitive rejection permits another upload. A timeout is ambiguous.
             logger.warning("Telegram rejected rich photos. Trying native photo delivery.")
     def caption(photo):
-        return "\n".join(filter(None, (photo.caption, photo.publisher)))
+        text = "\n".join(filter(None, (photo.caption, photo.publisher)))
+        return text if len(text) <= 1024 else text[:1021].rstrip() + "..."
 
     if len(photos) == 1:
         photo = photos[0]
@@ -1431,7 +1657,7 @@ async def reply_photos(message, bot, photos):
     else:
         # Let PTB allocate a distinct multipart attachment name for each album item.
         uploads = [InputMediaPhoto(media=photo.data, filename=f"article{i}.{photo.extension}",
-                                   caption=caption(photo)) for i, photo in enumerate(photos[:2])]
+                                   caption=caption(photo)) for i, photo in enumerate(photos[:4])]
         await message.reply_media_group(media=uploads, do_quote=True, write_timeout=30, read_timeout=20)
 
 
@@ -1514,15 +1740,17 @@ async def send_answer(
         )
     if len(chunks) > 1:
         logger.info("Rich answer split into %s Telegram messages.", len(chunks))
+    chunk_photos = _assign_photos_to_chunks(chunks, photos)
     delivered = []
     for index, chunk in enumerate(chunks):
+        assigned = chunk_photos.get(index)
         ids = await reply_answer(
             message,
             chunk,
             bot,
             reply_to_original=reply_to_original and index == 0,
             native_mentions=native_mentions,
-            **({"photos": photos} if photos and index == 0 else {}),
+            **({"photos": assigned} if assigned else {}),
         )
         delivered.extend(ids)
     return delivered

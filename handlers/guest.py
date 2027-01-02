@@ -598,8 +598,10 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await edit_stream.set_status(format_search_progress(event))
 
     try:
+        guest_group = getattr(getattr(update, "effective_chat", None), "type", None) in {"group", "supergroup"}
         decision, prepared = await route_turn(
-            guest, intent_text, context.bot, context.application.bot_data.get("model_client"), guest=True, images=media,
+            guest, intent_text, context.bot, context.application.bot_data.get("model_client"),
+            guest=True, group=guest_group, images=media,
             songs=context.application.bot_data.get("songs"),
             crawler=getattr(search_client, "crawler", None),
         )

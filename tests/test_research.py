@@ -1028,6 +1028,75 @@ class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>Price: $5.42</b>", recovered)
         self.assertTrue(is_valid_rich_html(recovered))
 
+    def test_rich_formatting_urls_escapes_callouts_loose_lists_and_orphan_figures(self):
+        from services.formatting import format_answer
+        from services.messaging import (
+            MAX_RICH_MESSAGE_LENGTH,
+            _split_large_block,
+            _split_rich_answer,
+            is_valid_rich_html,
+            sanitize_generated_rich_html,
+        )
+
+        # Bare URLs keep underscores, tildes and symbols untouched; Wikipedia parens stay intact.
+        wiki = format_answer(
+            "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) "
+            "and https://example.org/_raw_path/~user."
+        )
+        self.assertIn('href="https://en.wikipedia.org/wiki/Python_(programming_language)"', wiki)
+        self.assertIn("https://example.org/_raw_path/~user.", wiki)
+        self.assertNotIn("<i>raw</i>", wiki)
+        self.assertTrue(is_valid_rich_html(wiki))
+
+        # Backslash escapes render literally; currency ranges never turn into <tg-math>.
+        escaped = format_answer(r"\*not italic\* and \$500-\$800, A, — B")
+        self.assertNotIn("<i>", escaped)
+        self.assertNotIn("<tg-math>", escaped)
+        self.assertNotIn(",,", escaped)
+        self.assertTrue(is_valid_rich_html(escaped))
+
+        # Loose list items separated by a blank line stay in one <ul>.
+        loose = format_answer("- First item\n\n- Second item\n\n- Third item")
+        self.assertEqual(loose.count("<ul>"), 1)
+        self.assertEqual(loose.count("<li>"), 3)
+        self.assertTrue(is_valid_rich_html(loose))
+
+        # GitHub-style blockquote callout renders like native :::note.
+        callout = format_answer("> [!WARNING]\n> Backup first\n> - Verify checksum")
+        self.assertIn("<blockquote><b>Warning</b><br/>Backup first<br/>• Verify checksum</blockquote>", callout)
+        self.assertTrue(is_valid_rich_html(callout))
+
+        # Orphaned <figure>/<figcaption> wrapper is removed when unapproved media is stripped.
+        cleaned_fig = sanitize_generated_rich_html(
+            '<figure><img src="https://evil.example/x.jpg"/><figcaption>Fake caption</figcaption></figure>'
+        )
+        self.assertNotIn("<figure", cleaned_fig)
+        self.assertNotIn("<figcaption", cleaned_fig)
+        self.assertEqual(cleaned_fig, "Fake caption")
+
+        # Streaming guards skip stray operators like `2 * 3` and `a || b`.
+        self.assertNotIn("<i>", format_answer("2 * 3", streaming=True))
+        self.assertNotIn("<tg-spoiler>", format_answer("a || b", streaming=True))
+        self.assertEqual(format_answer(":::details Title", streaming=True), "")
+
+        # Large blockquote splits cleanly without losing rich formatting.
+        long_quote = "<blockquote>" + ("word " * 8000) + "</blockquote>"
+        self.assertGreater(len(long_quote), MAX_RICH_MESSAGE_LENGTH)
+        pieces = _split_large_block(long_quote)
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(p.startswith("<blockquote>") and is_valid_rich_html(p) for p in pieces))
+
+        # Cross-chunk footnote links degrade only the dangling anchor instead of flattening rich HTML.
+        long_doc = (
+            '<p>Intro<a href="#footnote-s1">[1]</a> ' + ("a" * 32000) + "</p>"
+            '<a name="footnote-s1"></a><p><b>[1]</b> Source details ' + ("b" * 2000) + "</p>"
+        )
+        split_chunks = _split_rich_answer(long_doc)
+        self.assertIsNotNone(split_chunks)
+        self.assertEqual(len(split_chunks), 2)
+        self.assertTrue(all(is_valid_rich_html(c) for c in split_chunks))
+        self.assertIn("Intro[1]", split_chunks[0])
+
     def test_casual_slang_vocatives_do_not_hijack_news_roundup(self):
         from services.crawler import condense_search_query
         for text, expected_section in (

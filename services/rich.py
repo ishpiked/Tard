@@ -208,6 +208,9 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
     """Supplement the shared format rules with just the relevant layout hints."""
     room = {"private": "private chat", "guest": "guest chat"}.get(chat_type, "group chat")
     guide = f"Telegram rich ({room}, 32k chars/500 blocks/16 depth). "
+    if chat_type in {"group", "supergroup"}:
+        guide += ("Group tone: lean extra casual, punchy and unfiltered like a regular in the chat; "
+                  "swear naturally when it lands in banter or roasts, and drop the bit for serious topics or direct help. ")
     if chat_type == "guest":
         guide += ("Fit one reply in text. Guest replies cannot upload photos. "
                   "Only this update is available. A bare mention on a reply "

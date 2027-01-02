@@ -1441,6 +1441,7 @@ class _StructuredHTMLParser(HTMLParser):
         self._figure = None
         self._caption_parts = []
         self._picture = None
+        self._picture_candidates = None
         self._caption = False
         self._preload_image = ""
 
@@ -1461,16 +1462,19 @@ class _StructuredHTMLParser(HTMLParser):
         if not self._seen_main:
             candidates.extend((src, caption) for bucket, src, caption in self._photos
                               if bucket == "other" and caption)
-        # A lead photo inside the article can lack both alt text and a caption.
-        # Label it by its source, never by a guessed description of the scene.
-        lead = ""
+        # Uncaptioned editorial images inside the article can lack alt text and a caption.
+        # Label them by their source, never by a guessed description of the scene.
         allowed_buckets = ("main", "header_fig", "header_img") if self._seen_main else ("main", "header_fig", "header_img", "other")
+        uncaptioned_added = 0
         for target_bucket in allowed_buckets:
-            lead = next((src for bucket, src, caption in self._photos
-                         if bucket == target_bucket and not caption), "")
-            if lead:
+            for bucket, src, caption in self._photos:
+                if bucket == target_bucket and not caption:
+                    candidates.append((src, ""))
+                    uncaptioned_added += 1
+                    if uncaptioned_added >= 3:
+                        break
+            if uncaptioned_added >= 3:
                 break
-        candidates.append((lead, ""))
         if self._preload_image:
             candidates.append((self._preload_image, ""))
         for src, caption in candidates:
@@ -1670,10 +1674,17 @@ class _StructuredHTMLParser(HTMLParser):
 
         if tag == "picture":
             self._picture = ""
-        elif tag == "source" and self._picture == "":
+            self._picture_candidates = []
+        elif tag == "source" and self._picture_candidates is not None:
             stype = (attrs_dict.get("type") or "").partition(";")[0].strip().lower()
             if stype in {"", "image/webp", "image/jpeg", "image/jpg", "image/png"}:
-                self._picture = _responsive_image(attrs_dict)
+                candidate = _responsive_image(attrs_dict)
+                if candidate:
+                    media = (attrs_dict.get("media") or "").lower()
+                    # Prefer desktop/unconstrained sources over narrow mobile crops.
+                    narrow = 1 if re.search(r"max-width\s*:\s*(?:[1-5]?\d{2}|6[0-3]\d)px", media) else 0
+                    self._picture_candidates.append((narrow, len(self._picture_candidates), candidate))
+                    self._picture = min(self._picture_candidates)[2]
         elif tag == "figure":
             self._flush_figure()
             self._figure = []
@@ -1831,6 +1842,7 @@ class _StructuredHTMLParser(HTMLParser):
                 if was_soft:
                     if tag == "picture":
                         self._picture = None
+                        self._picture_candidates = None
                     elif tag == "figcaption":
                         self._caption = False
                     elif tag == "figure":
@@ -1853,6 +1865,7 @@ class _StructuredHTMLParser(HTMLParser):
 
         if tag == "picture":
             self._picture = None
+            self._picture_candidates = None
         if tag == "figcaption":
             self._caption = False
         if tag == "figure" and self._figure is not None:

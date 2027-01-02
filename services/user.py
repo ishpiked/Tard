@@ -5,6 +5,7 @@ from datetime import datetime
 from config.settings import SYSTEM_PROMPT
 from services.budget import remaining_input_chars
 from services.conversation import latest_request_text, message_text, reply_context, scope_key, selected_quote
+from services.images import image_file
 from services.intent import conversation_cue
 from services.group_memory import participant_ref, recent_discussion
 from services.profile import relevant_bio
@@ -154,7 +155,11 @@ async def user_message(update, context, text, include_reply=True, *, include_dis
         label = reply.get("parent_author") or "another participant"
         parent = reply.get("parent_message")
         if parent:
-            parts.append(f"Message being replied to from {label}:\n{parent}")
+            reply_target = getattr(current_message, "reply_to_message", None) or getattr(current_message, "external_reply", None)
+            if reply_target is not None and image_file(reply_target) is not None:
+                parts.append(f"Caption on the image being replied to from {label}:\n{parent}")
+            else:
+                parts.append(f"Message being replied to from {label}:\n{parent}")
         elif reply.get("unreadable_rich_parent"):
             parts.append(f"Message being replied to from {label} contains rich content with no readable text.")
         parts.append(f"Latest message from {display_name}:\n{request}")
