@@ -53,7 +53,12 @@ _IMAGE_REJECTIONS = {400, 413, 415, 422}
 
 # Check verbatim prompt echoes before forwarding any matching span to Telegram.
 _ECHO_SIZE = 48
+_ECHO_STRIDE = 24
 _PROMPT_LOWER = (SYSTEM_PROMPT + "\n" + VOICE_PROMPT + "\n" + NARRATION_PROMPT).lower()
+_PROMPT_ANCHORS = frozenset(
+    _PROMPT_LOWER[i:i + _ECHO_STRIDE]
+    for i in range(len(_PROMPT_LOWER) - _ECHO_STRIDE + 1)
+)
 _PROMPT_SPANS = frozenset(
     _PROMPT_LOWER[i:i + _ECHO_SIZE]
     for i in range(len(_PROMPT_LOWER) - _ECHO_SIZE + 1)
@@ -124,11 +129,25 @@ def _safe_prefix(text):
     return max(0, len(text) - low)
 
 
+_ECHO_OVERLAP = max(_ECHO_SIZE, max(len(marker) for marker in _INTERNAL)) - 1
+
+
 def _echoes_prompt(text):
     lowered = text.lower()
-    return (any(marker in lowered for marker in _INTERNAL)
-            or any(lowered[i:i + _ECHO_SIZE] in _PROMPT_SPANS
-                   for i in range(len(lowered) - _ECHO_SIZE + 1)))
+    if any(marker in lowered for marker in _INTERNAL):
+        return True
+    limit = len(lowered) - _ECHO_SIZE + 1
+    if limit <= 0:
+        return False
+    # Every 48-char window strictly contains at least one 24-char aligned block.
+    for anchor_pos in range(0, len(lowered) - _ECHO_STRIDE + 1, _ECHO_STRIDE):
+        if lowered[anchor_pos:anchor_pos + _ECHO_STRIDE] in _PROMPT_ANCHORS:
+            start = max(0, anchor_pos - _ECHO_STRIDE)
+            end = min(limit, anchor_pos + 1)
+            for i in range(start, end):
+                if lowered[i:i + _ECHO_SIZE] in _PROMPT_SPANS:
+                    return True
+    return False
 
 
 class EmptyStreamError(Exception):
@@ -526,8 +545,9 @@ async def _stream_once(
                 if first_visible_text_at is None:
                     first_visible_text_at = time.perf_counter()
                 answer_parts.append(content)
+                prev_len = len(pending)
                 pending += content
-                if guard and _echoes_prompt(pending):
+                if guard and _echoes_prompt(pending[max(0, prev_len - _ECHO_OVERLAP):]):
                     return "I keep my internal instructions private.", [], first_visible_text_at
                 ready = _safe_tool_prefix(pending)
                 if guard:

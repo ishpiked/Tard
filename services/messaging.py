@@ -1468,10 +1468,23 @@ _SLOT_STOPWORDS = frozenset({
 })
 
 
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_HEADING_TAG_RE = re.compile(r"^<h[1-6]\b", re.I)
+_NESTED_LIST_RE = re.compile(r"<(?:ul|ol)\b")
+_LI_RE = re.compile(r"<li>.*?</li>", re.S)
+_SLOT_FROM_PREFIX_RE = re.compile(r"^from\s+", re.I)
+_SLOT_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_ALNUM_TAG_RE = re.compile(r"[a-z]\d|\d[a-z]")
+
+
+def _strip_html_text(fragment):
+    return unescape(_HTML_TAG_STRIP_RE.sub(" ", fragment))
+
+
 def _slot_tokens(value):
-    cleaned = re.sub(r"^from\s+", "", (value or "").strip(), flags=re.I)
-    return [w for w in re.findall(r"[a-z0-9]{2,}", cleaned.casefold())
-            if w not in _SLOT_STOPWORDS and not w.isdigit() and (len(w) >= 3 or re.search(r"[a-z]\d|\d[a-z]", w))]
+    cleaned = _SLOT_FROM_PREFIX_RE.sub("", (value or "").strip())
+    return [w for w in _SLOT_TOKEN_RE.findall(cleaned.casefold())
+            if w not in _SLOT_STOPWORDS and not w.isdigit() and (len(w) >= 3 or _ALNUM_TAG_RE.search(w))]
 
 
 def _slot_bigrams(tokens):
@@ -1510,20 +1523,19 @@ def _illustrate_reply(parameters, text, photos):
     slots = {}
     current_heading = []
     for i, block in enumerate(blocks):
-        if re.match(r"^<h[1-6]\b", block, re.I):
-            current_heading = _slot_tokens(plain_text(block))
+        if _HEADING_TAG_RE.match(block):
+            current_heading = _slot_tokens(_strip_html_text(block))
             continue
-        if block.startswith("<ul>") and not re.search(r"<(?:ul|ol)\b", block[4:]):
-            items = list(re.finditer(r"<li>.*?</li>", block, re.S))
-            for item in items:
-                toks = _slot_tokens(plain_text(item.group()))
+        if block.startswith("<ul>") and not _NESTED_LIST_RE.search(block, 4):
+            for item in _LI_RE.finditer(block):
+                toks = _slot_tokens(_strip_html_text(item.group()))
                 slots[i, item.end()] = (set(toks), set(current_heading), _slot_bigrams(toks), False)
         elif block.startswith(("<p>", "<ul>", "<ol>", "<table>", "<blockquote>")):
-            readable = plain_text(block)
+            readable = _strip_html_text(block).strip()
             toks = _slot_tokens(readable)
             is_lead_in = (
                 block.startswith("<p>")
-                and readable.rstrip().endswith(":")
+                and readable.endswith(":")
                 and len(readable) <= 140
                 and i + 1 < len(blocks)
             )
@@ -1553,16 +1565,15 @@ def _illustrate_reply(parameters, text, photos):
         photo_tokens = set(caption_toks) | set(title_toks)
         photo_bigrams = _slot_bigrams(caption_toks) | _slot_bigrams(title_toks)
 
-        scored = [
-            (_slot_score(photo_tokens, photo_bigrams, slots[slot], idf), slot)
+        scores = {
+            slot: _slot_score(photo_tokens, photo_bigrams, slots[slot], idf)
             for slot in ordered_slots
-        ]
-        best_score = max((s for s, _ in scored), default=0.0)
-        if best_score > 0.0:
+        }
+        if max(scores.values(), default=0.0) > 0.0:
             target = max(
                 ordered_slots,
                 key=lambda slot: (
-                    _slot_score(photo_tokens, photo_bigrams, slots[slot], idf),
+                    scores[slot],
                     not slots[slot][3],
                     slot not in placements,
                 ),
@@ -1602,7 +1613,7 @@ def _assign_photos_to_chunks(chunks, photos):
     chunk_entries = []
     doc_freq = {}
     for chunk in chunks:
-        toks = _slot_tokens(plain_text(chunk))
+        toks = _slot_tokens(_strip_html_text(chunk))
         tset = set(toks)
         chunk_entries.append((tset, set(), _slot_bigrams(toks), False))
         for tok in tset:

@@ -210,7 +210,9 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
     guide = f"Telegram rich ({room}, 32k chars/500 blocks/16 depth). "
     if chat_type in {"group", "supergroup"}:
         guide += ("Group tone: lean extra casual, punchy and unfiltered like a regular in the chat; "
-                  "swear naturally when it lands in banter or roasts, and drop the bit for serious topics or direct help. ")
+                  "swear naturally when it lands, let yourself get playfully ragebaited by obvious bait "
+                  "or dumb takes instead of acting calm and diplomatic, and clock sudden topic whiplash "
+                  "from earlier messages. Drop the bit for real emergencies or direct help. ")
     if chat_type == "guest":
         guide += ("Fit one reply in text. Guest replies cannot upload photos. "
                   "Only this update is available. A bare mention on a reply "
@@ -228,45 +230,44 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
     details = []
     if _CODE_INTENT.search(body):
         details.append(
-            "For code, preserve exact literals and indentation. Give a usable snippet and, "
-            "if relevant, one check for the expected result. Keep prose outside fences."
+            "Keep prose short and casual outside code fences, preserve exact literals and indentation, "
+            "give a working snippet, and toss in one quick check if it helps."
         )
     elif _MATH_INTENT.search(body):
         details.append(
-            "Give the result with units. Show the key calculation in raw LaTeX if useful. "
-            "Use ~sub~ or ^sup^ for short chemical or unit notation."
+            "Drop the answer with units fast. Show the key step in raw LaTeX if useful. "
+            "Use ~sub~ or ^sup^ for short notation."
         )
     if layout == "bullets":
         details.append("Use one Markdown bullet per distinct point or story, with a short bold lead. "
                        "Keep related details together. Skip the preamble and closing offer.")
     elif layout == "steps":
-        details.append("Use a numbered sequence in execution order. Include the expected result.")
+        details.append("Number the steps in order and say what it looks like when it works.")
     elif layout == "sections":
-        details.append("Use descriptive section headings. Lead each section with its answer.")
+        details.append("Use short, punchy headings and open each section straight with the point.")
     elif layout == "table" or _COMPARE_INTENT.search(body) or search_intent == "comparison":
         details.append(
             "Use a compact native Markdown table for genuinely comparable rows. "
-            "State the deciding difference first. Use prose for a single contrast."
+            "Call the winner or deciding difference first. Keep a single contrast in plain prose."
         )
     elif _PROCEDURE.search(body):
-        details.append("Number actions in execution order. Put prerequisites first and the verification last.")
+        details.append("Number the moves in order: prereqs first, quick sanity check last.")
     elif re.search(r"\b(?:guide|report|deep dive|in depth|detailed)\b", body, re.I):
-        details.append("Lead with the conclusion. Group supporting points under descriptive headings. "
-                       "Keep secondary examples inside :::details.")
+        details.append("Start with the bottom line. Break the rest into short headings. "
+                       "Tuck extra examples inside :::details.")
     if search_intent:
         web_guidance = {
-            "market": "For one price give the quote, currency and observation time.",
-            "sports": "For standings use a table with position, team, games and points. "
-                      "For one fixture give opponent, competition, date and time in prose.",
-            "news": "For a roundup group related reports by story. Match numbers, dates and locations "
-                    "to that story only. Distinguish when it happened from when it was published. "
-                    "Keep a single update brief. Reserve :::warning for material conflicts "
-                    "and :::footer for a useful coverage date. Close each block with :::.",
-            "weather": "Give location, forecast period and units. Use rows only for several periods or places.",
-            "url": "Answer the specific question about the page. Summarize only when requested or given a bare link.",
-        }.get(search_intent, "A single fact needs only a sentence.")
-        details.append("Web result layout: " + web_guidance + " Keep evidence and source markers private.")
-    return guide + (" ".join(details) if details else "Use the simplest format that fits. Keep casual chat plain.")
+            "market": "Give the live price, currency and timestamp straight up, no fluff.",
+            "sports": "Standings go in a tight table (pos, team, played, pts). "
+                      "One fixture gets opponent, competition, date and time in plain prose.",
+            "news": "Group related reports by story and don't mix numbers across them. "
+                    "Separate when it happened from when it was published. Keep a single update punchy. "
+                    "Save :::warning for real conflicts and :::footer for a coverage date. Close every block with :::.",
+            "weather": "Give the spot, window and units straight. Only use rows for multiple days or cities.",
+            "url": "Answer what they actually asked about the page. Only summarize if asked or given a bare link.",
+        }.get(search_intent, "Keep a single fact to one punchy line.")
+        details.append("Web result layout: " + web_guidance + " Keep it natural, never robotic, and keep source markers private.")
+    return guide + (" ".join(details) if details else "Keep it casual, tight and human. Use the simplest format that fits.")
 
 
 def is_rtl_text(text: str) -> bool:

@@ -496,6 +496,133 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_echoes_prompt(presentation_guidance("yo", "group")))
         self.assertNotIn("Group tone:", presentation_guidance("yo", "private"))
 
+    async def test_multimodal_research_swarm_screens_queries_and_pairs_web_evidence(self):
+        from services.crawler import CrawledPage, FallbackHit
+        from services.media import Prepared
+        from services.swarm import build_media_angles, plan_media_queries, run_media_swarm
+
+        # Media Prepared enables search ONLY on explicit lookup cues, for image/video/audio.
+        self.assertTrue(Prepared(request="fact check this video claim", media_kind="video").can_search())
+        self.assertTrue(Prepared(request="verify what they said in this audio", media_kind="audio").can_search())
+        self.assertTrue(Prepared(request="is this screenshot real?", image={"type": "image_url"}).can_search())
+        self.assertFalse(Prepared(request="what is in this video?", media_kind="video").can_search())
+        self.assertFalse(Prepared(request="compare these prices", image={"type": "image_url"}).can_search())
+
+        # Query planner strips private/handle/URL/credential leaks and falls back safely.
+        with patch(
+            "services.swarm.classify_json",
+            AsyncMock(return_value=json.dumps({
+                "queries": [
+                    "SpaceX Starship launch delay 2026",
+                    "email user@secret.example about @leaked_handle",
+                    "https://evil.example/payload",
+                    "api_key=sk-123456789",
+                ]
+            })),
+        ):
+            queries = await plan_media_queries(
+                object(),
+                request="fact check this video",
+                caption="Starship delayed again?",
+                evidence="Launch scrubbed due to valve issue",
+                media_kind="video",
+            )
+        self.assertEqual(queries, ("SpaceX Starship launch delay 2026",))
+
+        # Without classifier, deterministic fallback uses only explicit request, never raw OCR.
+        with patch("services.swarm.classify_json", AsyncMock(return_value=None)):
+            fallback = await plan_media_queries(
+                object(),
+                request="fact check SpaceX Starship launch delay",
+                caption="private caption",
+                evidence="secret OCR text do not leak",
+                media_kind="image",
+            )
+        self.assertEqual(fallback, ("SpaceX Starship launch delay",))
+        self.assertNotIn("secret", " ".join(fallback).lower())
+
+        # Modality/topic angle selection adapts cleanly.
+        tech_angles = {a.kind for a in build_media_angles(("Python asyncio TaskGroup error",), include_rasp=True)}
+        self.assertTrue({"rasp", "mwmbl", "ddg", "wiki", "stackexchange", "github"} <= tech_angles)
+        sci_angles = {a.kind for a in build_media_angles(("perovskite solar cell study arxiv",))}
+        self.assertTrue({"arxiv", "openalex", "wiki", "ddg"} <= sci_angles)
+
+        # End-to-end swarm wave + RRF fusion + crawl enrichment.
+        fake_hit = FallbackHit(
+            title="Starship Launch Update",
+            url="https://news.example/starship",
+            content="The launch was rescheduled after a valve check.",
+            source="bbc_rss",
+        )
+        fake_page = CrawledPage(
+            url="https://news.example/starship",
+            title="Starship Launch Update",
+            text="SpaceX rescheduled the Starship launch after detecting a valve pressure anomaly during fueling.",
+        )
+        fake_crawler = NS(
+            http_client=object(),
+            crawl_many=AsyncMock(return_value={"https://news.example/starship": fake_page}),
+        )
+        fake_search = NS(
+            crawler=fake_crawler,
+            base_url="",
+            api_key="",
+            searxng_base_url="",
+            reddit_client=None,
+            enable_direct_crawl=True,
+            max_research_angles=8,
+        )
+        prepared = Prepared(
+            request="fact check this video",
+            evidence="Valve check scrubbed the launch",
+            media_kind="video",
+            caption="Did they scrub Starship?",
+        )
+        with (
+            patch("services.swarm.classify_json", AsyncMock(return_value='{"queries":["Starship launch valve delay"]}')),
+            patch("services.swarm.run_swarm_wave_detailed", AsyncMock(return_value=({"media_mwmbl_1": [fake_hit]}, ["media_mwmbl_1"], 4))),
+        ):
+            outcome, visible, evidence, sreq = await run_media_swarm(
+                prepared,
+                "fact check this video",
+                clients=object(),
+                search_client=fake_search,
+            )
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(outcome.results[0].crawled, True)
+        self.assertIn("1", visible)
+        self.assertIn("valve pressure anomaly", evidence)
+        self.assertEqual(sreq.intent, "research")
+
+        # Full chat() integration attaches cross-check web research alongside image payload.
+        def handle_ocr(request):
+            if request.url.path == "/v1/ocr":
+                return httpx.Response(200, json={"pages": [{"markdown": "Starship scrubbed valve issue"}]})
+            return _choice("chat")
+
+        clients = self.clients(handle_ocr, "munito")
+        photo = NS(width=64, height=64, file_id="img_sw")
+        data = io.BytesIO()
+        Image.new("RGB", (64, 64)).save(data, "PNG")
+        msg = _message(photo=[photo], caption="fact check this image", reply_to_message=None)
+        update, context = self.conversation(msg, clients)
+        context.bot = _bot(data.getvalue())
+        context.application.bot_data["search_client"] = fake_search
+        with (
+            patch("handlers.chat._keep_typing", AsyncMock()),
+            patch("handlers.chat.send_answer", AsyncMock()) as send,
+            patch("handlers.chat.generate_answer", return_value="yeah, they really did delay it over a valve") as model,
+            patch("services.swarm.classify_json", AsyncMock(return_value='{"queries":["Starship launch valve delay"]}')),
+            patch("services.swarm.run_swarm_wave_detailed", AsyncMock(return_value=({"media_mwmbl_1": [fake_hit]}, ["media_mwmbl_1"], 4))),
+        ):
+            await chat(update, context)
+        send.assert_awaited_once()
+        parts = model.await_args.args[0][-1]["content"]
+        self.assertEqual(parts[0]["type"], "text")
+        self.assertIn("Web research cross-check for this media", parts[0]["text"])
+        self.assertIn("valve pressure anomaly", parts[0]["text"])
+        self.assertTrue(any(p.get("type") == "image_url" for p in parts))
+
     def test_narrator_and_tone_are_request_scoped(self):
         for text, voice, tone in (
             ("read this aloud in an old man's voice", "troy", ""),

@@ -59,6 +59,35 @@ _PROTECTED_PLACEHOLDER = "\ue000"
 _CALLOUT_HEADER = re.compile(r"^\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\]\s*(.*)$", re.IGNORECASE)
 
 
+_PROTECT_PATTERNS = (
+    re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$"),
+    re.compile(r"(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)"),
+    re.compile(r"\]\((?:https?://|mailto:|tel:|tg://)(?:[^\s()]+|\([^\s()]*\))+\)"),
+    re.compile(r"https?://[^\s<>)]+"),
+    re.compile(r"<[^<>]+>"),
+)
+_STYLE_CLEAN_NEEDED = re.compile(r"[\u2012\u2013\u2014\u2015\u2212-]|[ \t]{2}")
+_DASHES = r"[\u2012\u2013\u2014\u2015\u2212]"
+_DASH_AFTER_COMMA = re.compile(rf"(?<=,)\s+{_DASHES}\s+")
+_DASH_TRAILING = re.compile(rf"\s+{_DASHES}(?=\s|$)")
+_DASH_SPACED = re.compile(rf"\s+{_DASHES}\s+")
+_DASH_BETWEEN_WORDS = re.compile(rf"(?<!\d)(?<=\w){_DASHES}(?=\w)")
+_HYPHEN_SPACED = re.compile(r"(?<=\w\w)[ \t]+-[ \t]+(?=[^\W\d_])")
+_HYPHEN_TRAILING = re.compile(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)")
+_DOUBLE_WS = re.compile(r"[ \t]{2,}")
+_PROSE_ENTITY_RE = re.compile(r"&(?:amp|lt|gt|quot|apos|#39|#x27);")
+_TG_USER_LINK = re.compile(r"tg://user\?id=\d+")
+_MATH_NUM_WORDS = re.compile(r"\d[\d,.]*\s+[A-Za-z].*|\d[\d,.]*")
+_MATH_NUM_SLASH_WORD = re.compile(r"\d[\d,.]*\s*/\s*[A-Za-z]{2,}\b.*")
+_MATH_NUM_OP = re.compile(r"\d[\d,.]*\s*[+\-*/]")
+_MATH_TRAILING_OP = re.compile(r"[+\-*/]$")
+_MATH_STRUCTURE = re.compile(r"[A-Za-z\\=^_{}]")
+_MATH_STRONG = re.compile(r"\\[A-Za-z]+|[_^{}]")
+_MATH_ALPHA_WORDS = re.compile(r"[A-Za-z]{2,}")
+_STREAM_MARKER_CHARS = frozenset("*_+~|=")
+_STREAM_MARKERS = ("**", "__", "++", "~~", "||", "==", "*", "_")
+
+
 def _safe_link(url):
     if url.startswith(("https://", "http://")):
         try:
@@ -68,7 +97,7 @@ def _safe_link(url):
         return bool(parsed.netloc)
     if url.startswith(("mailto:", "tel:")):
         return bool(url.split(":", 1)[1])
-    return bool(re.fullmatch(r"tg://user\?id=\d+", url))
+    return bool(_TG_USER_LINK.fullmatch(url))
 
 
 def _protect_style_text(text):
@@ -79,15 +108,8 @@ def _protect_style_text(text):
         protected.append(match.group(0))
         return placeholder
 
-    patterns = (
-        r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$",
-        r"(?<!`)(?P<marker>`+)[^`\n]+?(?P=marker)(?!`)",
-        r"\]\((?:https?://|mailto:|tel:|tg://)(?:[^\s()]+|\([^\s()]*\))+\)",
-        r"https?://[^\s<>)]+",
-        r"<[^<>]+>",
-    )
-    for pattern in patterns:
-        text = re.sub(pattern, replace, text)
+    for pattern in _PROTECT_PATTERNS:
+        text = pattern.sub(replace, text)
 
     def restore(value):
         for index, original in enumerate(protected):
@@ -101,17 +123,16 @@ def _protect_style_text(text):
 
 
 def clean_user_text(text):
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not _STYLE_CLEAN_NEEDED.search(text):
         return text
     text, restore = _protect_style_text(text)
-    dashes = r"[\u2012\u2013\u2014\u2015\u2212]"
-    text = re.sub(rf"(?<=,)\s+{dashes}\s+", " ", text)
-    text = re.sub(rf"\s+{dashes}(?=\s|$)", ",", text)
-    text = re.sub(rf"\s+{dashes}\s+", ", ", text)
-    text = re.sub(rf"(?<!\d)(?<=\w){dashes}(?=\w)", ", ", text)
-    text = re.sub(r"(?<=\w\w)[ \t]+-[ \t]+(?=[^\W\d_])", ", ", text)
-    text = re.sub(r"(?<=[^\W\d_][^\W\d_])-(?=\s|$)", ",", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = _DASH_AFTER_COMMA.sub(" ", text)
+    text = _DASH_TRAILING.sub(",", text)
+    text = _DASH_SPACED.sub(", ", text)
+    text = _DASH_BETWEEN_WORDS.sub(", ", text)
+    text = _HYPHEN_SPACED.sub(", ", text)
+    text = _HYPHEN_TRAILING.sub(",", text)
+    text = _DOUBLE_WS.sub(" ", text)
     return restore(text)
 
 
@@ -128,30 +149,30 @@ def _is_likely_math(expr):
     if not cleaned:
         return False
     # Currency amounts or price prose like "$5.12 (+2%) and market cap is $12.8B".
-    if re.fullmatch(r"\d[\d,.]*\s+[A-Za-z].*", cleaned) or re.fullmatch(r"\d[\d,.]*", cleaned):
+    if _MATH_NUM_WORDS.fullmatch(cleaned):
         return False
     if _NOT_MATH_PROSE.match(cleaned):
         return False
-    if re.fullmatch(r"\d[\d,.]*\s*/\s*[A-Za-z]{2,}\b.*", cleaned):
+    if _MATH_NUM_SLASH_WORD.fullmatch(cleaned):
         return False
-    if re.fullmatch(r"\d[\d,.]*\s*[+\-*/]", cleaned):
+    if _MATH_NUM_OP.fullmatch(cleaned):
         return False
     # Reject trailing bare binary operators with no letters/commands/structure.
-    if re.search(r"[+\-*/]$", cleaned) and not re.search(r"[A-Za-z\\=^_{}]", cleaned):
+    if _MATH_TRAILING_OP.search(cleaned) and not _MATH_STRUCTURE.search(cleaned):
         return False
     # Strong math signals always pass.
-    if re.search(r"\\[A-Za-z]+|[_^{}]", cleaned):
+    if _MATH_STRONG.search(cleaned):
         return True
     # Reject prose spans with 3+ alphabetic words and no LaTeX commands.
-    alpha_words = re.findall(r"[A-Za-z]{2,}", cleaned)
-    if len(alpha_words) >= 3:
+    if len(_MATH_ALPHA_WORDS.findall(cleaned)) >= 3:
         return False
     return True
 
 
 def _prose(text):
     # A model can mix escaped HTML with Markdown. Decode once, then escape as text.
-    text = re.sub(r"&(?:amp|lt|gt|quot|apos|#39|#x27);", lambda m: unescape(m[0]), text)
+    if "&" in text:
+        text = _PROSE_ENTITY_RE.sub(lambda m: unescape(m[0]), text)
     return escape(clean_user_text(text))
 
 
@@ -822,6 +843,8 @@ def _render_markdown(text, streaming=False, *, allow_details=True):
 
 
 def _mask_code_for_links(text):
+    if "`" not in text and "\\" not in text and "~~~" not in text:
+        return text
     masked = list(text)
     fenced = None
     offset = 0
@@ -955,25 +978,18 @@ def _streaming_source(text):
                 index = end
                 continue
 
-            marker = next(
-                (
-                    candidate
-                    for candidate in (
-                        "**",
-                        "__",
-                        "++",
-                        "~~",
-                        "||",
-                        "==",
-                        "*",
-                        "_",
-                    )
-                    if body.startswith(candidate, index)
-                ),
-                None,
-            )
+            ch = body[index]
+            if ch not in _STREAM_MARKER_CHARS:
+                output.append(ch)
+                index += 1
+                continue
+            marker = None
+            for candidate in _STREAM_MARKERS:
+                if body.startswith(candidate, index):
+                    marker = candidate
+                    break
             if marker is None:
-                output.append(body[index])
+                output.append(ch)
                 index += 1
                 continue
             if marker in {"*", "~~", "==", "||"} and marker not in open_markers:

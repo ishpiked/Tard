@@ -1943,7 +1943,7 @@ class _StructuredHTMLParser(HTMLParser):
         if self._in_title:
             self.title += data
             return
-        if not self.subscriber_gate and "script" not in self._skip_stack and _SUBSCRIBER_GATE.search(data):
+        if not self.subscriber_gate and len(data) >= 16 and "script" not in self._skip_stack and _SUBSCRIBER_GATE.search(data):
             self.subscriber_gate = True
         if self._skip_depth > 0:
             if self._caption and self._figure is not None and self._skip_hard and not self._skip_hard[-1]:
@@ -1962,7 +1962,11 @@ class _StructuredHTMLParser(HTMLParser):
         if self._heading_level:
             self._heading_buf.append(data)
             return
-        cleaned = re.sub(r"\s+", " ", data)
+        cleaned = (
+            _WS_RUN_RE.sub(" ", data)
+            if ("\n" in data or "\t" in data or "\r" in data or "  " in data)
+            else data
+        )
         if cleaned.strip():
             self._text_buf.append(cleaned)
         elif cleaned and self._text_buf and not self._text_buf[-1].endswith((" ", "\n")):
@@ -2039,6 +2043,7 @@ def _normalize_extracted_links(
     return tuple(out)
 
 
+_WS_RUN_RE = re.compile(r"\s+")
 _SUBSCRIBER_GATE = re.compile(
     r"\b(?:subscribe|sign in|log in|register|become a member) (?:now )?to "
     r"(?:continue reading|(?:keep|finish) reading|(?:unlock|read|access|view) (?:the |this )?(?:full |entire )?(?:article|story|post|report))\b"

@@ -16,7 +16,7 @@ class UpdateDedupe:
 
     def _prune(self, now):
         while self._entries:
-            key, entry = next(iter(self._entries.items()))
+            _, entry = next(iter(self._entries.items()))
             if not entry["done"]:
                 # In-progress entries are kept; only prune completed/expired ones.
                 # If the head is in-progress but stale beyond TTL, drop it to

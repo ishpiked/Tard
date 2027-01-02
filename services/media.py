@@ -58,11 +58,15 @@ class Prepared:
     video: dict | None = None
     public_video_question: str | None = None
     frames_only: bool = False
+    media_kind: str = ""
+    caption: str = ""
 
     def can_search(self):
         if self.spoken:
             return not re.search(r"@|https?://|www\.|[\n\r]", self.request, re.I)
-        return bool(self.image and explicit_lookup(self.request))
+        if self.image or self.video or self.media_kind in {"image", "video", "audio", "voice"}:
+            return bool(explicit_lookup(self.request))
+        return False
 
     def video_options(self):
         if not self.video:
@@ -302,6 +306,7 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
             encoded = await asyncio.to_thread(_encode, data)
             filename = "document.pdf"
         conversational_image = (kind == "image" and not direct and not args and (group or target is parent))
+        media_caption = (getattr(target, "caption", None) or "").strip()
         try:
             body = await asyncio.wait_for(_ocr(clients, encoded, filename, mode), 15 if part else 70)
         except (asyncio.TimeoutError, openai.APIError, ProviderUnavailable, MediaError,
@@ -314,16 +319,17 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
             fallback = ("(The latest message only mentions the bot.)"
                         if conversational_image
                         else (args or "React naturally to what's in the image without just describing it."))
-            return Prepared(request=fallback, image=part)
+            return Prepared(request=fallback, image=part, media_kind=kind, caption=media_caption)
         if reading is not None:
             return Prepared(reading=body)
         if kind == "image" and body.strip() == "[No text detected]":
             body = ""
         if conversational_image:
-            return Prepared(request="(The latest message only mentions the bot.)", evidence=body, image=part)
+            return Prepared(request="(The latest message only mentions the bot.)", evidence=body, image=part,
+                            media_kind=kind, caption=media_caption)
         if direct or not args:
             return Prepared(direct=body or "[No text detected]")
-        return Prepared(request=args, evidence=body, image=part)
+        return Prepared(request=args, evidence=body, image=part, media_kind=kind, caption=media_caption)
 
     if link:
         if not crawler:
@@ -355,16 +361,24 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
         if public:
             args = args[public.end():].strip()
         transcript = ""
-        if _DIALOGUE.search(args):
+        wants_transcript = bool(_DIALOGUE.search(args) or explicit_lookup(args))
+        if wants_transcript:
             if ext not in {"", "mp4", "webm", "mov"}:
-                raise MediaError("For spoken dialogue, please send the clip as MP4 or WebM.")
-            transcript = await transcribe(clients, data, "webm" if ext == "webm" else "mp4")
+                if _DIALOGUE.search(args):
+                    raise MediaError("For spoken dialogue, please send the clip as MP4 or WebM.")
+            else:
+                try:
+                    transcript = await transcribe(clients, data, "webm" if ext == "webm" else "mp4")
+                except SpeechError:
+                    if _DIALOGUE.search(args):
+                        raise
         encoded = await asyncio.to_thread(_encode, data)
-        question = args or "Describe what happens in this video."
+        question = args or "React naturally to what happens in this video."
+        media_caption = (getattr(target, "caption", None) or "").strip()
         return Prepared(request=question, evidence=transcript, frames_only=duration > NATIVE_SECONDS,
                         public_video_question=question if public and not transcript else None, video={
             "type": "video_url", "video_url": {"url": f"data:video/{mime};base64,{encoded}"},
-        })
+        }, media_kind="video", caption=media_caption)
 
     if ext not in _AUDIO:
         if kind == "video" and ext not in {"", "mov"}:
@@ -384,7 +398,8 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
         if len(transcript) > 6000:
             raise MediaError("That voice request is too long. Reply to it asking for the transcript.")
         return Prepared(request=transcript, spoken=True)
-    return Prepared(request=args, evidence=transcript)
+    media_caption = (getattr(target, "caption", None) or "").strip()
+    return Prepared(request=args, evidence=transcript, media_kind=kind, caption=media_caption)
 
 
 def _encode(data):
