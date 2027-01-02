@@ -788,7 +788,10 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"OpusHead", message.reply_voice.await_args.kwargs["voice"])
                 context.application.bot_data["search_client"].search.assert_not_awaited()
             send.assert_not_awaited()
-        self.assertEqual(len(self.calls), 12)
+        # The native reply goes directly to narration. Only the other three need new answers.
+        self.assertEqual(len(self.calls), 11)
+        self.assertIn("Testing this out.", [json.loads(r.content)["input"]
+                                          for r in self.calls if r.url.host == "groq.test"])
         self.assertEqual(sum(json.loads(r.content)["messages"][0]["content"] == NARRATION_PROMPT
                              for r in self.calls if r.url.host == "munito.test"), 4)
         for text in ("How do I send a VN?", "don't send a vn", "He said 'send a vn'",
@@ -1073,6 +1076,48 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         for limit in (200, 4096):
             parts = list(_chunks("z" * (limit - 13) + " [gravelly whisper] a quiet word", limit))
             self.assertEqual(parts[1], "[gravelly whisper] a quiet word")
+
+    async def test_delivery_corrections_read_replied_rich_tables_even_without_classifier(self):
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        parent = _message(api_kwargs={"rich_message": {"blocks": [
+            {"type": "paragraph", "text": [{"type": "plain", "text": "Order matters."}]},
+            {"type": "table", "cells": [[{"text": [{"type": "bold", "text": "Stack"}]},
+                                         {"text": [{"type": "bold", "text": "Queue"}]}],
+                                        [{"text": "Last in, first out"}, {"text": "First in, first out"}]]},
+            {"type": "paragraph", "text": [{"type": "code", "text": "pop(0)"}, {"type": "plain", "text": " is linear."}]},
+        ]}})
+        with (patch("handlers.chat._keep_typing", AsyncMock()),
+              patch("services.routing.classify_json", return_value=None) as classify,
+              patch("handlers.chat.generate_answer") as generate):
+            for text in ("now read it out aloud", "aye bruh, i need a vn", "can I get a voice note of this?"):
+                msg = _message(text=text, reply_to_message=parent)
+                update, context = self.conversation(msg, clients)
+                await chat(update, context)
+                msg.reply_voice.assert_awaited_once()
+                self.assertIn(b"OpusHead", msg.reply_voice.await_args.kwargs["voice"])
+                msg.reply_text.assert_not_awaited()
+                self.assertEqual(json.loads(self.calls[-1].content)["input"],
+                                 "Order matters. Stack, Queue. Last in, first out, First in, first out. pop(0) is linear.")
+            msg = _message(text="i need a vn", reply_to_message=parent, quote=NS(text="Only these words."))
+            await chat(*self.conversation(msg, clients))
+            self.assertEqual(json.loads(self.calls[-1].content)["input"], "Only these words.")
+            parent.has_protected_content = True
+            msg = _message(text="aye bruh, i need a vn", reply_to_message=parent)
+            await chat(*self.conversation(msg, clients))
+            msg.reply_voice.assert_not_awaited()
+            self.assertIn("protected", msg.reply_text.await_args.args[0])
+            classify.assert_not_awaited()
+            generate.assert_not_awaited()
+
+    async def test_delivery_requests_do_not_match_discussion_or_change_subject(self):
+        for text in ("How do I attach images?", "don't send images", "she said 'attach sum images'",
+                     "I need a VN recorder", "explain how to record a voice note", "send photos of Mars",
+                     "read the latest news and write a summary", "voice note or text?"):
+            choice = await decide(None, text, reply="message")
+            self.assertEqual(choice, Decision(), text)
+        self.assertEqual((await decide(None, "please show me some pictures of those", reply="message")).intent,
+                         "illustrate")
+        self.assertIsNone(reading_request("now read out aloud the latest news"))
 
     async def test_long_replied_reading_uses_the_entire_rich_message_in_order(self):
         lines = [f"Story {n} starts at the harbor and ends with the last ferry home." for n in range(140)]

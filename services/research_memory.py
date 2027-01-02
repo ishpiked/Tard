@@ -42,6 +42,7 @@ class StoredSource:
     published_at: str = ""
     coverage: str = ""
     figures: tuple[Figure, ...] = ()
+    can_refresh_photos: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ class ResearchMemoryStore:
                 published_at=published_at,
                 coverage=_clean(getattr(result, "coverage", "") or "", 24),
                 figures=tuple(getattr(result, "figures", ())[:4]) if visible and readable else (),
+                can_refresh_photos=bool(visible and readable),
             ))
         ctx = StoredResearchContext(
             chat_id=int(chat_id),

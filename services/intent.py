@@ -117,6 +117,25 @@ def mask_quotes(text):
     return _QUOTED.sub(lambda match: " " * len(match[0]), text)
 
 
+def requested_medium(text):
+    """Resolve a complete delivery-only turn. Leave any new subject or task to the planner."""
+    if not text or len(text) > 160 or "\n" in text or mask_quotes(text) != text:
+        return ""
+    body = " ".join(request_body(text).casefold().split()).strip(" ,.!?")
+    body = re.sub(r"^(?:(?:now|just|actually|aye|hey|yo|bro|bruh|dude|please|pls)[ ,]+)+", "", body)
+    body = re.sub(r"(?:[ ,]+(?:please|pls|instead|now|too|as well|if possible))+$", "", body)
+    # An imperative, a first-person request or a bare format, optionally
+    # referring to the reply. A mention in a question or a refusal won't fit.
+    match = re.fullmatch(
+        r"(?:(?:(?:can|could|would) (?:you|u) )?(?:attach|include|send|give|show|drop|add|record|gimme)"
+        r"(?: me)? |i (?:need|want|would like) |(?:can|could) i (?:get|have) )?"
+        r"(?:(?:this|that|it) (?:as|in|with) )?(?:(?:a|an|the|some|sum|any|those|these) )?"
+        r"(?:(?P<voice>v\.?n|voice ?note|(?:voice|audio) (?:message|reply))|"
+        r"(?P<photos>images?|photos?|pictures?|pics?|visuals?|illustrations?))"
+        r"(?: (?:of|for|to|with) (?:it|this|that|these|those|them|the (?:stories|news|above)))?", body)
+    return match.lastgroup if match else ""
+
+
 def unquote_query(text):
     return text[1:-1] if _QUOTED.fullmatch(text) else text
 

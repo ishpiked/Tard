@@ -10,7 +10,7 @@ from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from telegram import InputFile, MessageEntity, ReplyParameters, User
+from telegram import InputFile, InputMediaPhoto, MessageEntity, ReplyParameters, User
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import _balance_streaming_html, clean_user_text, format_answer
@@ -1325,7 +1325,7 @@ def format_search_progress(event):
 
 def _illustrate_reply(parameters, text, photos):
     """Place trusted uploads beside a matching story, outside lists and paragraphs."""
-    blocks = _top_level_blocks(text)
+    blocks = _top_level_blocks(text) if text else [""]
     if not blocks:
         return
     def keywords(value):
@@ -1371,6 +1371,43 @@ def _illustrate_reply(parameters, text, photos):
     parameters.update(files)
 
 
+def _reply_parameters(message, reply_to_original):
+    parameters = {"chat_id": message.chat_id}
+    if reply_to_original:
+        parameters["reply_parameters"] = {"message_id": message.message_id}
+    if message.message_thread_id is not None:
+        parameters["message_thread_id"] = message.message_thread_id
+    if message.business_connection_id is not None:
+        parameters["business_connection_id"] = message.business_connection_id
+    return parameters
+
+
+async def reply_photos(message, bot, photos):
+    """Deliver a photo-only follow-up without a second answer generation step."""
+    parameters = _reply_parameters(message, True)
+    _illustrate_reply(parameters, "", photos)
+    if "rich_message" in parameters:
+        try:
+            await bot.do_api_request("sendRichMessage", parameters)
+            return
+        except BadRequest:
+            # Only a definitive rejection permits another upload. A timeout is ambiguous.
+            logger.warning("Telegram rejected rich photos. Trying native photo delivery.")
+    def caption(photo):
+        return "\n".join(filter(None, (photo.caption, photo.publisher)))
+
+    if len(photos) == 1:
+        photo = photos[0]
+        await message.reply_photo(photo=photo.data, filename=f"article0.{photo.extension}",
+                                  caption=caption(photo), do_quote=True,
+                                  write_timeout=30, read_timeout=20)
+    else:
+        # Let PTB allocate a distinct multipart attachment name for each album item.
+        uploads = [InputMediaPhoto(media=photo.data, filename=f"article{i}.{photo.extension}",
+                                   caption=caption(photo)) for i, photo in enumerate(photos[:2])]
+        await message.reply_media_group(media=uploads, do_quote=True, write_timeout=30, read_timeout=20)
+
+
 async def reply_answer(
     message,
     text,
@@ -1390,18 +1427,8 @@ async def reply_answer(
             native_mentions=native_mentions,
         )
 
-    parameters = {
-        "chat_id": message.chat_id,
-        "rich_message": rich_message_payload(text),
-    }
-    if reply_to_original:
-        parameters["reply_parameters"] = {
-            "message_id": message.message_id,
-        }
-    if message.message_thread_id is not None:
-        parameters["message_thread_id"] = message.message_thread_id
-    if message.business_connection_id is not None:
-        parameters["business_connection_id"] = message.business_connection_id
+    parameters = _reply_parameters(message, reply_to_original)
+    parameters["rich_message"] = rich_message_payload(text)
     if photos:
         _illustrate_reply(parameters, text, photos)
 

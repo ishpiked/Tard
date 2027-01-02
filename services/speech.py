@@ -10,7 +10,7 @@ import av
 import openai
 
 from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
-from services.intent import acknowledgement, local_task, mask_quotes
+from services.intent import acknowledgement, local_task, mask_quotes, requested_medium
 from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable, _retry_after
 from services.narration import Performance, narrate, performance_request, plain_script
 from services.search import without_sources
@@ -20,18 +20,19 @@ ORPHEUS = SPEECH_MODEL
 WHISPER = ("whisper-large-v3-turbo", "whisper-large-v3")
 _NOTE_CHARS = 4096
 _CLIP_CHARS = 200
+_ALOUD = r"(?:out a?loud|aloud)"
 _READ = re.compile(
-    r"^(?:(?:please|can you|could you)\s+)*(?:read|say|speak)\s+"
-    r"(?:(?:this|it|that|the message|the quote)\s+)?(?:out loud|aloud)"
+    r"^(?:(?:now|please|can you|could you|would you)[,\s]+)*(?:read|say|speak)\s+"
+    rf"(?:(?:this|it|that|the message|the quote|your (?:last )?(?:reply|answer))\s+)?{_ALOUD}\b"
     r"(?:\s+please)?[?.!:,\s]*(.*)$", re.I | re.S,
 )
 _NOTE = r"(?:v\.?n\.?|voice\s*note|(?:voice|audio) (?:reply|message|note))"
 _PREFIX = r"(?:(?:please|pls|plz|hey|yo|bro|can (?:you|u)|could you|would you)[,\s]+)*"
 _RECORD = rf"(?:send|give|gimme|drop|make|record)(?: me)? (?:an? |one |your )?{_NOTE}(?: for me)?"
 _SPOKEN_TASK = re.compile(
-    rf"^{_PREFIX}(?:(?:read|say|speak)(?: to me| me)? (?:out loud|aloud)[, ]+|"
-    rf"read (?:me |to me |(?=.+ (?:out loud|aloud)\b))|{_RECORD} (?:of|about|with) )(?P<task>.+?)"
-    rf"(?: (?:out loud|aloud))?(?: please| pls)?[.!?]*$", re.I,
+    rf"^{_PREFIX}(?:now )?(?:(?:read|say|speak)(?: to me| me)? {_ALOUD}[, ]+|"
+    rf"read (?:me |to me |(?=.+ {_ALOUD}\b))|{_RECORD} (?:of|about|with) )(?P<task>.+?)"
+    rf"(?: {_ALOUD})?(?: please| pls)?[.!?]*$", re.I,
 )
 _INFORMATION = re.compile(
     r"^(?:(?:what|who|where|when|how|why|which)\b|(?:find|look up|check|search for|tell me)\s+|"
@@ -121,13 +122,13 @@ def reading_request(text, decision=None):
     match = _READ.fullmatch(text.strip())
     if match:
         return match[1].strip().strip('"“”')
-    quoted = re.fullmatch(r'(?:please )?(?:read|say) ["“](.+)["”] (?:out loud|aloud)[.!?]*', text, re.I | re.S)
+    quoted = re.fullmatch(rf'(?:please )?(?:read|say) ["“](.+)["”] {_ALOUD}[.!?]*', text, re.I | re.S)
     if quoted:
         return quoted[1]
     if (getattr(decision, "intent", "") == "read" and decision.delivery == "voice"
             and decision.focus in text and not re.search(
                 r"\b(?:said|asked|means?|example|whether|if|what does)\b", mask_quotes(text), re.I)):
-        return decision.focus
+        return "" if re.fullmatch(_TARGET, decision.focus, re.I) else decision.focus
     return None
 
 
@@ -198,7 +199,7 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
 
 def direct_voice(text):
     """A standalone request to hear the bot, with no text to read verbatim."""
-    return bool(_DIRECT.fullmatch(text.strip()))
+    return bool(_DIRECT.fullmatch(text.strip()) or requested_medium(text) == "voice")
 
 
 def voice_request(text, *, incoming_voice=False, decision=None):
@@ -247,7 +248,8 @@ def spoken_answer(request, answer, *, failed=False, literal=False):
         text = re.sub(r"(?<!\x60)\x60([^\x60\n]+)\x60(?!\x60)", r"\1", text)
         text = re.sub(r"https?://\S+", "", text, flags=re.I)
         text = re.sub(r"(?m)^[ \t]*\|[ :|\-]+\|[ \t]*$", "", text)
-        text = re.sub(r"(?m)^[ \t]*\|(.+)\|[ \t]*$",
+        # Telegram flattens a rich table to rows without Markdown's outer pipes.
+        text = re.sub(r"(?m)^[ \t]*(\|[^\n]+\||[^\n]*? \| [^\n]+)[ \t]*$",
                       lambda row: ", ".join(cell.strip() for cell in row[1].split("|") if cell.strip()) + ".", text)
     if _STRUCTURE.search(text) or not any(c.isalnum() for c in text):
         return ""

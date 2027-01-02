@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
-from telegram import Bot
+from telegram import Bot, Message
 from telegram.error import BadRequest, TimedOut
 
 from handlers.chat import chat
 from services.crawler import Figure, WebCrawler, extract_page_content, fetch_publisher_rss_fallback
 from services.figures import Illustration, illustrate
-from services.messaging import is_valid_rich_html, send_answer
+from services.messaging import is_valid_rich_html, reply_photos, send_answer
 from services.model import ModelClients
 from services.planner import plan_request
 from services.research_memory import ResearchMemoryStore
@@ -99,8 +99,7 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
         queries = ["what's the news today", "attach sum images",
                    "gimme some news, in bullet points with some visuals attached if possible"]
         routes = [json.dumps(dict(intent=intent, delivery="text", focus="", visual=visual, layout=layout))
-                  for intent, visual, layout in [("headlines", False, ""), ("illustrate", True, ""),
-                                                  ("headlines", True, "bullets")]]
+                  for intent, visual, layout in [("headlines", False, ""), ("headlines", True, "bullets")]]
         now = datetime.now(timezone.utc)
         records = tuple(SearchResult(title, url, content, published_at=now, crawled=True, coverage="full",
                                      figures=(Figure(url + ".jpg", caption),)) for title, url, content, caption in [
@@ -122,8 +121,8 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
                 "model_client": ModelClients(), "search_client": search, "research_memory": store}))
             with (patch("handlers.chat._keep_typing", AsyncMock()),
                   patch("services.routing.classify_json", side_effect=routes) as classify,
-                  patch("services.figures.classify_json", return_value='{"photos":[1,2]}') as select,
-                  patch("handlers.chat.generate_answer", side_effect=[bulletin, "From those two reports.", bulletin]) as gen):
+                  patch("services.figures.classify_json", side_effect=[None, '{"photos":[1,2]}']) as select,
+                  patch("handlers.chat.generate_answer", side_effect=[bulletin, bulletin]) as gen):
                 for i, text in enumerate(queries):
                     incoming = message()
                     incoming.text, incoming.message_id = text, 19 + 2 * i
@@ -133,7 +132,8 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
                         id=15, username="user", full_name="User"), effective_chat=NS(id=15, type="private"),
                         guest_message=None)
                     await chat(update, context)
-        self.assertEqual(classify.await_count, 3)
+        self.assertEqual(classify.await_count, 2)
+        self.assertEqual(gen.await_count, 2)
         self.assertIsNotNone(store.get(chat_id=15, thread_id=6, message_id=24))
         self.assertEqual(search.search.await_count, 2)
         for call in search.search.await_args_list:
@@ -147,6 +147,8 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
         replies = [call.args[1]["rich_message"] for call in bot.do_api_request.await_args_list
                    if call.args[0] == "sendRichMessage"]
         self.assertEqual([len(r.get("media", [])) for r in replies], [0, 2, 2])
+        self.assertTrue(replies[1]["html"].startswith("<figure>"))
+        self.assertEqual(replies[1]["html"].count("<figcaption>"), 2)
         html = replies[-1]["html"]
         self.assertIn("</ul><figure>", html)
         self.assertIn("<cite>museum.example</cite>", html)
@@ -154,6 +156,86 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(html.index("Harbour opens"), html.index("article1"))
         self.assertNotIn("base64", str(context.chat_data))
         self.assertNotIn(".jpg", str(context.chat_data))
+
+    async def test_refresh_only_eligible_articles_and_deliver_without_a_chat_model(self):
+        paths = []
+
+        def http(request):
+            paths.append(request.url.path)
+            if request.url.path == "/robots.txt":
+                return httpx.Response(404)
+            if request.url.path == "/gallery":
+                return httpx.Response(200, text=ARTICLE, headers={"Content-Type": "text/html"})
+            return httpx.Response(200, content=jpeg("red"), headers={"Content-Type": "image/jpeg"})
+
+        store = ResearchMemoryStore()
+        records = (SearchResult("Pottery exhibit", PAGE, "Red clay pottery on display", crawled=True),
+                   SearchResult("Hidden story", PAGE + "/hidden", "Private", crawled=True),
+                   SearchResult("Preview", PAGE + "/preview", "Preview", crawled=True, coverage="preview"),
+                   SearchResult("Snippet", PAGE + "/snippet", "Snippet"))
+        store.remember(chat_id=15, thread_id=6, message_ids=[15], query="news", results=records,
+                       visible_sources={"1", "3", "4"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
+            bot = NS(id=90, username="Tardbot", do_api_request=AsyncMock(return_value={"message_id": 20}))
+            crawler = WebCrawler(client, verify_dns=False)
+            search = NS(crawler=crawler, search=AsyncMock())
+            context = NS(bot=bot, chat_data={}, application=NS(bot_data={
+                "model_client": ModelClients(), "search_client": search, "research_memory": store}))
+            incoming = message()
+            incoming.text = "attach sum images"
+            incoming.reply_to_message = NS(message_id=15, from_user=NS(id=90, is_bot=True), api_kwargs={
+                "rich_message": {"blocks": [{"type": "paragraph", "text": "Red clay pottery exhibit."}]}})
+            update = NS(message=incoming, effective_message=incoming, effective_user=NS(
+                id=15, username="user", full_name="User"), effective_chat=NS(id=15, type="private"), guest_message=None)
+            with (patch("handlers.chat._keep_typing", AsyncMock()),
+                  patch("handlers.chat.generate_answer") as gen):
+                await chat(update, context)
+            gen.assert_not_awaited()
+            search.search.assert_not_awaited()
+        self.assertIn("/gallery", paths)
+        self.assertIn("/clay.jpg", paths)
+        self.assertFalse(set(paths) & {"/gallery/hidden", "/gallery/preview", "/gallery/snippet"})
+        replies = [call.args[1] for call in bot.do_api_request.await_args_list if call.args[0] == "sendRichMessage"]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("article0", replies[0])
+        self.assertEqual(replies[0]["reply_parameters"]["message_id"], incoming.message_id)
+
+    async def test_photo_only_rejection_uses_real_uploads_and_timeout_never_duplicates(self):
+        photos = (Illustration("Museum", jpeg("red"), "jpg"), Illustration("Harbour", jpeg("blue"), "jpg"))
+        sent = []
+        source = {"message_id": 20, "chat": {"type": "private", "id": 15}, "date": 123}
+
+        async def api(url, method, request_data=None, **kwargs):
+            action = url.rsplit("/", 1)[-1]
+            if action == "getMe":
+                item = {"id": 90, "is_bot": True, "first_name": "Tard", "username": "Tardbot"}
+            elif action == "sendRichMessage":
+                return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request"}).encode()
+            else:
+                sent.append((action, request_data.json_parameters, request_data.multipart_data))
+                item = [source, dict(source, message_id=21)] if action == "sendMediaGroup" else source
+            return 200, json.dumps({"ok": True, "result": item}).encode()
+
+        with patch("telegram.request.HTTPXRequest.do_request", side_effect=api):
+            async with Bot("90:TEST_TOKEN") as bot:
+                incoming = Message.de_json(source, bot)
+                await reply_photos(incoming, bot, photos)
+                await reply_photos(incoming, bot, photos[:1])
+        self.assertEqual([action for action, _, _ in sent], ["sendMediaGroup", "sendPhoto"])
+        album, files = sent[0][1], sent[0][2]
+        self.assertEqual(len(files), 2)
+        names = [item["media"].removeprefix("attach://") for item in json.loads(album["media"])]
+        self.assertEqual([files[key][1] for key in names], [p.data for p in photos])
+        self.assertEqual(sent[1][2]["photo"][1], photos[0].data)
+        for _, params, _ in sent:
+            self.assertEqual(json.loads(params["reply_parameters"])["message_id"], 20)
+        msg = message()
+        msg.reply_photo, msg.reply_media_group = AsyncMock(), AsyncMock()
+        bot = NS(do_api_request=AsyncMock(side_effect=TimedOut()))
+        with self.assertRaises(TimedOut):
+            await reply_photos(msg, bot, photos)
+        msg.reply_media_group.assert_not_awaited()
+        msg.reply_photo.assert_not_awaited()
 
     async def test_unavailable_or_duplicate_photos_use_ranked_backups(self):
         text = "Could I see those?"

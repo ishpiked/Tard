@@ -211,6 +211,12 @@ final rich reply with captions and publisher names. When a caption is
 missing, the label identifies the article. Ask for text only to skip
 illustrations. Voice and Guest Mode replies omit photos.
 
+For a request to attach pictures to an earlier answer, Tard sends the
+photos directly. If the saved pictures are missing or fail to download,
+it can reopen up to three of that answer's original articles. If Telegram
+rejects the rich reply, Tard tries a native photo or album. It never repeats
+an upload after an uncertain timeout.
+
 The model can see the photos when its input budget allows. Image bytes
 stay out of conversation history. The in-memory research store keeps up
 to four image references per eligible source for up to two hours, scoped
@@ -586,8 +592,10 @@ to 20 MB here. Images use the smaller limit described above.
   demonstrations such as pronunciation or acting a line. Use `explicit`
   for speech only on request. Set it to `voice_notes` to
   prefer speech for suitable replies to incoming voice notes.
-  Explicit text instructions take priority. Code, tables, errors and Guest
-  Mode use text.
+  Explicit text instructions take priority. A request for a voice note in
+  reply to a message uses that message as the script. When reading a rich
+  table aloud, Tard reads the cells in row order. New answers that require
+  code or tables, errors and Guest Mode still use text.
 * “Record a VN for me in Troy's voice” asks for a script. Send the text within two minutes
   in the same chat or topic, or say “cancel”. In groups keep addressing
   the bot. “Say this: Welcome home” and “gimme a voice note saying this”

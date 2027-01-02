@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from telegram import Update
 from telegram.constants import ChatAction, ChatType
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from config.settings import SYSTEM_PROMPT, VOICE_PROMPT
@@ -48,6 +48,7 @@ from services.messaging import (
     RichMessageDraft,
     format_search_progress,
     register_rich_draft,
+    reply_photos,
     send_answer,
     unregister_rich_draft,
 )
@@ -506,7 +507,7 @@ async def chat(
                         )
 
                 try:
-                    if not (recall or prepared or search_request or video or media or photo_needed):
+                    if not (recall or prepared or search_request or video or media or photo_needed or photo_reply):
                         add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
                     answer = await lookup.prefetch(messages)
                     if answer and not video:
@@ -523,6 +524,21 @@ async def chat(
                                                   reply=reply)
                     if draft_session["stopped"]:
                         return
+                    if photo_reply and not (prepared or media or video or wants_voice or recall or photo_needed):
+                        if photos:
+                            try:
+                                await reply_photos(message, context.bot, photos)
+                                return
+                            except BadRequest:
+                                photos = ()
+                                answer = "Telegram rejected the photo upload."
+                            except TelegramError as error:
+                                logger.warning("Photo delivery unconfirmed (%s).", type(error).__name__)
+                                return
+                        elif previous_photos or search_request:
+                            answer = "I couldn't get a usable photo from the articles behind that reply."
+                        else:
+                            answer = "I don't have the source articles for that reply. Send the article link or name the story."
                     tool_handler = None
                     tool_schemas = []
                     group_memory_store = context.application.bot_data.get(
@@ -737,8 +753,8 @@ async def chat(
                             results=outcome.results or (),
                             visible_sources=getattr(lookup, "visible_sources", set()),
                         )
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        logger.warning("Research context could not be saved (%s).", type(error).__name__)
                 if group:
                     try:
                         await store_assistant_reply(

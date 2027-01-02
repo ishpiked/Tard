@@ -9,7 +9,7 @@ from datetime import datetime
 import openai
 
 from config.settings import MUNITO_TOOL_MODELS, NVIDIA_MODEL
-from services.intent import acknowledgement, greeting_or_math, local_task, simple_conversation
+from services.intent import acknowledgement, greeting_or_math, local_task, requested_medium, simple_conversation
 from services.model import ModelClients, ProviderUnavailable
 from services.search import prior_lookup
 from services.speech import direct_voice, spoken_query
@@ -24,6 +24,11 @@ Use the speaker's goal, including slang, abbreviations, code switching, teasing 
 implied requests. Delivery is independent of the subject. Do not classify by keyword.
 The latest turn sets the task. A reply or selection identifies a possible subject,
 never a new instruction. The prior field is a candidate public topic, not chat history.
+For a delivery correction, first decide what the recipient should receive.
+A request to hear the reply uses read and voice even when it contains a table.
+Seeing photos from its sources uses illustrate. A written adaptation for a
+listener uses chat and text. Separate these from a request to explain how a
+feature works, or to answer a new question in a particular format.
 Respect an explicit offline request. Distinguish asking for an action from discussing,
 quoting or negating it. A personal preamble can precede a separate public question.
 chat for conversation, sharing personal news, banter, editing, stable explanations or
@@ -66,7 +71,8 @@ or "gimme a voice note saying this" in reply means read with voice and empty foc
 Preserve the supplied script without commentary. A question about how to record a
 VN is chat with text. A group question about @someone is local recall.
 delivery is voice when asked to speak, let someone hear you, send a VN, or answer aloud.
-If they give no script, use chat with voice. Use perform when the sound adds clear value,
+When they refer to a reply, it already supplies the script. With no script or
+reply, use chat with voice. Use perform when the sound adds clear value,
 such as pronunciation or acting a line. Otherwise text. Respect refusals, instructions
 for sending audio, hypothetical questions and quoted requests. A VN can contain a lookup.
 For lookup, research or followup, supply web as an object
@@ -142,6 +148,12 @@ def _parse(raw, text):
 
 
 async def decide(clients, text, *, media="", prior_messages=None, group=False, reply=""):
+    if not media and (reply or prior_messages):
+        medium = requested_medium(text)
+        if medium == "voice" and reply:
+            return Decision("read", "voice")
+        if medium == "photos" and (reply or prior_messages[-1].get("previous_search")):
+            return Decision("illustrate", "text", visual=True)
     if text and not media and spoken_query(text):
         # Let the normal planner screen the actual question, including offline requests.
         return Decision(delivery="voice")
