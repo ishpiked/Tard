@@ -325,11 +325,18 @@ class CrawlerNetworkAndFallbackTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         crawler = WebCrawler(http_client=client, verify_dns=False)
         try:
+            progress = []
+
+            async def update(completed, total, readable):
+                progress.append((completed, total, readable))
+
             pages = await crawler.crawl_many(
                 ["https://example.com/ok", "https://example.com/redirect", "https://example.com/login-redir", "https://example.com/slow"],
                 min_ready=1,
                 straggler_grace_seconds=0.1,
+                on_progress=update,
             )
+            self.assertEqual(progress[-1], (3, 4, 1))
             self.assertIn("https://example.com/ok", pages)
             self.assertNotIn("https://example.com/redirect", pages)
             self.assertNotIn("https://example.com/login-redir", pages)
@@ -845,6 +852,57 @@ class ExtendedRichFormattingTests(unittest.TestCase):
                 self.assertTrue(wd[0].url.startswith("https://"))
 
         __import__("asyncio").run(run())
+
+    def test_rss_entities_atom_alternate_and_robots_timeout_cache(self):
+        import asyncio
+        from services.crawler import fetch_tech_rss_fallback
+
+        atom = """<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <title>Python &amp; Rust &quot;interop&quot;</title>
+            <link rel="self" type="application/atom+xml" href="https://example.org/feed.xml"/>
+            <link rel="alternate" type="text/html" href="https://example.org/post-1"/>
+            <summary>Fast &amp; safe bindings.</summary>
+          </entry>
+        </feed>"""
+
+        robots_calls = 0
+
+        async def handler(req):
+            nonlocal robots_calls
+            if req.url.path == "/robots.txt":
+                robots_calls += 1
+                raise httpx.ReadTimeout("slow robots")
+            if "feed" in str(req.url) or req.url.host in {
+                "arstechnica.com", "www.theverge.com", "techcrunch.com", "feeds.arstechnica.com",
+                "www.wired.com", "hnrss.org", "dev.to", "lobste.rs",
+            }:
+                return httpx.Response(200, text=atom, headers={"content-type": "application/atom+xml"})
+            return httpx.Response(200, text="<html><body>Hello world</body></html>")
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+                crawler = WebCrawler(http_client=c, verify_dns=False)
+                # Active semaphore must survive cache eviction.
+                sem = crawler._host_semaphore("busy.example")
+                await sem.acquire()
+                for i in range(130):
+                    crawler._host_semaphore(f"h{i}.example")
+                self.assertIs(crawler._host_semaphore("busy.example"), sem)
+                sem.release()
+                # Unreachable robots.txt returns False and is negative-cached.
+                self.assertFalse(await crawler.permitted("https://deadrobots.example/page", 2))
+                self.assertFalse(await crawler.permitted("https://deadrobots.example/other", 2))
+                self.assertEqual(robots_calls, 1)
+                # Tech RSS picks rel=alternate and unescapes HTML entities.
+                hits = await fetch_tech_rss_fallback(c, "Python Rust", asyncio.get_running_loop().time() + 5, limit=4)
+                self.assertTrue(hits)
+                self.assertEqual(hits[0].url, "https://example.org/post-1")
+                self.assertEqual(hits[0].title, 'Python & Rust "interop"')
+                self.assertNotIn("&amp;", hits[0].content)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Groq speech tools. All audio stays in memory for the current request."""
+"""Speech recognition and voice notes. Audio stays in memory for the current request."""
 import asyncio
 import io
 import re
@@ -7,6 +7,7 @@ import time
 from itertools import chain
 
 import av
+import edge_tts
 import openai
 
 from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
@@ -17,6 +18,8 @@ from services.search import without_sources
 
 logger = logging.getLogger(__name__)
 ORPHEUS = SPEECH_MODEL
+_EDGE_VOICE = "en-US-AndrewMultilingualNeural"
+_MAX_AUDIO_BYTES = 8 * 1024 * 1024
 WHISPER = ("whisper-large-v3-turbo", "whisper-large-v3")
 _NOTE_CHARS = 4096
 _CLIP_CHARS = 200
@@ -178,12 +181,16 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
     if waiting and reading and not styled and not parent and not getattr(message, "external_reply", None):
         return "reading", reading, waiting[1]
     if (not getattr(message, "reply_to_message", None) and not getattr(message, "external_reply", None)
-            and not getattr(message, "quote", None) and reading == ""):
+            and not getattr(message, "quote", None)
+            and (reading == "" or requested_medium(text) == "voice")):
         if (previous and previous.get("speaker") == speaker and previous.get("at") is not None
                 and 0 <= now - previous["at"] < 120 and not _WAIT.fullmatch(text.strip())
-                and re.search(r"\b(?:that|it|your (?:last |previous )?(?:reply|answer|message)|"
-                              r"i (?:already )?(?:told|asked))\b", text, re.I)):
+                and (requested_medium(text) == "voice" or re.search(
+                    r"\b(?:that|it|your (?:last |previous )?(?:reply|answer|message)|"
+                    r"i (?:already )?(?:told|asked))\b", text, re.I))):
             return ("reading", previous["assistant"]["content"], style)
+        if reading is None:
+            return None
         if len(pending) >= 128:
             pending.pop(next(iter(pending)))
         pending[key] = (now + 120, style)
@@ -286,10 +293,21 @@ async def deliver_voice(message, clients, text, style=Performance()):
     script = await narrate(clients, _chunks(text, 8000), style)
     parts = list(_chunks(script, _NOTE_CHARS))
     ids = []
+    use_edge = not getattr(clients, "groq", None)
     for index, part in enumerate(parts):
-        stage = "synthesis" if getattr(clients, "groq", None) else "configuration"
+        stage = "synthesis"
         try:
-            voice = await asyncio.wait_for(speak(clients, part, style.voice, tone=style.tone), 180)
+            if not use_edge:
+                try:
+                    voice = await asyncio.wait_for(speak(clients, part, style.voice, tone=style.tone), 135)
+                except (SpeechError, ProviderUnavailable, openai.APIError, asyncio.TimeoutError,
+                        av.error.FFmpegError, OSError, ValueError) as error:
+                    # Discard the incomplete note. Don't retry a failed provider on every part.
+                    logger.warning("Primary speech unavailable (%s).", type(error).__name__)
+                    use_edge = True
+            if use_edge:
+                stage = "edge"
+                voice = await asyncio.wait_for(_edge_speech(part), 60)
             stage = "telegram"
             sent = await message.reply_voice(voice=voice, filename="voice.ogg", do_quote=True,
                                              write_timeout=30, read_timeout=20)
@@ -351,23 +369,56 @@ def _chunks(text, limit=_CLIP_CHARS):
         yield text[start:]
 
 
-def _encode_clip(clip, stream, target, samples):
-    if not isinstance(clip, bytes) or not clip.startswith(b"RIFF") or len(clip) > 8 * 1024 * 1024:
+def _encode_clip(clip, stream, target, samples, *, mp3=False):
+    if (not isinstance(clip, bytes) or not clip or len(clip) > _MAX_AUDIO_BYTES
+            or (not mp3 and not clip.startswith(b"RIFF"))):
         raise SpeechError("The speech service returned invalid audio.")
     start = samples
-    with av.open(io.BytesIO(clip), format="wav") as source:
+    with av.open(io.BytesIO(clip), format="mp3" if mp3 else "wav") as source:
+        if not source.streams.audio:
+            raise SpeechError("The speech service returned no audio stream.")
         resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
         for frame in chain(source.decode(audio=0), (None,)):
             for converted in resampler.resample(frame):
                 converted.pts = samples
                 samples += converted.samples
-                if samples - start > 48000 * 90:
+                if samples - start > 48000 * (720 if mp3 else 90):
                     raise SpeechError("The speech service returned an oversized clip.")
                 for packet in stream.encode(converted):
                     target.mux(packet)
     if samples == start:
         raise SpeechError("The voice service returned empty audio.")
     return samples
+
+
+def _edge_opus(audio):
+    output = io.BytesIO()
+    with av.open(output, mode="w", format="ogg") as target:
+        stream = target.add_stream("libopus", rate=48000)
+        stream.layout = "mono"
+        stream.bit_rate = 48000
+        _encode_clip(audio, stream, target, 0, mp3=True)
+        for packet in stream.encode():
+            target.mux(packet)
+    return output.getvalue()
+
+
+async def _edge_speech(part):
+    script = plain_script(part)
+    if not script:
+        raise SpeechError("Send some words to read aloud.")
+    speech = edge_tts.Communicate(script, voice=_EDGE_VOICE, connect_timeout=8, receive_timeout=20)
+    audio = bytearray()
+    async for event in speech.stream():
+        if event["type"] != "audio":
+            continue
+        data = event["data"]
+        if not isinstance(data, bytes) or len(audio) + len(data) > _MAX_AUDIO_BYTES:
+            raise SpeechError("The speech service returned invalid audio.")
+        audio.extend(data)
+    if not audio:
+        raise SpeechError("The speech service returned empty audio.")
+    return await asyncio.to_thread(_edge_opus, bytes(audio))
 
 
 async def _clip(clients, chunk, voice=SPEECH_VOICE):
@@ -382,7 +433,7 @@ async def _clip(clients, chunk, voice=SPEECH_VOICE):
     except openai.RateLimitError as error:
         # The shared client has already tried available backups. Respect a short explicit cooldown.
         delay = _retry_after(error)
-        if not 0 < delay <= 60:
+        if not 0 < delay <= 3:
             raise
         # A timer can wake up one clock tick early. Recheck the same clock
         # used by ModelClients before spending the single retry.

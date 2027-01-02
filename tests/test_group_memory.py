@@ -43,6 +43,22 @@ class GroupMemoryStoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.temp_dir.cleanup()
 
+    def test_database_handles_close_on_commit_and_rollback(self):
+        import sqlite3
+
+        with self.store._connect() as db:
+            db.execute("CREATE TABLE check_close (value INTEGER)")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+        with self.assertRaises(RuntimeError):
+            with self.store._connect() as db:
+                db.execute("INSERT INTO check_close VALUES (1)")
+                raise RuntimeError("rollback")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+        with self.store._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM check_close").fetchone()[0], 0)
+
     def record(self, message_id, sender_id, name, text, *, topic=0, reply=None,
                username=None, timestamp=None, **extra):
         now = time.time()

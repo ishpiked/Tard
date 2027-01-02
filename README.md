@@ -87,7 +87,8 @@ environment of the running service. Leave unused keys blank.
 | Groq | `GROQ_API_KEY` | `GROQ_API_KEY_2` | Transcription and English speech |
 | OpenRouter | `OPENROUTER_API_KEY` | | Native NVIDIA video for public clips |
 
-One Munito key is required at startup. Groq is needed for speech features.
+One Munito key is required at startup. Groq is required for transcription.
+Outgoing voice notes can also use Microsoft Edge speech synthesis.
 Identical keys are used only once. A rejected credential, rate limit, connection
 failure or transient server error can switch the request to the second key.
 Invalid inputs are not retried on a different key. Retry delays apply to the
@@ -184,6 +185,10 @@ For a public question in any field, the model can propose the subject, the
 specific fact to check, a search query and an alternate phrasing. Tard checks
 that the subject comes from the question or an eligible prior public request.
 It screens the proposed wording for private data, URLs and missing numbers.
+If a question asks for several facts about the same subject, the model can
+identify up to three properties in the question. Tard checks the phrases
+against the request before searching them separately, retains shared
+constraints such as dates and looks for evidence covering each property.
 The optional `search_web` tool takes no arguments. An explicit request to
 stay offline disables both paths.
 
@@ -199,7 +204,9 @@ existing records. With fallbacks enabled, a single thin result can trigger furth
 lookups through public feeds, specialist APIs and the configured SearXNG
 instance. With crawling enabled, Tard can also send a screened public topic
 to Mwmbl for discovery. It must read a matching page before relying on a Mwmbl
-result. Supplied URLs go through the separate document reader.
+result. Follow ups can use the previously screened public subject for
+this index. Selected quotes and supplied links are excluded from that
+extra lookup. Supplied URLs go through the separate document reader.
 
 In private chats and groups, you can ask for an illustrated briefing or
 reply to a research answer to request pictures. Tard selects up to two
@@ -293,15 +300,26 @@ For a record win, the search checks for a record claim and a score near
 the named teams. A single match result alone cannot establish the record.
 
 Research runs searches in parallel and reserves time for opening pages.
-The default public search budget is 24 seconds and eight page candidates,
+The default public search budget is 24 seconds and up to 12 page candidates,
 including relevant links found on the first pages. Blocked pages count
 toward the limit. Set `SEARCH_DEADLINE_SECONDS` and `SEARCH_MAX_CRAWL_PAGES`
 to adjust these limits. A slow or failed source does not discard results
 from other providers.
 
+The first round allows up to six searches for a single headline, nine
+for a focused investigation and 14 by default for broad research. Set
+`SEARCH_RESEARCH_MAX_ANGLES` to change the ceiling per research round
+within the range of 2 to 16. At most eight run at once. A second round
+can use up to six more provider and query pairs when coverage is thin.
+The crawler reserves slots for blocked pages, missing facts and linked
+articles. It can stop waiting for slow sources once enough results match.
+In supported Telegram drafts the counts show completed searches, distinct
+sites in the leads and readable pages within each batch. A site appearing
+in search results does not establish that the page was readable.
+
 For a daily world news briefing, Tard starts opening articles without a
 second round of searches when at least eight recent links from three
-publishers fill the configured page budget. After reading five dated articles
+publishers are available. After reading five dated articles
 from at least two publishers, it gives additional links up to 1.8 seconds.
 
 For a club's next match, Tard checks upcoming fixtures across competitions
@@ -593,7 +611,9 @@ to 20 MB here. Images use the smaller limit described above.
   for speech only on request. Set it to `voice_notes` to
   prefer speech for suitable replies to incoming voice notes.
   Explicit text instructions take priority. A request for a voice note in
-  reply to a message uses that message as the script. When reading a rich
+  reply to a message uses that message as the script. In private chats a
+  delivery correction within two minutes can use the same speaker's most
+  recent answer without a native reply. When reading a rich
   table aloud, Tard reads the cells in row order. New answers that require
   code or tables, errors and Guest Mode still use text.
 * “Record a VN for me in Troy's voice” asks for a script. Send the text within two minutes
@@ -616,8 +636,14 @@ to 20 MB here. Images use the smaller limit described above.
   to 4,096 characters each. Within each note, it prefers sentence breaks
   and combines clips of up to 200 characters into one Ogg Opus file.
   Longer readings use more API requests and can hit provider quotas.
-  If synthesis or delivery fails, Tard returns the remaining text and
-  never retries an ambiguous Telegram upload.
+* If Groq is missing or fails during synthesis, [edge-tts](https://pypi.org/project/edge-tts/)
+  sends the cleaned script for each remaining note to Microsoft's online
+  speech service using `en-US-AndrewMultilingualNeural`. This fallback has
+  a fixed voice. It removes Orpheus directions and converts streamed MP3
+  to Ogg Opus in memory. It receives only the text to speak, which can
+  include a selected message or document text. If both services fail,
+  Tard returns the remaining text. A Telegram upload failure never starts
+  a second synthesis or a duplicate upload.
 
 Uploads go to the provider handling the requested feature. Groq receives
 recordings for transcription, including video files for dialogue requests,
@@ -715,7 +741,7 @@ services/images.py     Image validation, resizing and Telegram file handling
 services/media.py      Telegram uploads, OCR and attachment handling
 services/narration.py  Voice selection, script editing and vocal directions
 services/footage.py    In memory video frame sampling
-services/speech.py     Groq transcription, speech generation and Opus encoding
+services/speech.py     Groq transcription, Groq and Edge synthesis, Opus encoding
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval

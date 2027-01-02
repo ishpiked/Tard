@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from services.budget import check_input_budget
 from services.crawler import WebCrawler
 from services.images import ImageUnavailable, _prepare_image
+from services.intent import presentation_body
 from services.research_memory import select_sources_for_quote
 from services.routing import classify_json
 
@@ -92,7 +93,9 @@ async def _download(crawler, selected):
     while selected and len(photos) < 2 and deadline > loop.time():
         batch = selected[:2 - len(photos)]
         selected = selected[len(batch):]
-        loaded = await asyncio.gather(*(asyncio.wait_for(_load(crawler, f), deadline - loop.time())
+        # Leave time for a ranked backup even if a CDN stalls on the first batch.
+        timeout = min(3.0, deadline - loop.time()) if selected else deadline - loop.time()
+        loaded = await asyncio.gather(*(asyncio.wait_for(_load(crawler, f), timeout)
                                         for _, f in batch), return_exceptions=True)
         for (source, _), item in zip(batch, loaded):
             if not isinstance(item, tuple):
@@ -141,6 +144,8 @@ async def illustrate(lookup, decision, question, messages, clients, *, previous=
     crawler = getattr(lookup.client, "crawler", None)
     intent = getattr(decision, "intent", "")
     visual = getattr(decision, "visual", False) or intent == "illustrate"
+    if request and request.categories == "news" and intent in {"", "headlines", "lookup", "research"}:
+        visual = visual or presentation_body(question)[1]
     if lookup.spoken or _DECLINE.search(question):
         return ()
     if previous:

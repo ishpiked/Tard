@@ -174,7 +174,7 @@ SEARCH_CRAWL_TIMEOUT_SECONDS = _float_setting(
 )
 SEARCH_MAX_CRAWL_PAGES = _int_setting(
     "SEARCH_MAX_CRAWL_PAGES",
-    8,
+    12,
     1,
 )
 SEARCH_MAX_DIRECT_URLS = _int_setting(
@@ -196,7 +196,7 @@ SEARCH_RESEARCH_ENABLED = _bool_setting(
 )
 SEARCH_RESEARCH_MAX_ANGLES = _int_setting(
     "SEARCH_RESEARCH_MAX_ANGLES",
-    8,
+    14,
     2,
 )
 SEARCH_JS_RENDER_ENABLED = _bool_setting(

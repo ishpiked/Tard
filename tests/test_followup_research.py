@@ -175,6 +175,38 @@ class FollowupPlannerTests(IsolatedAsyncioTestCase):
 
 
 class FollowupSearchTests(IsolatedAsyncioTestCase):
+    async def test_public_topic_without_configured_indexes_does_not_forward_the_quote(self):
+        requests = []
+        target = "https://publisher.example/study"
+
+        def fetch(request):
+            if request.url.host == "api.mwmbl.org":
+                requests.append(request.url.params["s"])
+                return httpx.Response(200, json=[{"title": "Solar cells", "url": target,
+                                                  "extract": "Solar cells in the field"}])
+            if str(request.url) == target:
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    "<article><h1>Solar cells</h1><p>Solar cells convert sunlight into electricity. "
+                    "A laboratory compared the efficiency of many different panels in a controlled test.</p></article>"))
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fetch)) as http:
+            crawler = WebCrawler(http_client=http, verify_dns=False)
+            client = SearchClient(http_client=http, base_url="", searxng_base_url="", crawler=crawler,
+                                  enable_fallbacks=True, enable_direct_crawl=True)
+            ctx = SimpleNamespace(subject="Solar cells", query="Solar cells technology", sources=())
+            for quote in ("", "Selected sentence from a reply"):
+                msg = _msg("more details", reply_to=_msg("Earlier answer"), quote_text=quote)
+                req = plan_request(msg, "more details", research_context=ctx).search_request
+                outcome = await client.search(req)
+                if not quote:
+                    self.assertEqual(outcome.status, "ok")
+                    self.assertTrue(outcome.results[0].crawled)
+                    self.assertEqual(outcome.results[0].url, target)
+                else:
+                    self.assertEqual(outcome.status, "empty")
+            self.assertEqual(requests, ["Solar cells"])
+
     async def test_followup_fetches_known_articles_and_runs_discovery(self):
         calls = []
 

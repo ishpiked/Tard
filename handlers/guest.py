@@ -218,7 +218,7 @@ async def answer_guest_query(
 
 
 class GuestEditStream:
-    UPDATE_INTERVAL_SECONDS = 0.35
+    UPDATE_INTERVAL_SECONDS = 0.30
     THINKING_INTERVAL_SECONDS = 1.5
 
     def __init__(self, bot, inline_message_id):

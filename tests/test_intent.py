@@ -123,3 +123,38 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(code, model.await_args.args[0][-1]["content"])
         history = context.chat_data["conversation_histories"][(-5, 0)]
         self.assertIn(code, history[-1]["user"]["content"])
+
+    def test_intent_and_private_false_positive_regressions(self):
+        from services.routing import _parse
+        # Null focus from model JSON should parse cleanly as empty string.
+        parsed = _parse('{"intent":"lookup","delivery":"text","focus":null}', "latest news")
+        self.assertEqual((parsed.intent, parsed.focus), ("lookup", ""))
+        # Common public queries must not be blocked as private or local editing.
+        for query in (
+            "What is the World War I timeline?",
+            "Solana token price",
+            "JWT token expiry best practices",
+            "What is the best password manager 2026?",
+            "summarize today news",
+            "translate the latest BBC headline into Hindi",
+        ):
+            with self.subTest(query=query):
+                plan = plan_request(None, query, allow_optional=True)
+                self.assertFalse(plan.offline, query)
+                self.assertIsNotNone(plan.search_request, query)
+        # Describing lack of sources/internet must not trigger offline opt-out.
+        for query in (
+            "I have no sources for this claim, can you verify it?",
+            "why does this app have no internet?",
+        ):
+            with self.subTest(query=query):
+                self.assertFalse(plan_request(None, query, allow_optional=True).offline, query)
+        # Real secrets and personal opt-outs stay blocked.
+        for private in (
+            "find my api key",
+            "check my password",
+            "show my token",
+            "don't use the internet, explain gravity",
+        ):
+            with self.subTest(private=private):
+                self.assertIsNone(plan_request(None, private, allow_optional=True).search_request)

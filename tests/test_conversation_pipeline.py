@@ -2795,6 +2795,30 @@ class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
             message.message_id,
         )
 
+    async def test_draft_coalesces_status_bursts_and_never_overwrites_answer(self):
+        sent = asyncio.Queue()
+
+        async def send(method, params):
+            await sent.put(params["rich_message"]["html"])
+
+        draft = RichMessageDraft(FakeMessage("hi"), SimpleNamespace(do_api_request=send), time.perf_counter())
+        draft.STATUS_DELAY_SECONDS = 0.03
+        await draft.set_status("Starting")
+        phase = draft._phase_started_at
+        task = asyncio.create_task(draft.run())
+        try:
+            for n in range(5):
+                await draft.set_status(f"Read {n} pages")
+            self.assertEqual(phase, draft._phase_started_at)
+            self.assertIn("Read 4 pages", await asyncio.wait_for(sent.get(), 1))
+            await draft.add_text("Verified. ")
+            await draft.set_status("Late event")
+            self.assertEqual(draft._status, "")
+            self.assertIn("Verified.", await asyncio.wait_for(sent.get(), 1))
+        finally:
+            await draft.finish()
+            await asyncio.wait_for(task, 1)
+
     async def test_paused_draft_flushes_first_word_then_research_without_sources(self):
         sent = asyncio.Queue()
         async def send(method, params):

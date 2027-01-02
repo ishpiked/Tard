@@ -29,7 +29,7 @@ from services.crawler import WebCrawler
 from services.routing import Decision, decide
 from services.songs import SongError, Songs, song_request
 from services.search import SearchClient, SearchOutcome, SearchResult, resolve_search_citations
-from services.speech import (ORPHEUS, WHISPER, _chunks, reading_request, recording_turn, speak,
+from services.speech import (ORPHEUS, WHISPER, _chunks, deliver_voice, reading_request, recording_turn, speak,
                              spoken_answer, voice_request)
 
 
@@ -94,10 +94,14 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.speech.time.monotonic", return_value=500):
             turn("record a vn for me")
             last = {"at": 475, "speaker": 12, "assistant": {"content": "The last answer."}}
+            self.assertEqual(turn("aye bruh, i need a vn", previous=last),
+                             ("reading", "The last answer.", Performance()))
+            self.assertIsNone(turn("aye bruh, i need a vn", speaker=13, previous=last))
             self.assertEqual(turn("turn your last answer into a vn", previous=last),
                              ("reading", "The last answer.", Performance()))
             turn("record a vn for me")
         with patch("services.speech.time.monotonic", return_value=621):
+            self.assertIsNone(turn("aye bruh, i need a vn", previous=last))
             self.assertIsNone(turn("next sentence"))
 
     async def test_stream_applies_final_token_count_to_request_budget(self):
@@ -753,7 +757,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             search.return_value = SearchOutcome(status, results, "the top headline of today")
             with (patch("handlers.chat._keep_typing", AsyncMock()),
                   patch("handlers.chat.send_answer", AsyncMock(return_value=(1,))) as send,
-                  patch("services.speech.speak", wraps=speak) as synth):
+                  patch("services.speech._edge_speech", side_effect=asyncio.TimeoutError) as synth):
                 await chat(update, context)
                 self.assertEqual(synth.await_count, int(status == "ok"))
             search.assert_awaited_once()
@@ -823,11 +827,68 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("caption", message.reply_voice.await_args.kwargs)
         send.assert_not_called()
 
+    async def test_edge_stream_reaches_telegram_without_groq(self):
+        audio = io.BytesIO()
+        with av.open(audio, "w", format="mp3") as target, av.open(io.BytesIO(_wav())) as source:
+            stream = target.add_stream("libmp3lame", rate=24000)
+            stream.layout = "mono"
+            for frame in [*source.decode(audio=0), None]:
+                for packet in stream.encode(frame):
+                    target.mux(packet)
+
+        async def chunks():
+            yield {"type": "SentenceBoundary", "text": "Unused"}
+            yield {"type": "audio", "data": audio.getvalue()[:100]}
+            yield {"type": "audio", "data": audio.getvalue()[100:]}
+
+        message = _message(text="now read it out aloud", reply_to_message=_message(text="Only this line."))
+        with (patch("services.speech.edge_tts.Communicate") as edge,
+              patch("handlers.chat._keep_typing", AsyncMock())):
+            edge.return_value.stream = chunks
+            await chat(*self.conversation(message, NS(groq=None)))
+        self.assertEqual(edge.call_args.args, ("Only this line.",))
+        self.assertEqual(edge.call_args.kwargs["voice"], "en-US-AndrewMultilingualNeural")
+        message.reply_voice.assert_awaited_once()
+        with av.open(io.BytesIO(message.reply_voice.await_args.kwargs["voice"])) as note:
+            self.assertEqual(note.streams.audio[0].codec.name, "opus")
+            self.assertGreater(sum(f.samples for f in note.decode(audio=0)), 0)
+        message.reply_text.assert_not_awaited()
+
+    async def test_edge_takes_over_only_unsent_notes_and_never_retries_upload(self):
+        message = _message()
+        message.reply_voice.side_effect = [NS(message_id=12), NS(message_id=13), TimedOut()]
+        with (patch("services.speech.speak", side_effect=[b"first", asyncio.TimeoutError]) as primary,
+              patch("services.speech._edge_speech", return_value=b"next") as edge,
+              patch("services.speech._NOTE_CHARS", 10)):
+            ids, tail = await deliver_voice(message, NS(groq=True), "First one. Next one. Last one.")
+        self.assertEqual(ids, (12, 13))
+        self.assertEqual(tail, "Last one.")
+        self.assertEqual(primary.await_count, 2)
+        self.assertEqual([c.args[0] for c in edge.await_args_list], ["Next one.", "Last one."])
+        self.assertEqual(message.reply_voice.await_count, 3)
+
+    async def test_bad_audio_uses_clean_script_and_cancellation_does_not_retry(self):
+        async def broken():
+            yield {"type": "audio", "data": b"invalid"}
+
+        clients = self.clients(lambda r: httpx.Response(200, content=b"invalid"), "groq", backup=False)
+        message = _message()
+        with patch("services.speech.edge_tts.Communicate") as edge:
+            edge.return_value.stream = broken
+            self.assertEqual(await deliver_voice(message, clients, "[whisper] Hello."), ((), "Hello."))
+            self.assertEqual(edge.call_args.args, ("Hello.",))
+            with patch("services.speech.speak", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await deliver_voice(message, clients, "Cancelled.")
+            edge.assert_called_once()
+        message.reply_voice.assert_not_awaited()
+
     async def test_missing_groq_does_not_silently_claim_voice_delivery(self):
         clients = self.clients(lambda request: _stream("Testing, one two."), "munito")
         message = _message(text="send a vn")
         update, context = self.conversation(message, clients)
-        with patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()) as send:
+        with (patch("handlers.chat._keep_typing", AsyncMock()), patch("handlers.chat.send_answer", AsyncMock()) as send,
+              patch("services.speech._edge_speech", side_effect=asyncio.TimeoutError)):
             await chat(update, context)
         self.assertIn("couldn't send", send.await_args.args[1])
         message.reply_voice.assert_not_awaited()
@@ -852,6 +913,22 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                     generate.assert_awaited_once()
                     self.assertEqual(send.await_args.args[1], "I like trains.")
         self.assertEqual([json.loads(r.content)["voice"] for r in self.calls], ["daniel"] * 2)
+
+    async def test_edge_fallback_strips_three_word_cue_and_rejects_empty_audio(self):
+        from services.narration import plain_script
+        from services.speech import SpeechError, _edge_speech
+
+        self.assertEqual(plain_script("[low gravelly whisper] Watch this."), "Watch this.")
+
+        async def empty_stream():
+            yield {"type": "SentenceBoundary", "text": "Ignored"}
+
+        with patch("services.speech.edge_tts.Communicate") as edge:
+            edge.return_value.stream = empty_stream
+            with self.assertRaises(SpeechError):
+                await _edge_speech("[low gravelly whisper] Hello.")
+            self.assertEqual(edge.call_args.args, ("Hello.",))
+            self.assertEqual(edge.call_args.kwargs["voice"], "en-US-AndrewMultilingualNeural")
 
     async def test_router_checks_native_video_and_preserves_public_scope(self):
         calls = []

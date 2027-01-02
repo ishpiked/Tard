@@ -255,6 +255,8 @@ async def chat(
             )
             lookup = None
             try:
+                # Let the chat action start even when routing completes synchronously.
+                await asyncio.sleep(0)
                 history = conversation_history(context, update)
                 history_version = conversation_version(context, update)
                 username = getattr(context.bot, "username", None)

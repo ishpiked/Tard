@@ -165,7 +165,7 @@ def should_swarm_research(request) -> bool:
         return True
     if getattr(getattr(request, "understanding", None), "domain", "") in {"academic", "product"}:
         return True
-    if intent in {"comparison", "news"}:
+    if intent in {"comparison", "news", "technical"}:
         return True
     if intent == "sports" and (detect_sports_league(request.query) or wants_fixture(request.query)):
         return True
@@ -244,6 +244,26 @@ def plan_related_queries(request) -> tuple[str, ...]:
             f"{core} survey benchmark",
             f"{core} recent findings",
         ])
+    elif re.search(r"\b(?:symptoms?|treatments?|medications?|vaccines?|dosage|side effects?|disease)\b", query, re.I):
+        candidates.extend([
+            f"{core} clinical guidelines evidence",
+            f"{core} risks benefits research",
+        ])
+    elif re.search(r"\b(?:lawsuit|court ruling|regulation|gdpr|statute|bill|act|legislation)\b", query, re.I):
+        candidates.extend([
+            f"{core} official text summary",
+            f"{core} impact compliance analysis",
+        ])
+    elif re.search(r"\b(?:earnings|ipo|inflation|gdp|interest rate|fed|rbi|ecb|acquisition|merger|layoffs)\b", query, re.I):
+        candidates.extend([
+            f"{core} financial results figures",
+            f"{core} market reaction outlook",
+        ])
+    elif re.search(r"\b(?:movie|film|series|season|episode|box office|anime|game|ps5|xbox|nintendo|steam|album)\b", query, re.I):
+        candidates.extend([
+            f"{core} release date reviews",
+            f"{core} critical reception details",
+        ])
     else:
         candidates.extend([
             f"{core} key facts overview",
@@ -263,7 +283,7 @@ def plan_related_queries(request) -> tuple[str, ...]:
 def plan_research_angles(
     request,
     *,
-    max_angles: int = 6,
+    max_angles: int = 14,
     include_rasp: bool = True,
     include_reddit: bool = False,
 ) -> tuple[ResearchAngle, ...]:
@@ -312,16 +332,22 @@ def plan_research_angles(
     ))
 
     info = getattr(request, "understanding", None)
+    max_angles = max(2, min(24, int(max_angles)))
     if info and info.plan:
         # Keep the requested fact intact even when a provider normally reduces
         # questions to an entity name. Try the alternate on an independent index.
         core = topic = query
         add("public_question", query, "rasp" if include_rasp else "mwmbl")
         add("public_alternate", info.variants[0], "mwmbl")
+        if info.plan.properties:
+            for idx, variant in enumerate(info.variants[2:]):
+                add(f"property_{idx}", variant, "rasp" if include_rasp else "mwmbl")
     if info and info.domain == "academic" and info.questions:
         for idx, variant in enumerate(info.variants):
             add(f"paper_{idx}", variant, "openalex")
             add(f"study_{idx}", variant, "rasp" if include_rasp else "mwmbl")
+        for idx, variant in enumerate(info.variants[:3]):
+            add(f"preprint_{idx}", variant, "arxiv")
         add("study_reporting", entity, "bing_news")
         return tuple(angles[:max_angles])
     if info and info.relation:
@@ -395,10 +421,21 @@ def plan_research_angles(
                 for idx, variant in enumerate(info.variants):
                     add(f"source_{idx}", variant, "rasp" if include_rasp else "mwmbl")
             add("side_b", right, "wiki")
+            # Search both sides separately even if direct comparisons are scarce.
+            for idx, side in enumerate(pair):
+                add(f"indexed_side_{idx}", side, "mwmbl")
             add("bing_compare", f"{left} vs {right}", "bing_news")
             add("ddg_compare", f"{left} vs {right}", "ddg")
             if include_rasp and related_queries:
                 add("compare_depth", related_queries[0], "rasp")
+            if info and info.domain == "technical":
+                add("compare_qa", f"{left} {right}", "stackexchange")
+                add("compare_pkg_a", left, "package")
+                add("compare_pkg_b", right, "package")
+                add("compare_gh", f"{left} {right}", "github")
+            if len(related_queries) >= 2:
+                add("compare_news_depth", related_queries[1], "yahoo_news", recent=wants_recent)
+            add("compare_gnews", f"{left} vs {right}", "gnews", recent=wants_recent, section=section)
         else:
             if include_rasp:
                 add("web_core", core, "rasp")
@@ -485,6 +522,12 @@ def plan_research_angles(
             add("live_discussion", entity if entity else "technology", "hn", recent=False)
         elif entity:
             add("entity_context", entity, "wiki")
+        if info and info.domain in {"health", "academic"}:
+            add("news_scholarly", search_q, "openalex")
+        add("news_ddg", search_q, "ddg")
+        add("news_mwmbl", search_q, "mwmbl")
+        if section in {"business", "science", "technology"}:
+            add("news_hn", search_q, "hn", recent=True)
         if include_reddit and entity:
             add("reddit_news", entity, "reddit")
     elif intent == "technical":
@@ -499,12 +542,16 @@ def plan_research_angles(
         add("dev_articles", tech_q, "devto")
         add("engineering_notes", tech_q, "hn", recent=wants_recent)
         add("bing_tech", tech_q, "bing_news")
+        add("yahoo_tech", tech_q, "yahoo_news", recent=wants_recent)
+        add("ddg_tech", tech_q, "ddg")
+        add("tech_index", tech_q, "mwmbl")
         add("reference", entity or tech_q, "wiki")
         if include_reddit:
             add("reddit_tech", tech_q, "reddit")
         if include_rasp and requires_multiple and related_queries:
             add("tech_depth", related_queries[0], "rasp")
     else:
+        domain = getattr(info, "domain", "") if info else ""
         if include_rasp:
             add("web_core", core, "rasp")
         add("background", topic, "wiki")
@@ -515,15 +562,25 @@ def plan_research_angles(
         add("ddg_instant", core, "ddg")
         add("yahoo_web", core, "yahoo_news", recent=wants_recent)
         add("entity_facts", topic, "wikidata")
-        if wants_recent or requires_multiple:
+        add("web_index", core, "mwmbl")
+        if domain in {"health", "academic"}:
+            add("scholarly_health", core, "openalex")
+        if domain in {"business", "legal", "government", "entertainment"}:
+            pub_sec = "business" if domain == "business" else section
+            add("publisher_domain", topic, "publisher_rss", recent=wants_recent, section=pub_sec)
+        if wants_recent or requires_multiple or domain in {"health", "legal", "business", "entertainment", "product", "community"}:
             add("recent_coverage", topic, "gnews", recent=True, section=section)
-        if wants_community and include_rasp:
+        if related_queries:
+            add("related_bing", related_queries[0], "bing_news", recent=wants_recent)
+        if (wants_community or domain == "product") and include_rasp:
             add("reviews_tradeoffs", f"{topic} reviews pros cons", "rasp")
         elif include_rasp and requires_multiple and related_queries:
             add("web_depth", related_queries[0], "rasp")
 
-    # Keep total bounded while prioritizing Reddit when explicitly requested.
-    cap = max(2, min(10, int(max_angles)))
+    # Cross-check a screened alternate on a different index for deeper research.
+    if info and info.variants and (requires_multiple or info.plan) and entity:
+        add("alternate_index", info.variants[0], "mwmbl")
+    cap = max_angles
     if include_reddit and wants_community:
         reddit_angles = [a for a in angles if a.kind == "reddit"]
         other_angles = [a for a in angles if a.kind != "reddit"]
@@ -694,8 +751,19 @@ def plan_linked_angles(
 
     info = getattr(request, "understanding", None)
     if info and info.plan:
+        if info.plan.properties:
+            for idx, variant in enumerate(info.variants[2:]):
+                add(ResearchAngle(f"linked_property_{idx}", variant, "mwmbl"))
+                if info.current:
+                    add(ResearchAngle(f"linked_reporting_{idx}", variant, "bing_news", recent=True))
         for idx, variant in enumerate(info.variants):
-            for provider in (("rasp", "mwmbl", "bing_news") if include_rasp else ("mwmbl", "bing_news", "ddg")):
+            providers = ["rasp", "mwmbl"] if include_rasp else ["mwmbl"]
+            if info.domain == "technical":
+                providers.append("stackexchange")
+            if info.domain == "academic":
+                providers.append("openalex")
+            providers.extend(("bing_news", "ddg") if info.current else ("ddg", "bing_news"))
+            for provider in providers:
                 add(ResearchAngle(f"linked_{provider}_{idx}", variant, provider, recent=info.current))
         return tuple(angles[:max_angles]), ()
 
@@ -717,6 +785,12 @@ def plan_linked_angles(
             add(ResearchAngle(f"linked_coverage_{idx}", variant, kind, recent=not monthly))
         return tuple(angles[:max_angles]), ()
 
+    if info and info.questions:
+        for idx, variant in enumerate(info.variants):
+            for kind in ("mwmbl", "openalex", "arxiv"):
+                add(ResearchAngle(f"linked_{kind}_{idx}", variant, kind))
+        return tuple(angles[:max_angles]), ()
+
     if len(existing_hits) < 2 and entity and intent in {"general", "technical", "news", "product"}:
         # Recover from irrelevant results with the screened subject and a
         # different source type, including when no paid search service is set.
@@ -726,6 +800,8 @@ def plan_linked_angles(
             add(ResearchAngle("linked_source", variants[0], "rasp" if include_rasp else "mwmbl"))
         if intent != "technical":
             add(ResearchAngle("linked_reporting", entity, "bing_news", recent=True))
+        for idx, variant in enumerate(variants[:3]):
+            add(ResearchAngle(f"linked_index_{idx}", variant, "mwmbl"))
 
     for gap in plan_gap_angles(request, existing_hits, include_reddit=include_reddit):
         add(gap)
@@ -847,7 +923,7 @@ def recovery_angles(request, seen, *, searxng=False):
         if key not in used and len(query) <= 230:
             angles.append(ResearchAngle(f"recovery_{len(angles)}", query, kind))
             used.add(key)
-    return tuple(angles[:4])
+    return tuple(angles[:6])
 
 
 def select_linked_pages(
@@ -981,18 +1057,23 @@ async def run_swarm_wave_detailed(
     stop_on_schedule=False,
     standings_ready=None,
     headlines_ready=None,
+    on_progress=None,
+    coverage_ready=None,
     max_concurrent: int = 8,
 ) -> tuple[dict[str, list[FallbackHit]], list[str], int]:
     """Run all angles concurrently and return hits keyed by angle name for RRF fusion."""
     if not angles:
         return {}, [], 0
     sem = asyncio.Semaphore(max(1, max_concurrent))
+    started = 0
 
     async def run_one(angle: ResearchAngle) -> tuple[str, list[FallbackHit]]:
+        nonlocal started
         async with sem:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.4:
-                return angle.name, []
+                return None
+            started += 1
             try:
                 if angle.kind == "rasp":
                     hits = await rasp_runner(angle.query, deadline) if rasp_runner else []
@@ -1102,38 +1183,37 @@ async def run_swarm_wave_detailed(
     tasks = [asyncio.create_task(run_one(a)) for a in angles]
     try:
         loop = asyncio.get_running_loop()
-        if headlines_ready:
-            pending = set(tasks)
-            hits = []
-            while pending and loop.time() < deadline:
-                done, pending = await asyncio.wait(
-                    pending, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in done:
-                    if not task.cancelled():
-                        hits.extend(task.result()[1])
-                if pending and headlines_ready(hits):
-                    # Keep the remaining time for opening the articles.
-                    deadline = min(deadline, loop.time() + 0.15)
-                    break
-        if standings_ready:
-            table = next((t for t, a in zip(tasks, angles) if a.kind == "standings"), None)
-            if table:
-                await asyncio.wait([table], timeout=max(0, deadline - loop.time()))
-                if table.done() and not table.cancelled() and standings_ready(table.result()[1]):
-                    # The caller can render the table without any other source.
+        kinds = {task: angle.kind for task, angle in zip(tasks, angles)}
+        pending = set(tasks)
+        hits, completed = [], 0
+        while pending and loop.time() < deadline:
+            done, pending = await asyncio.wait(
+                pending, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            finished_kinds = []
+            for task in done:
+                if task.cancelled() or task.result() is None:
+                    continue
+                completed += 1
+                finished_kinds.append(kinds[task])
+                batch = task.result()[1]
+                hits.extend(batch)
+                if kinds[task] == "standings" and standings_ready and standings_ready(batch):
                     deadline = loop.time()
-        if stop_on_schedule:
-            team = next((t for t, a in zip(tasks, angles) if a.kind == "sports_team"), None)
-            if team:
-                await asyncio.wait([team], timeout=max(0, deadline - loop.time()))
-                if team.done() and not team.cancelled() and any(
-                    h.source == "espn_schedule" for h in team.result()[1]
-                ):
-                    # Give concurrent sources a short grace period once the
-                    # team feed already has a dated answer.
+                if stop_on_schedule and kinds[task] == "sports_team" and any(
+                        h.source == "espn_schedule" for h in batch):
                     deadline = min(deadline, loop.time() + 1.0)
-        await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()))
+            if on_progress and completed:
+                if getattr(on_progress, "_accepts_kinds", False):
+                    await on_progress(completed, len(angles), hits, finished_kinds)
+                else:
+                    await on_progress(completed, len(angles), hits)
+            if pending and headlines_ready and headlines_ready(hits):
+                deadline = min(deadline, loop.time() + 0.15)
+            elif pending and coverage_ready and completed >= len(angles) * 0.6 and coverage_ready(hits):
+                deadline = min(deadline, loop.time() + 0.5)
     finally:
         for task in tasks:
             if not task.done():
@@ -1148,7 +1228,7 @@ async def run_swarm_wave_detailed(
             if hits:
                 succeeded.append(name)
                 by_angle[name] = hits
-    return by_angle, succeeded, len(angles)
+    return by_angle, succeeded, started
 
 
 async def run_swarm_wave(

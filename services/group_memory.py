@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -118,11 +119,13 @@ class GroupMemoryStore:
         self._enabled_cache = {}
         self._chat_state = {}
 
+    @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=5000")
-        return connection
+        # The transaction context commits or rolls back but leaves the handle open.
+        with closing(sqlite3.connect(self.path, timeout=5)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout=5000")
+            yield connection
 
     def _chat_state_for(self, chat_id):
         state = self._chat_state.get(chat_id)

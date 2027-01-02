@@ -2642,7 +2642,7 @@ class WebCrawler:
         self.http_client = http_client or httpx.AsyncClient(
             follow_redirects=False,
             timeout=httpx.Timeout(timeout_seconds, connect=4.5),
-            limits=httpx.Limits(max_connections=18, max_keepalive_connections=8),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             headers={
                 "User-Agent": _USER_AGENT,
                 "Accept": _ACCEPT_HEADER,
@@ -2656,7 +2656,12 @@ class WebCrawler:
         sem = self._host_semaphores.get(key)
         if sem is None:
             if len(self._host_semaphores) >= 128:
-                self._host_semaphores.clear()
+                idle = [
+                    k for k, v in self._host_semaphores.items()
+                    if not v.locked() and getattr(v, "_value", 0) >= _MAX_PER_HOST_CONCURRENT
+                ]
+                for k in idle[:64]:
+                    self._host_semaphores.pop(k, None)
             sem = asyncio.Semaphore(_MAX_PER_HOST_CONCURRENT)
             self._host_semaphores[key] = sem
         return sem
@@ -2676,7 +2681,10 @@ class WebCrawler:
         async with self._robots_locks[hash(origin) % len(self._robots_locks)]:
             rules = self._robots.get(origin)
             if rules is None:
-                rules = await asyncio.wait_for(self._read_policy(origin), min(3, timeout))
+                try:
+                    rules = await asyncio.wait_for(self._read_policy(origin), min(3, timeout))
+                except (asyncio.TimeoutError, httpx.HTTPError):
+                    rules = False
                 self._robots.set(origin, rules, ttl_seconds=30 if rules is False else 900)
         return rules if isinstance(rules, bool) else rules.can_fetch(url, "TardBot")
 
@@ -3108,13 +3116,16 @@ class WebCrawler:
         deadline = deadline or loop.time() + self.timeout_seconds
         started = loop.time()
         page = None
-        try:
-            page = await asyncio.wait_for(self._fetch_page(url, deadline, allow_pdf, cache, state),
-                                          max(0, deadline - loop.time()))
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        if deadline <= loop.time():
             state["status"] = "timeout"
-        except (ValueError, UnicodeError, httpx.HTTPError):
-            state["status"] = "transient_error"
+        else:
+            try:
+                page = await asyncio.wait_for(self._fetch_page(url, deadline, allow_pdf, cache, state),
+                                              deadline - loop.time())
+            except (asyncio.TimeoutError, httpx.TimeoutException):
+                state["status"] = "timeout"
+            except (ValueError, UnicodeError, httpx.HTTPError):
+                state["status"] = "transient_error"
         if page and state.get("truncated"):
             page = replace(page, truncated=True)
         preview = page and page.source_adapter == "preview"
@@ -3342,6 +3353,7 @@ class WebCrawler:
         straggler_grace_seconds: float = 1.5,
         failures=None,
         cache=True,
+        on_progress=None,
     ) -> dict[str, CrawledPage]:
         from services.planner import canonicalize_url
         unique_urls = []
@@ -3403,6 +3415,8 @@ class WebCrawler:
                     if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs
                             or (res.text and res.source_adapter in {"json", "xml", "jsonld"})):
                         pages[url] = res
+                if on_progress:
+                    await on_progress(len(unique_urls) - len(pending), len(unique_urls), len(pages))
                 if grace_deadline is None and len(pages) >= target_ready and pending:
                     grace_deadline = loop.time() + straggler_grace_seconds
                     if deadline is not None:
@@ -3524,7 +3538,7 @@ async def fetch_weather_fallback(
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-            "forecast_days": 5,
+            "forecast_days": 8,
             "timezone": "auto",
         },
         timeout=min(4.5, remaining),
@@ -3552,7 +3566,7 @@ async def fetch_weather_fallback(
         maxs = daily.get("temperature_2m_max") or []
         probs = daily.get("precipitation_probability_max") or []
         codes = daily.get("weather_code") or []
-        for idx, day in enumerate(times[:5]):
+        for idx, day in enumerate(times[:8]):
             lo = f"{mins[idx]} C" if idx < len(mins) else "n/a"
             hi = f"{maxs[idx]} C" if idx < len(maxs) else "n/a"
             rain = f"{probs[idx]}%" if idx < len(probs) and probs[idx] is not None else "n/a"
@@ -3712,9 +3726,9 @@ async def fetch_bbc_rss_fallback(
         return []
     hits = []
     for item in root.findall(".//item")[:25]:
-        title = _clean_ws(item.findtext("title", ""))
+        title = _clean_ws(unescape(item.findtext("title", "")))
         link = _clean_ws(item.findtext("link", ""))
-        desc = _clean_ws(item.findtext("description", ""))
+        desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
         pub = _parse_date(item.findtext("pubDate", ""))
         if title and link:
             hits.append(FallbackHit(
@@ -3766,12 +3780,12 @@ async def fetch_google_news_rss_fallback(
         return []
     hits = []
     for item in root.findall(".//item")[:limit]:
-        title = _clean_ws(item.findtext("title", ""))
+        title = _clean_ws(unescape(item.findtext("title", "")))
         link = _clean_ws(item.findtext("link", ""))
         pub = _parse_date(item.findtext("pubDate", ""))
         source_el = item.find("source")
-        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
-        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        publisher = _clean_ws(unescape(source_el.text)) if source_el is not None and source_el.text else ""
+        desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
         if publisher and title.endswith(f" - {publisher}"):
             title = title[: -(len(publisher) + 3)].strip()
         if not title or not link:
@@ -4784,6 +4798,12 @@ def _unwrap_redirect_url(url: str) -> str:
                 target = unquote(m.group(1))
                 if target and is_safe_public_url(target):
                     return target
+        if host.endswith("google.com") and parsed.path == "/url":
+            from urllib.parse import parse_qs
+            qs = parse_qs(parsed.query)
+            target = (qs.get("q") or qs.get("url") or [""])[0]
+            if target and is_safe_public_url(target):
+                return target
     except ValueError:
         pass
     return url
@@ -4814,13 +4834,13 @@ async def fetch_bing_news_rss_fallback(
         return []
     hits = []
     for item in root.findall(".//item")[:limit]:
-        title = _clean_ws(item.findtext("title", ""))
+        title = _clean_ws(unescape(item.findtext("title", "")))
         raw_link = _clean_ws(item.findtext("link", ""))
         link = _unwrap_redirect_url(raw_link)
-        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
         pub = _parse_date(item.findtext("pubDate", ""))
         source_el = item.find("{http://www.bing.com/news}Source")
-        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
+        publisher = _clean_ws(unescape(source_el.text)) if source_el is not None and source_el.text else ""
         if title and link and is_safe_public_url(link):
             content = desc[:1000] if desc else title
             if publisher and publisher.lower() not in content.lower():
@@ -4861,13 +4881,13 @@ async def fetch_yahoo_news_rss_fallback(
         return []
     hits = []
     for item in root.findall(".//item")[:limit]:
-        title = _clean_ws(item.findtext("title", ""))
+        title = _clean_ws(unescape(item.findtext("title", "")))
         raw_link = _clean_ws(item.findtext("link", ""))
         link = _unwrap_redirect_url(raw_link)
-        desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+        desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
         pub = _parse_date(item.findtext("pubDate", ""))
         source_el = item.find("source")
-        publisher = _clean_ws(source_el.text) if source_el is not None and source_el.text else ""
+        publisher = _clean_ws(unescape(source_el.text)) if source_el is not None and source_el.text else ""
         if title and link and is_safe_public_url(link):
             content = desc[:1000] if desc else title
             if publisher and publisher.lower() not in content.lower():
@@ -4969,9 +4989,9 @@ async def fetch_publisher_rss_fallback(
             # Handle RDF RSS 1.0 (e.g. DW News)
             rdf_ns = {"rss": "http://purl.org/rss/1.0/", "dc": "http://purl.org/dc/elements/1.1/"}
             for item in root.findall("rss:item", rdf_ns)[:10]:
-                t = _clean_ws(item.findtext("rss:title", "", rdf_ns))
+                t = _clean_ws(unescape(item.findtext("rss:title", "", rdf_ns)))
                 link = _clean_ws(item.findtext("rss:link", "", rdf_ns))
-                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("rss:description", "", rdf_ns)))
+                desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("rss:description", "", rdf_ns))))
                 pub = _parse_date(item.findtext("dc:date", "", rdf_ns))
                 if t and link and is_safe_public_url(link):
                     out.append(FallbackHit(
@@ -4985,13 +5005,13 @@ async def fetch_publisher_rss_fallback(
                     ))
         if items:
             for item in items[:10]:
-                t = _clean_ws(item.findtext("title", ""))
+                t = _clean_ws(unescape(item.findtext("title", "")))
                 link = _clean_ws(item.findtext("link", ""))
                 if not link:
                     guid = item.find("guid")
                     if guid is not None and guid.get("isPermaLink", "true").lower() == "true":
                         link = _clean_ws(guid.text or "")
-                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+                desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
                 pub = (_parse_date(item.findtext("pubDate", ""))
                        or _parse_date(item.findtext("{http://purl.org/dc/elements/1.1/}date", "")))
                 if t and link and is_safe_public_url(link):
@@ -5007,7 +5027,7 @@ async def fetch_publisher_rss_fallback(
         elif not out:
             ns = {"atom": "http://www.w3.org/2005/Atom"}
             for entry in root.findall("atom:entry", ns)[:10]:
-                t = _clean_ws(entry.findtext("atom:title", "", ns))
+                t = _clean_ws(unescape(entry.findtext("atom:title", "", ns)))
                 link = next((el.get("href") for el in entry.findall("atom:link", ns)
                              if el.get("rel", "alternate") == "alternate" and el.get("href")
                              and el.get("type", "text/html") in {"text/html", "application/xhtml+xml"}), "")
@@ -5016,7 +5036,7 @@ async def fetch_publisher_rss_fallback(
                         link = urljoin(feed_url, link.strip())
                     except ValueError:
                         continue
-                desc = _clean_ws(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns)))
+                desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns))))
                 pub = _parse_date(entry.findtext("atom:published", "", ns) or entry.findtext("atom:updated", "", ns))
                 if t and link and is_safe_public_url(link):
                     out.append(FallbackHit(
@@ -5595,9 +5615,9 @@ async def fetch_tech_rss_fallback(
         items = root.findall(".//item")
         if items:
             for item in items[:10]:
-                t = _clean_ws(item.findtext("title", ""))
+                t = _clean_ws(unescape(item.findtext("title", "")))
                 link = _clean_ws(item.findtext("link", ""))
-                desc = _clean_ws(re.sub(r"<[^>]+>", " ", item.findtext("description", "")))
+                desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", ""))))
                 pub = _parse_date(item.findtext("pubDate", ""))
                 if t and link and is_safe_public_url(link):
                     out.append(FallbackHit(
@@ -5611,10 +5631,23 @@ async def fetch_tech_rss_fallback(
         else:
             ns = {"atom": "http://www.w3.org/2005/Atom"}
             for entry in root.findall("atom:entry", ns)[:10]:
-                t = _clean_ws(entry.findtext("atom:title", "", ns))
-                link_el = entry.find("atom:link", ns)
-                link = _clean_ws(link_el.get("href", "")) if link_el is not None else ""
-                desc = _clean_ws(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns)))
+                t = _clean_ws(unescape(entry.findtext("atom:title", "", ns)))
+                link = next(
+                    (
+                        el.get("href", "").strip()
+                        for el in entry.findall("atom:link", ns)
+                        if el.get("rel", "alternate") == "alternate"
+                        and el.get("href")
+                        and el.get("type", "text/html") in {"text/html", "application/xhtml+xml"}
+                    ),
+                    "",
+                )
+                if link:
+                    try:
+                        link = urljoin(feed_url, link)
+                    except ValueError:
+                        continue
+                desc = _clean_ws(unescape(re.sub(r"<[^>]+>", " ", entry.findtext("atom:summary", "", ns) or entry.findtext("atom:content", "", ns))))
                 pub = _parse_date(entry.findtext("atom:published", "", ns) or entry.findtext("atom:updated", "", ns))
                 if t and link and is_safe_public_url(link):
                     out.append(FallbackHit(
@@ -5628,7 +5661,8 @@ async def fetch_tech_rss_fallback(
         return out
 
     batches = await asyncio.gather(*(load_feed(n, u) for n, u in _TECH_RSS_FEEDS), return_exceptions=True)
-    combined = [h for b in batches if isinstance(b, list) for h in b]
+    feeds_with_hits = [b for b in batches if isinstance(b, list)]
+    combined = [hit for row in zip_longest(*feeds_with_hits) for hit in row if hit]
     if query:
         q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology"}
         if q_terms:
@@ -5799,6 +5833,8 @@ async def run_fallback_providers(
     intent: str = "general",
     categories: str = "general",
     deadline: float,
+    additional=(),
+    on_progress=None,
 ) -> list[FallbackHit]:
     """Run intent-appropriate keyless public sources concurrently across diverse domains."""
     search_q = condense_search_query(query, entity, intent=intent, categories=categories)
@@ -5877,12 +5913,25 @@ async def run_fallback_providers(
         if intent == "comparison":
             tasks.append(fetch_wikipedia_fallback(client, search_q, deadline, limit=2))
 
+    tasks.extend(additional)
     if not tasks:
         return []
     # Preserve completed providers even when another feed stalls until the deadline.
     workers = [asyncio.create_task(task) for task in tasks]
     try:
-        await asyncio.wait(workers, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        pending, hits = set(workers), []
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            if on_progress:
+                for task in done:
+                    if not task.cancelled() and not task.exception() and isinstance(task.result(), list):
+                        hits.extend(task.result())
+                await on_progress(len(workers) - len(pending), len(workers), hits)
     finally:
         for worker in workers:
             if not worker.done():

@@ -61,7 +61,7 @@ from services.direct_urls import (
     rank_discovered_articles,
 )
 from services.intent import (
-    acknowledgement, greeting_or_math, local_task, lookup_start, mask_quotes, request_body,
+    acknowledgement, greeting_or_math, local_task, lookup_start, mask_quotes, presentation_body, request_body,
     skip_lookup, unquote_query,
 )
 from services.planner import canonicalize_url, extract_public_urls, is_offline_request
@@ -114,6 +114,9 @@ _AUTOMATIC_SEARCH = re.compile(
     r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?) (?:to|in) "
     r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?)|"
     r"market\s*cap|stock\s+price|share\s+price|spot\s+price|toncoin|crypto|"
+    r"stocks?|ticker|nasdaq|nyse|s&p\s*500|dow\s+jones|nifty|sensex|ipo|earnings|inflation|gdp|interest\s+rates?|"
+    r"cve-\d{4}-\d+|net\s+worth|population\s+of|capital\s+of|box\s+office|who\s+won|winner\s+of|"
+    r"kya\s+hua|taza\s+khabar|aaj\s+ki\s+khabar|kitna\s+hai|kaun\s+hai|kab\s+hai|"
     r"source|sources|citation|citations|reference|references"
     r")\b",
     re.IGNORECASE,
@@ -144,9 +147,13 @@ _FACT_QUESTION = re.compile(
     r"can|will|tell me about|explain|kya|kaun|kab)\b|[?？]$", re.I,
 )
 _PRIVATE = re.compile(
-    r"[@\\\x60]|\b(?:https?://|www\.|t\.me/)|(?:\d[ -]?){8}|"
-    r"\b(?:my|mine|our|ours|your|yours|we|password|passcode|secret|api[ _-]?key|"
-    r"token|otp|this (?:group|chat|conversation|message)|group chat|chat history)\b", re.I,
+    r"[@\\\x60]|\b(?:https?://|www\.|t\.me/)|\b(?<!CVE-)(?<!cve-)(?:\d[ -]?){8}|"
+    r"\b(?:my|mine|our|ours|your|yours|we|passcode|api[ _-]?key|otp|"
+    r"this (?:group|chat|conversation|message)|group chat|chat history)\b|"
+    r"\b(?:password(?!\s+(?:manager|managers|hashing|policy|policies|generator|security|reset|requirements?|strength))|"
+    r"secret(?!\s+(?:manager|service|invasion|history|sauce))|"
+    r"(?<!crypto )(?<!utility )(?<!governance )(?<!solana )(?<!ethereum )(?<!bitcoin )(?<!jwt )(?<!oauth )(?<!context )(?<!llm )(?<!max )(?<!refresh )(?<!session )(?<!csrf )token(?!\s+(?:price|prices|limit|limits|count|size|bucket|omics|sale|supply|burn|swap|market|launch|expiry|expiration|window|budget|usage|cost|costs|pricing)))\b",
+    re.I,
 )
 _CONTEXTUAL_PRONOUN = re.compile(
     r"\b(?:their|its|his|her|they|it)\b",
@@ -165,10 +172,14 @@ _FOLLOW_UP_LOOKUP = re.compile(
 
 _WEATHER_TERMS = r"(?:weather|forecast|temperature|rain(?:ing)?|snow(?:ing)?|wind|humidity)"
 _WEATHER_QUERY = re.compile(rf"\b{_WEATHER_TERMS}\b", re.I)
+_FORECAST_DATE = (
+    r"(?:the day after tomorrow|tomorrow (?:morning|evening)|today(?:'s)?|tomorrow|tonight|"
+    r"this (?:morning|evening|weekend|week)|(?:on |this |next )?"
+    r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|aaj|kal)"
+)
 _FORECAST_PERIOD = re.compile(
     r"(?:(?:and|how about|what about|what of|for|no,? i meant)\s+)?"
-    r"(?:for )?(today|tomorrow|tonight|this (?:morning|evening)|tomorrow (?:morning|evening)|"
-    r"the day after tomorrow|kal|aaj)(?: instead)?[.!?]*", re.I,
+    rf"(?:for )?({_FORECAST_DATE})(?: instead)?[.!?]*", re.I,
 )
 _SPORTS_SCORE_QUERY = re.compile(
     r"\b(?:score|scores|result|results|live|match|matches|game|games|fixture|fixtures|"
@@ -267,6 +278,41 @@ class SearchProgress:
     query_label: str = ""
     result_count: int = 0
     domains: tuple = ()
+    completed: int = 0
+    total: int = 0
+    source_label: str = ""
+    wave: int = 0
+
+
+_ANGLE_LABELS = {
+    "rasp": "Web",
+    "searxng": "SearXNG",
+    "mwmbl": "Mwmbl",
+    "wiki": "Wikipedia",
+    "wikidata": "Wikidata",
+    "hn": "Hacker News",
+    "arxiv": "arXiv",
+    "openalex": "OpenAlex",
+    "bbc": "BBC News",
+    "gnews": "Google News",
+    "bing_news": "Bing News",
+    "yahoo_news": "Yahoo News",
+    "publisher_rss": "Publishers",
+    "tech_rss": "Tech Feeds",
+    "ddg": "DuckDuckGo",
+    "github": "GitHub",
+    "package": "Registry",
+    "mdn": "MDN",
+    "devto": "DEV.to",
+    "stackexchange": "StackExchange",
+    "reddit": "Reddit",
+    "standings": "ESPN",
+    "scoreboard": "ESPN",
+    "sports_team": "ESPN",
+    "club_history": "Records",
+    "market": "Market Data",
+    "market_overview": "Market Data",
+}
 
 
 _LOOKUP = re.compile(
@@ -618,13 +664,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
         return None
     # Layout instructions stay in the model request, never in location or product fields.
     if masked == body:
-        suffix = r"(?:\s+with\s+[^,?!.\d]{1,70})?" if _NEWS_CATEGORY.search(body) else ""
-        body = masked = re.sub(
-            r"(?:,\s*|\s+)(?:in|as|using) (?:a |an )?(?:compact |short )?"
-            r"(?:table|(?:\d+ )?(?:bullets?|bullet points?|sentences?|words)|plain text|list)"
-            + suffix + r"[.!?]*$",
-            "", body, flags=re.I,
-        )
+        body = masked = presentation_body(body)[0]
     if period := _FORECAST_PERIOD.fullmatch(body):
         prior = _latest_prior_request(prior_messages)
         if prior and _WEATHER_QUERY.search(prior) and (location := _extract_weather_location(prior)):
@@ -651,8 +691,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if purpose == "retry" or _RETRY.fullmatch(body):
         return prior_lookup(prior_messages)
     if purpose == "headlines" and body == masked:
-        presentation = getattr(decision, "visual", False) or getattr(decision, "layout", "")
-        if (_NEWS_CATEGORY.search(body) and not (presentation and _entity_from_query(body))
+        if (_NEWS_CATEGORY.search(body)
                 and not re.search(r"\b(?:i|we|me|you|said|told)\b", body, re.I)):
             return _make_request(body, research=True)
         return _make_request("world news today", research=True)
@@ -726,7 +765,20 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
         public_question,
         flags=re.I,
     )
-    if re.search(r"\b(?:i|me|you)\b", public_question, re.I):
+    reference = re.fullmatch(
+        r"where (?:can|do) i (?:find|get|read) (?:the )?"
+        r"((?:official|original) (?:docs|documentation|sources?|reports?|studies|data) (?:for|on|about) .+)",
+        public_question, re.I,
+    )
+    if reference and masked == body:
+        public_question = body = masked = reference[1]
+    if re.search(
+        r"\b(?:me|you)\b|(?<!\bWar )(?<!\bWorld War )(?<!\bPart )(?<!\bAct )(?<!\bChapter )(?<!\bBook )"
+        r"(?<!\bHenry )(?<!\bElizabeth )(?<!\bCharles )(?<!\bGeorge )(?<!\bLouis )(?<!\bPope )"
+        r"(?<!\bJohn )(?<!\bPaul )(?<!\bRichard )(?<!\bEdward )(?<!\bJames )(?<!\bPhilip )"
+        r"(?<!\bVol\. )(?<!\bVolume )(?<!\bTier )(?<!\bPhase )(?<!\bMark )(?<!\bGen )\b[Ii]\b(?!\s+(?:of|was|had|is))",
+        public_question,
+    ):
         return None
     if (re.match(r"^(?:find (?:me )?(?:the )?(?:original|recent|published|scientific)|"
                  r"investigate|compare coverage|what happened in|what are the latest|best selling)\b", body, re.I)
@@ -887,18 +939,31 @@ def semantic_request(text, prior_messages, decision):
         return None
     # Hold on to explicit dates and version numbers. A changed subject must
     # appear in the current turn. No model supplied links or search operators.
-    constraints = re.sub(r"\b\d{1,2}\s+(?:bullets?|bullet points?|sentences?|words)\b", "", text, flags=re.I)
+    constraints = re.sub(r"\b\d{1,2}\s+(?:bullets?|bullet points?|sentences?|words)\b", "",
+                         presentation_body(text)[0], flags=re.I)
     numbers = set(re.findall(r"\b\d+(?:\.\d+)*\b", constraints))
     if not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.query)):
         return None
     if prior and not (_query_terms(prior) & _query_terms(plan.query)):
         return None
-    if plan.alternate and (not mentions(subject, plan.alternate)
+    if plan.alternate and (plan.alternate.casefold() == plan.query.casefold() or not mentions(subject, plan.alternate)
                            or not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.alternate))):
         plan = replace(plan, alternate="")
     if monthly := obituary_query(plan.query):
         return _make_request(monthly)
-    request = _make_request(plan.query, research=decision.intent == "research")
+    # Narrow only by substituting literal parts of the already screened aspect.
+    # Never accept extra free-form searches from the classifier.
+    separate = ()
+    if plan.properties:
+        if (plan.aspect and plan.query.count(plan.aspect) == 1 and not re.search(r"\d", plan.aspect)
+                and len({p.casefold() for p in plan.properties}) == len(plan.properties)
+                and all(mentions(p, constraints) and mentions(p, plan.aspect) and _word_forms(p) - _word_forms(subject)
+                        for p in plan.properties)):
+            separate = tuple(plan.query.replace(plan.aspect, p) for p in plan.properties)
+        if not separate or not all(mentions(subject, q) for q in separate):
+            plan = replace(plan, properties=())
+            separate = ()
+    request = _make_request(plan.query, research=decision.intent == "research" or bool(separate))
     if not request:
         return None
     info = request.understanding
@@ -914,7 +979,7 @@ def semantic_request(text, prior_messages, decision):
                             or _extract_explicit_query(text) or _TIME_SENSITIVE_NEWS.search(text)):
         plan = replace(plan, conceptual=False)
     alternate = plan.alternate or plan.query + " primary source"
-    info = replace(info, plan=plan, variants=tuple(dict.fromkeys((alternate, plan.query))))
+    info = replace(info, plan=plan, variants=tuple(dict.fromkeys((alternate, plan.query, *separate))))
     return replace(request, entity=subject, understanding=info, fallback_query=alternate)
 
 
@@ -960,22 +1025,35 @@ _INTENT_WORDS = {
 }
 
 
+_CURRENCY_CONVERSION = re.compile(
+    r"\b(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?)\s+(?:to|in)\s+"
+    r"(?:usd|eur|inr|gbp|jpy|cad|aud|btc|eth|ton|sol|xrp|doge|bnb|dollars?|rupees?)\b",
+    re.I,
+)
+
+
 def _intent_kind(query):
     if _WEATHER_QUERY.search(query) and _extract_weather_location(query):
         return "weather"
-    if (detect_market_query(query) is not None
-            or detect_market_overview_query(query) is not None
-            or re.search(r"\b(?:stock|stocks|share\s+price|market\s+cap|trading\s+at)\b", query, re.I)):
-        return "market"
     if ((_SPORTS_SUBJECT.search(query) or detect_sports_team(query) is not None or detect_sports_league(query) is not None)
             and (_SPORTS_SCORE_QUERY.search(query) or wants_fixture(query)
                  or (detect_sports_league(query) is not None
                      and re.search(r"\b(?:leading|top|winner|champion|race|season|points?|table|standings?)\b", query, re.I)))):
         return "sports"
-    if re.search(r"\b(?:compare|versus|vs|disputed|difference)\b", query, re.I):
+    if (re.search(r"\b(?:compare|versus|vs\.?|disputed|difference(?:s)?\s+between)\b", query, re.I)
+            and not _CURRENCY_CONVERSION.search(query)):
+        return "comparison"
+    if (detect_market_query(query) is not None
+            or detect_market_overview_query(query) is not None
+            or re.search(r"\b(?:stock|stocks|share\s+price|market\s+cap|trading\s+at)\b", query, re.I)):
+        return "market"
+    if re.search(r"\b(?:compare|versus|vs\.?|disputed|difference)\b", query, re.I):
         return "comparison"
     if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|changelog|"
-                 r"release\s+notes?|implementation|runtime|syntax|technical|versions?)\b", query, re.I):
+                 r"release\s+notes?|implementation|runtime|syntax|technical|versions?|"
+                 r"cve-\d{4}-\d+|error|exception|traceback|bug|docker|kubernetes|linux|git|sql|regex|"
+                 r"python|rust|golang|javascript|typescript|react|nextjs|postgres|redis|nginx|"
+                 r"library|package|framework|compiler|sdk|cli|algorithm|database|oauth|jwt|cors|http)\b", query, re.I):
         return "technical"
     if _NEWS_CATEGORY.search(query) or re.search(r"\b(?:today|latest|recent)\b", query, re.I):
         return "news"
@@ -986,6 +1064,7 @@ _OPTIONAL_PUBLIC_CUE = re.compile(
     r"\b(?:features?|specs?|specifications?|changelog|roadmap|reviews?|rumou?rs?|"
     r"info(?:rmation)?|details?|updates?|status|out\s+yet|drop(?:ped)?|released?|"
     r"releasing|coming\s+out|announced?|launch(?:ed)?|winner|champion|leading|"
+    r"benchmarks?|compatibility|pricing|availability|vulnerability|patch|"
     r"today|tonight|tomorrow|yesterday|lately|currently|right\s+now|rn)\b",
     re.IGNORECASE,
 )
@@ -1156,12 +1235,21 @@ def _word_forms(text):
     return {w.removesuffix("s") if len(w) >= 4 and not w.endswith("ss") else w for w in _query_terms(text)}
 
 
+def _missing_properties(info, results):
+    if not (info and info.plan and info.plan.properties):
+        return []
+    passages = [_word_forms(" ".join([r.title, r.content[:1800], *(c.text for c in r.chunks)])) for r in results]
+    return [p for p in info.plan.properties if not any(_word_forms(p) <= words for words in passages)]
+
+
 def _matches_aspect(info, content):
     """Require evidence about the requested property, allowing the other phrasing."""
     plan = info and info.plan
     if not plan or not plan.aspect:
         return True
     tokens = _word_forms(content)
+    if plan.properties:
+        return any(_word_forms(p) <= tokens for p in plan.properties)
     subject = _word_forms(plan.subject)
     aspect = _word_forms(plan.aspect) - subject
     if not aspect or _term_overlap(aspect, tokens) >= min(2, len(aspect)):
@@ -1437,6 +1525,14 @@ def _select_results(results, request, *, limit=3):
                            if side_terms and side_terms <= _query_terms(r.title + " " + r.content[:500])), None)
             if result and result not in balanced:
                 balanced.append(result)
+        candidates = balanced + [r for r in candidates if r not in balanced]
+    if info and info.plan and info.plan.properties:
+        balanced = []
+        for phrase in info.plan.properties:
+            terms = _word_forms(phrase)
+            match = next((r for r in candidates if terms <= _word_forms(r.title + " " + r.content[:1800])), None)
+            if match and match not in balanced:
+                balanced.append(match)
         candidates = balanced + [r for r in candidates if r not in balanced]
     max_chunks = 3 if (request.requires_multiple or limit > 3) else 1
     return tuple(
@@ -1760,8 +1856,8 @@ def _normalize_rasp_results(data, request):
 
 def _extract_weather_location(query):
     text = re.sub(
-        r"\b(?:the day after tomorrow|tomorrow (?:morning|evening)|today(?:'s)?|tomorrow|tonight|"
-        r"right now|currently|this (?:morning|evening|week)|aaj|kal)\b",
+        rf"\b(?:right now|currently|(?:for )?{_FORECAST_DATE}(?=\s*[ ?!.,;:]*$|\s+(?:in|at|for)\s+)|"
+        r"today(?:'s)?|tomorrow|tonight|aaj|kal)\b",
         "", request_body(query), flags=re.I,
     ).strip(" ?!.,;:")
     patterns = (
@@ -1839,7 +1935,8 @@ def _needs_more_sources(request, results):
         return not any(r.source == "espn_schedule" for r in results)
     if request.intent == "market":
         return not any(r.source in _LIVE_STRUCTURED_SOURCES for r in results)
-    if len(_domains(results)) < (3 if request.requires_multiple else 2):
+    if (len(_domains(results)) < (3 if request.requires_multiple else 2)
+            or _missing_properties(request.understanding, results)):
         return True
     # Several results can match a name without addressing the requested fact.
     ask = _ask_terms(request.query) - {"current", "latest", "today", "recent", "official", "sources", "news"}
@@ -1926,7 +2023,7 @@ class SearchClient:
             if enable_research is None
             else bool(enable_research)
         )
-        self.max_research_angles = max(2, int(max_research_angles))
+        self.max_research_angles = max(2, min(24, int(max_research_angles)))
         if searxng_base_url is None and not injected_client:
             from config.settings import SEARXNG_BASE_URL
             searxng_base_url = SEARXNG_BASE_URL
@@ -1949,7 +2046,7 @@ class SearchClient:
         self.crawler = crawler or (
             WebCrawler(
                 timeout_seconds=crawl_timeout_seconds,
-                max_concurrent=min(5, self.max_crawl_pages),
+                max_concurrent=min(8, self.max_crawl_pages),
                 js_renderer=self._render_page if SEARCH_JS_RENDER_ENABLED else None,
             )
             if (not injected_client or self.enable_direct_crawl or self.enable_fallbacks)
@@ -2128,6 +2225,41 @@ class SearchClient:
                 type(error).__name__,
             )
 
+    def _discovery_progress(self, on_event, *, wave=0):
+        if not on_event:
+            return None
+
+        async def report(completed, total, hits, latest_kinds=()):
+            # Leads are unverified. Report site counts and provider labels without showing titles or links.
+            sites = tuple(dict.fromkeys(
+                publisher(hit.url) for hit in hits if is_safe_public_url(hit.url, allow_pdf=True)
+            ))
+            labels = tuple(dict.fromkeys(
+                _ANGLE_LABELS.get(kind, kind) for kind in (latest_kinds or ()) if kind
+            ))
+            await self._emit(on_event, SearchProgress(
+                "discovery",
+                result_count=len(sites),
+                domains=sites[:3],
+                completed=completed,
+                total=total,
+                source_label=", ".join(labels[:2]),
+                wave=wave,
+            ))
+
+        report._accepts_kinds = True
+        return report
+
+    def _page_progress(self, on_event):
+        if not on_event or not isinstance(self.crawler, WebCrawler):
+            return {}
+
+        async def report(completed, total, readable):
+            await self._emit(on_event, SearchProgress(
+                "reading", result_count=readable, completed=completed, total=total,
+            ))
+        return {"on_progress": report}
+
     async def _fetch_article(self, url, deadline):
         if _deadline_remaining(deadline) <= 0 or not is_safe_public_url(url):
             return None
@@ -2172,14 +2304,6 @@ class SearchClient:
         if remaining <= 0.6:
             return ()
         await self._emit(on_event, SearchProgress("fallback"))
-        providers = run_fallback_providers(
-            self.crawler.http_client,
-            request.query,
-            request.entity,
-            intent=request.intent,
-            categories=request.categories,
-            deadline=deadline,
-        )
         tasks = []
         web_query = _web_query(request)
         if self.searxng_base_url and _deadline_remaining(deadline) > 0.8:
@@ -2189,7 +2313,7 @@ class SearchClient:
             plan = request.understanding and request.understanding.plan
             if plan and plan.alternate and plan.alternate.casefold() != web_query.casefold():
                 tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, plan.alternate, deadline))
-            if plan and plan.subject.casefold() != web_query.casefold():
+            if plan and plan.subject.casefold() not in {web_query.casefold(), plan.alternate.casefold()}:
                 tasks.append(fetch_mwmbl_fallback(self.crawler.http_client, plan.subject, deadline, limit=4))
         if (
             self.reddit_client is not None
@@ -2199,15 +2323,11 @@ class SearchClient:
             tasks.append(self.reddit_client.search(
                 request.entity or request.query, deadline, limit=4, fetch_comments=True,
             ))
-        batches = await asyncio.gather(
-            providers,
-            *(asyncio.wait_for(task, _deadline_remaining(deadline)) for task in tasks),
-            return_exceptions=True,
+        hits = await run_fallback_providers(
+            self.crawler.http_client, request.query, request.entity,
+            intent=request.intent, categories=request.categories, deadline=deadline,
+            additional=tasks, on_progress=self._discovery_progress(on_event),
         )
-        hits = []
-        for batch in batches:
-            if isinstance(batch, list):
-                hits.extend(batch)
         if not hits:
             return ()
         return self._hits_to_results(hits, request)
@@ -2233,9 +2353,13 @@ class SearchClient:
         """Execute multi-angle Wave 1, linked-query Wave 2, RRF fusion, and hop-2 linked crawl."""
         include_rasp = bool(self.base_url) and not self._rasp_circuit_open()
         include_reddit = bool(self.reddit_client is not None and self.reddit_client.enabled)
+        info = request.understanding
+        single = _single_headline(request)
+        broad = request.requires_multiple or request.intent == "comparison" or bool(info and info.questions)
+        cap = min(self.max_research_angles, 6 if single else 20 if broad else 12)
         angles = plan_research_angles(
             request,
-            max_angles=self.max_research_angles,
+            max_angles=cap,
             include_rasp=include_rasp,
             include_reddit=include_reddit,
         )
@@ -2251,7 +2375,6 @@ class SearchClient:
                 lead_query = f"{request.entity} fixtures"
             web_angles.append(ResearchAngle("web_pages", lead_query, "mwmbl"))
         # Preserve specialist and explicit community angles in small plans.
-        cap = min(10, self.max_research_angles)
         for angle in web_angles:
             if any(a.kind == angle.kind and a.query.casefold() == angle.query.casefold() for a in angles):
                 continue
@@ -2263,54 +2386,53 @@ class SearchClient:
                     break
                 angles = angles[:drop] + angles[drop + 1:]
             angles += (angle,)
-        await self._emit(
-            on_event,
-            SearchProgress("researching", query_label=f"{len(angles)} angles"),
-        )
+        await self._emit(on_event, SearchProgress("researching"))
 
         rasp_failed_in_turn = False
         rasp_succeeded_in_turn = False
         rasp_recorded_failure = False
+        rasp_gate = asyncio.Semaphore(1)
 
         async def rasp_angle(angle_query, angle_deadline):
             nonlocal rasp_failed_in_turn, rasp_succeeded_in_turn, rasp_recorded_failure
-            if rasp_failed_in_turn or self._rasp_circuit_open():
-                return []
-            if attempted is not None:
-                if angle_query.casefold() in attempted:
+            async with rasp_gate:
+                if rasp_failed_in_turn or self._rasp_circuit_open():
                     return []
-                attempted.add(angle_query.casefold())
-            call_deadline = min(angle_deadline, asyncio.get_running_loop().time() + self.rasp_timeout_seconds)
-            outcome = await self._search_once(
-                angle_query,
-                request,
-                call_deadline,
-                "search",
-                {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0},
-            )
-            if outcome.status in {"ok", "empty"}:
-                if outcome.status == "ok":
-                    rasp_succeeded_in_turn = True
-                self._record_rasp_result(outcome.status)
-            else:
-                rasp_failed_in_turn = True
-                # Count at most one failure streak increment per research turn so
-                # parallel Rasp angles never prematurely trip the circuit breaker.
-                if not rasp_recorded_failure:
-                    rasp_recorded_failure = True
-                    self._record_rasp_result(outcome.status)
-            if outcome.status != "ok":
-                return []
-            return [
-                FallbackHit(
-                    title=r.title,
-                    url=r.url,
-                    content=r.content,
-                    source=r.source or "rasp",
-                    published_at=r.published_at,
+                if attempted is not None:
+                    if angle_query.casefold() in attempted:
+                        return []
+                    attempted.add(angle_query.casefold())
+                call_deadline = min(angle_deadline, asyncio.get_running_loop().time() + self.rasp_timeout_seconds)
+                outcome = await self._search_once(
+                    angle_query,
+                    request,
+                    call_deadline,
+                    "search",
+                    {"limit": _DEFAULT_RASP_RESULT_LIMIT, "offset": 0},
                 )
-                for r in outcome.results
-            ]
+                if outcome.status in {"ok", "empty"}:
+                    if outcome.status == "ok":
+                        rasp_succeeded_in_turn = True
+                    self._record_rasp_result(outcome.status)
+                else:
+                    rasp_failed_in_turn = True
+                    # Count at most one failure streak increment per research turn so
+                    # parallel Rasp angles never prematurely trip the circuit breaker.
+                    if not rasp_recorded_failure:
+                        rasp_recorded_failure = True
+                        self._record_rasp_result(outcome.status)
+                if outcome.status != "ok":
+                    return []
+                return [
+                    FallbackHit(
+                        title=r.title,
+                        url=r.url,
+                        content=r.content,
+                        source=r.source or "rasp",
+                        published_at=r.published_at,
+                    )
+                    for r in outcome.results
+                ]
 
         async def searxng_angle(query, angle_deadline):
             return await self._run_searxng(query, request, angle_deadline)
@@ -2335,8 +2457,29 @@ class SearchClient:
                 and _fresh_story(h, request) and self._can_read_page(h)
             )) >= 3
 
+        def enough_leads(results):
+            # Only shorten discovery when the actual reading list is full and balanced.
+            if not self.enable_direct_crawl or request.intent in {"sports", "market"} or single:
+                return False
+            readable = [r for r in results if self._can_read_page(r)]
+            if request.categories == "news":
+                readable = [r for r in readable if _fresh_story(r, request)]
+            if len(readable) < (8 if broad else 5) or _needs_more_sources(request, readable):
+                return False
+            if info and info.questions:
+                return all(any(_study_overlap(q, r.title + " " + r.content) for r in readable)
+                           for q in info.questions)
+            if info and len(info.entities) == 2:
+                return all(any(_query_terms(side) <= _query_terms(r.title + " " + r.content)
+                               for r in readable) for side in info.entities)
+            if info and info.plan:
+                return sum(_matches_aspect(info, r.title + " " + r.content) for r in readable) >= 3
+            return True
+
+        def coverage_ready(hits):
+            return len(hits) >= 5 and enough_leads(self._hits_to_results(hits, request))
+
         plain_table = _plain_standings(request)
-        single = _single_headline(request)
         by_angle1, ok1, count1 = await run_swarm_wave_detailed(
             angles,
             http_client=self.crawler.http_client,
@@ -2346,6 +2489,9 @@ class SearchClient:
             stop_on_schedule=request.intent == "sports" and wants_fixture(request.query) and not request.requires_multiple,
             standings_ready=standings_outcome if plain_table else None,
             headlines_ready=headlines_ready if self.enable_direct_crawl and single and not request.entity else None,
+            on_progress=self._discovery_progress(on_event, wave=1),
+            coverage_ready=coverage_ready if self.enable_direct_crawl and not any(
+                a.kind == "reddit" for a in angles) else None,
             deadline=deadline - _deadline_remaining(deadline) * 0.5,
         )
         hits_by_angle.update(by_angle1)
@@ -2366,10 +2512,11 @@ class SearchClient:
         # A large batch of off-topic snippets is still a failed search.
         # Expand from surviving matches only, never from rejected titles.
         valid = self._hits_to_results(all_hits, request)
+        sufficient = sufficient or enough_leads(valid)
         if self.enable_direct_crawl and (_daily_briefing(request) or single):
             # Go straight to the articles when discovery has filled the reading list.
             fresh = [r for r in valid if _fresh_story(r, request) and self._can_read_page(r)]
-            target = 3 if single else max(8, self.max_crawl_pages)
+            target = 3 if single else 8
             sufficient = len(fresh) >= target and len(_domains(fresh)) >= 3
         relevant_urls = {_canonical_url(result.url) for result in valid}
         relevant_hits = [hit for hit in all_hits if _canonical_url(hit.url) in relevant_urls]
@@ -2384,35 +2531,34 @@ class SearchClient:
                 and not rasp_failed_in_turn
                 and (rasp_succeeded_in_turn or not any(a.kind == "rasp" for a in angles))
             )
+            gap_limit = min(self.max_research_angles, 8 if len(_domains(valid)) < 2 or broad else 5)
             wave2_angles, related_topics = plan_linked_angles(
                 request,
                 relevant_hits,
                 seen_angles=seen_angles,
                 include_rasp=allow_wave2_rasp,
                 include_reddit=include_reddit,
-                max_angles=4,
+                max_angles=gap_limit,
             )
             if self.searxng_base_url and not any(h.source == "espn_schedule" for h in all_hits):
                 alternate = next((a.query for a in wave2_angles if a.name.startswith("linked_")), None)
                 alternate = alternate or request.fallback_query
                 if alternate and ("searxng", alternate.lower()) not in seen_angles:
-                    wave2_angles = (*wave2_angles[:3], ResearchAngle("searxng_linked", alternate, "searxng"))
+                    wave2_angles = (*wave2_angles[:gap_limit - 1], ResearchAngle("searxng_linked", alternate, "searxng"))
             if wave2_angles:
                 seen_angles.update((a.kind, a.query.lower()) for a in wave2_angles)
                 wave2_used = True
                 linked_queries = [
                     a.query for a in wave2_angles if a.name.startswith("linked_")
                 ]
-                await self._emit(
-                    on_event,
-                    SearchProgress("expanding", query_label=f"{len(wave2_angles)} related"),
-                )
+                await self._emit(on_event, SearchProgress("expanding"))
                 by_angle2, ok2, count2 = await run_swarm_wave_detailed(
                     wave2_angles,
                     http_client=self.crawler.http_client,
                     rasp_runner=rasp_angle,
                     searxng_runner=searxng_angle,
                     reddit_client=self.reddit_client,
+                    on_progress=self._discovery_progress(on_event, wave=2),
                     deadline=deadline - _deadline_remaining(deadline) * 0.6,
                 )
                 hits_by_angle.update(by_angle2)
@@ -2461,7 +2607,7 @@ class SearchClient:
 
         # Prefer cross-domain + community diversity in final dossier.
         select_limit = max(self.max_crawl_pages, 8)
-        selected = _select_results(results, request, limit=select_limit)
+        selected = _select_results(results, request, limit=select_limit * 2 if self.enable_direct_crawl else select_limit)
         await self._emit(
             on_event,
             SearchProgress("reviewing", result_count=len(results), domains=_domains(selected)),
@@ -2611,6 +2757,7 @@ class SearchClient:
         by_angle, _, _ = await run_swarm_wave_detailed(
             angles, http_client=self.crawler.http_client, rasp_runner=None,
             searxng_runner=searxng, reddit_client=None,
+            on_progress=self._discovery_progress(on_event),
             deadline=min(asyncio.get_running_loop().time() + 3, deadline - _deadline_remaining(deadline) * 0.6),
         )
         return self._hits_to_results((hit for hits in by_angle.values() for hit in hits), request)
@@ -2635,12 +2782,17 @@ class SearchClient:
                 (repeated if host in seen_publishers else distinct).append(candidate)
                 seen_publishers.add(host)
             candidates = distinct + repeated
-        reserve = min(3, max(1, budget // 3)) if self.enable_research and budget > 1 else 0
-        first_limit = min(3, budget - reserve) if single and self.enable_research else budget - reserve
+        reserve = max(1, budget // 3) if self.enable_research and budget > 1 else 0
+        first_limit = budget - reserve
+        if self.enable_research:
+            first_limit = min(first_limit, 3 if single else 6 if request.requires_multiple else 5)
         first = candidates[:first_limit]
         remaining = budget - len(first)
         follow = self.enable_research and remaining > 0
         first_deadline = deadline - _deadline_remaining(deadline) * 0.35 if follow else deadline
+        if follow and _daily_briefing(request) and len(candidates) > len(first):
+            # Move to independent backup articles before a slow first batch exhausts the budget.
+            first_deadline = min(first_deadline, asyncio.get_running_loop().time() + 4.5)
         opened, pages = await self._enrich_with_articles_pages(first, request, first_deadline, on_event)
         rest = [r for r in results if r not in first]
         if not follow or _deadline_remaining(deadline) < 0.6:
@@ -2687,10 +2839,18 @@ class SearchClient:
                 if terms and not any(terms <= _query_terms(r.title + " " + r.content) for r in evidence):
                     missing.append(terms)
 
-        def covers_gap(result):
-            return any(terms <= _query_terms(result.title + " " + result.content) for terms in missing)
+        properties = _missing_properties(info, evidence)
 
-        need_more = not evidence or thin_briefing or bool(missing)
+        def covers_gap(result):
+            text = result.title + " " + result.content
+            return (any(terms <= _query_terms(text) for terms in missing)
+                    or any(_word_forms(p) <= _word_forms(text) for p in properties))
+
+        need_more = not evidence or thin_briefing or bool(missing or properties)
+        # The extra slots are a reserve for gaps, not a quota on every request.
+        well_covered = not need_more and len(_domains(evidence)) >= (3 if request.requires_multiple else 2)
+        if well_covered:
+            remaining = min(remaining, 2)
         if (need_more and not known_urls and self.enable_fallbacks and _deadline_remaining(deadline) >= 2
                 and (len(alternatives) < remaining or (info and (info.relation or info.plan))
                      or (missing and not any(map(covers_gap, alternatives))))):
@@ -2712,7 +2872,7 @@ class SearchClient:
             request.query, request.entity, (*related_topics, *sorted(opponent)),
             aspect=(info.plan.aspect + " " + info.plan.alternate.replace(info.plan.subject, ""))
                    if info and info.plan else "",
-            limit=min(4, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
+            limit=min(5, remaining - 1 if remaining > 1 and len(candidates) > len(first) else remaining),
         )
         if need_more and len(candidates) > len(first) and not (info and info.plan):
             # An incidental link on a failed page must not displace an independent source.
@@ -2740,9 +2900,12 @@ class SearchClient:
                         and not _outside_window(r.published_at, request)]
             if len(articles) >= 5 and len(_domains(articles)) >= 2:
                 deadline = min(deadline, asyncio.get_running_loop().time() + 1.8)
+        elif well_covered:
+            deadline = min(deadline, asyncio.get_running_loop().time() + 1.8)
         extra = await self.crawler.crawl_many(
             urls, deadline=deadline, max_pages=remaining, min_ready=min(2, len(urls)),
             straggler_grace_seconds=1.2,
+            **self._page_progress(on_event),
         )
         by_url = {_canonical_url(r.url): r for r in rest}
         topic = _query_terms(request.entity) or (_query_terms(request.query) - _INTENT_WORDS)
@@ -2784,13 +2947,15 @@ class SearchClient:
                 )
                 failures = {}
                 single = _single_headline(request)
+                have_abstracts = sum(r.coverage == "abstract" for r in crawl_candidates) >= 2
                 pages = await self.crawler.crawl_many(
                     [r.url for r in crawl_candidates],
                     **({"failures": failures} if isinstance(self.crawler, WebCrawler) else {}),
+                    **self._page_progress(on_event),
                     deadline=deadline,
                     max_pages=self.max_crawl_pages,
-                    min_ready=min(2 if single else 5, len(crawl_candidates)),
-                    straggler_grace_seconds=0.6 if single else 1.8,
+                    min_ready=min(2 if single else 3 if have_abstracts else 5, len(crawl_candidates)),
+                    straggler_grace_seconds=0.6 if single else 1.0 if have_abstracts else 1.8,
                 )
                 # Only retry a readable, thin public page. Never retry an access restriction.
                 missed = [
@@ -2916,22 +3081,28 @@ class SearchClient:
 
         discovered: list[FallbackHit] = []
         if self.crawler is not None and followup_queries and _deadline_remaining(deadline) > 1.5:
-            await self._emit(on_event, SearchProgress("researching", query_label=f"{len(followup_queries)} follow-up angles"))
-            tasks = []
+            angles = []
             discovery_deadline = deadline - _deadline_remaining(deadline) * 0.4
-            for q in followup_queries:
-                if _deadline_remaining(discovery_deadline) <= 0.5:
-                    break
+            for i, q in enumerate(dict.fromkeys(followup_queries)):
                 if self.searxng_base_url:
-                    tasks.append(self._run_searxng(q, scoring_request, discovery_deadline))
-                # Also use Rasp search when available for independent discovery.
+                    angles.append(ResearchAngle(f"index_{i}", q, "searxng"))
                 if self.base_url and not self._rasp_circuit_open() and _deadline_remaining(deadline) > 1.0:
-                    tasks.append(self._rasp_followup_hits(q, scoring_request, discovery_deadline))
-            if tasks:
-                batches = await asyncio.gather(*tasks, return_exceptions=True)
-                for batch in batches:
-                    if isinstance(batch, list):
-                        discovered.extend(batch)
+                    angles.append(ResearchAngle(f"search_{i}", q, "rasp"))
+            if (self.enable_fallbacks and self.enable_direct_crawl and not request.selected_quote
+                    and request.fallback_query == subject and len(subject) <= 180
+                    and not _PRIVATE.search(subject) and not _UNSAFE_PLAN.search(subject)
+                    and not skip_lookup(subject)):
+                angles.append(ResearchAngle("public_topic", subject, "mwmbl"))
+            if angles:
+                await self._emit(on_event, SearchProgress("expanding"))
+                batches, _, _ = await run_swarm_wave_detailed(
+                    tuple(angles[:self.max_research_angles]), http_client=self.crawler.http_client,
+                    rasp_runner=lambda q, until: self._rasp_followup_hits(q, scoring_request, until),
+                    searxng_runner=lambda q, until: self._run_searxng(q, scoring_request, until),
+                    reddit_client=None, deadline=discovery_deadline,
+                    on_progress=self._discovery_progress(on_event),
+                )
+                discovered.extend(hit for batch in batches.values() for hit in batch)
 
         # 3) Convert discovered hits to results and open the best ones.
         extra_results: list[SearchResult] = []
@@ -3552,7 +3723,8 @@ class SearchClient:
                 fallback_used = True
         if primary.status == "ok":
             select_limit = self.max_crawl_pages if (self.enable_direct_crawl or self.enable_fallbacks) else 3
-            selected = _select_results(primary.results, request, limit=select_limit)
+            selected = _select_results(primary.results, request,
+                                       limit=select_limit * 2 if self.enable_direct_crawl else select_limit)
             if self.enable_direct_crawl:
                 selected = await self._read_research_pages(selected, request, deadline, on_event, seen_angles=seen_angles)
             else:
@@ -4010,6 +4182,9 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
                          "numbers, species or locations beyond the evidence. If specifics are missing, "
                          "give the supported general result and identify that limit briefly.")
         if info.plan:
+            if info.plan.properties:
+                lines.append("Address each requested property separately. Say which details could not be verified. "
+                             + json.dumps(info.plan.properties, ensure_ascii=False))
             lines.append("Requested fact: " + json.dumps({"subject": info.plan.subject, "aspect": info.plan.aspect,
                                                           "question": info.plan.query}, ensure_ascii=False)
                          + ". Answer the latest request. Skip adjacent facts that do not answer it. "

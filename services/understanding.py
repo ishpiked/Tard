@@ -24,6 +24,7 @@ class WebPlan:
     query: str
     alternate: str
     conceptual: bool = False
+    properties: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -58,15 +59,17 @@ _LEAGUES = {"esp.1": "La Liga", "eng.1": "Premier League", "ita.1": "Serie A",
 # Recognize the type of source a question needs. Unknown subjects use open web discovery.
 _SOURCE_TYPES = (
     ("academic", r"peer.reviewed|meta.analysis|research papers?|scientific|clinical trials?|studies|arxiv|pubmed|preprints?"),
-    ("technical", r"documentation|api|sdk|frameworks?|programming|release notes|changelog|cve|software|\w+ \d+\.\d+(?:\.\d+)?"),
-    ("product", r"specs?|specifications?|buy|retail|cheapest|in stock|prices? (?:of|for) .*\d\w*"),
+    ("health", r"symptoms?|treatments?|medications?|vaccines?|dosage|side effects?|diagnosis|fda|who guidance|disease|syndrome"),
+    ("legal", r"lawsuits?|court rulings?|supreme court|statutes?|regulations?|gdpr|compliance|sec filings?|legislation|bill passed|acts?"),
+    ("technical", r"documentation|api|sdk|frameworks?|programming|release notes|changelog|cve-\d{4}-\d+|cve|software|library|package|compiler|database|docker|kubernetes|linux|git|sql|regex|traceback|exception|error|\w+ \d+\.\d+(?:\.\d+)?"),
+    ("product", r"specs?|specifications?|buy|retail|cheapest|in stock|prices? (?:of|for) .*\d\w*|buying guide|worth buying|under [$£€₹]\d+"),
+    ("entertainment", r"box office|trailer|episodes?|cast|anime|manga|film|movie|tv show|series|season|gameplay|video game|steam|ps5|xbox|nintendo|album"),
+    ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?|ipo|inflation|gdp|interest rate|fed|rbi|ecb|layoffs|funding|valuation"),
     ("community", r"reviews?|reddit|forums?|community|public opinion|user experiences?"),
     ("local", r"near|nearby|directions|flights?|hotels?|travel|opening hours|visa"),
     ("historical", r"history|historical|biography|archives?"),
     ("government", r"legislation|government|election|parliament|treaty|diplomacy|policy"),
     ("education", r"university|curriculum|syllabus|admissions|scholarships?|course material"),
-    ("entertainment", r"box office|trailer|episodes?|cast|anime|film|gameplay|video game"),
-    ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?"),
 )
 _CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this (?:week|year|season)|live|upcoming|right now|price)\b", re.I)
 _FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market (?:value|price)|transfermarkt valuation)\b", re.I)
@@ -308,6 +311,10 @@ def profile(query, entity, intent, multiple):
         variants = [f"{entity} official documentation", f"{entity} release notes" if current else f"{entity} examples"]
     elif domain == "academic":
         variants = [f"{entity} original research DOI", f"{entity} systematic review"]
+    elif domain == "health":
+        variants = [f"{entity} clinical evidence medical guidelines", f"{entity} WHO CDC NIH overview"]
+    elif domain == "legal":
+        variants = [f"{entity} official statute court ruling", f"{entity} legal analysis summary"]
     elif domain == "product":
         variants = [f"{entity} manufacturer specifications", f"{entity} retail price {place}".strip()]
     elif domain in {"government", "business", "education", "entertainment", "historical", "local", "community"}:

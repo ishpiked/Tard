@@ -1038,6 +1038,11 @@ def research_preview(text):
     if unfinished:
         text = text[:unfinished.start()]
     end = max((m.end() for m in re.finditer(r'\n|[.!?][”"’)]*(?=\s|$)|[。！？]', text)), default=0)
+    if not end and len(text) >= 140:
+        # Release a safe long clause boundary so researched drafts visibly stream.
+        clause = max((m.end() for m in re.finditer(r"[;:](?=\s)", text)), default=0)
+        if clause >= 60:
+            end = clause
     if not end:
         return ""
     clean = without_sources(strip_leaked_tool_calls(text[:end]))
@@ -1088,8 +1093,8 @@ async def stop_message_generation(update, context):
 
 class RichMessageDraft:
     THINKING_DELAY_SECONDS = 0.05
-    UPDATE_INTERVAL_SECONDS = 0.35
-    STATUS_DELAY_SECONDS = 0.35
+    UPDATE_INTERVAL_SECONDS = 0.28
+    STATUS_DELAY_SECONDS = 0.28
 
     def __init__(self, message, bot, started_at):
         self.message = message
@@ -1103,6 +1108,7 @@ class RichMessageDraft:
         self._status = ""
         self._status_sent = ""
         self._phase_started_at = time.perf_counter()
+        self._last_status_at = 0.0
         self._revision = 0
         self._thinking_sent = False
         self._last_answer_at = 0.0
@@ -1133,12 +1139,14 @@ class RichMessageDraft:
 
     async def set_status(self, status):
         status = clean_user_text(status).strip()
-        if not status or status == self._status:
+        if not status or status == self._status or self._text or self._finished:
             return
+        # Coalesce bursts into the latest status without postponing every update.
+        if not self._status or self._status_sent:
+            self._phase_started_at = time.perf_counter()
         self._status = status
         self._thinking_sent = False
         self._status_sent = ""
-        self._phase_started_at = time.perf_counter()
         self._revision += 1
         self._changed.set()
 
@@ -1189,6 +1197,8 @@ class RichMessageDraft:
             self._disabled = True
             return
 
+        if not answer_preview:
+            self._last_status_at = time.perf_counter()
         if revision != self._revision or (not answer_preview and self._text):
             return
         self._last_preview = rich_message
@@ -1216,7 +1226,7 @@ class RichMessageDraft:
                     await self._changed.wait()
                     continue
                 delay = self.STATUS_DELAY_SECONDS if self._status else self.THINKING_DELAY_SECONDS
-                remaining = self._phase_started_at + delay - time.perf_counter()
+                remaining = max(self._phase_started_at, self._last_status_at) + delay - time.perf_counter()
                 if remaining > 0:
                     try:
                         await asyncio.wait_for(self._changed.wait(), remaining)
@@ -1297,8 +1307,25 @@ def format_search_progress(event):
             text += "\n" + ", ".join(event.domains)
         return text
     if event.state == "researching":
-        label = event.query_label
-        return "Researching multiple angles" + (f"\n{label}" if label else "")
+        return "Searching across sources"
+    if event.state == "discovery":
+        sites = "site" if event.result_count == 1 else "sites"
+        source_label = getattr(event, "source_label", "") or ""
+        wave = getattr(event, "wave", 0) or 0
+        if source_label or wave:
+            prefix = f"Expanding {event.completed} of {event.total} angles" if wave == 2 else f"Searching {event.completed} of {event.total} sources"
+            head = f"{prefix} · {source_label}" if source_label else prefix
+            tail = f"Found leads on {event.result_count} {sites}"
+            if event.domains:
+                tail += " (" + ", ".join(event.domains) + ")"
+            return f"{head}\n{tail}"
+        return (f"Finished {event.completed} of {event.total} searches\n"
+                f"Found leads on {event.result_count} {sites}")
+    if event.state == "reading":
+        pages = "page" if event.total == 1 else "pages"
+        readable = "page" if event.result_count == 1 else "pages"
+        return (f"Checked {event.completed} of {event.total} {pages}\n"
+                f"{event.result_count} readable {readable} so far")
     if event.state == "expanding":
         label = event.query_label
         return "Exploring related queries" + (f"\n{label}" if label else "")

@@ -49,6 +49,23 @@ def jpeg(color):
 
 
 class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_news_with_pictures_still_downloads_when_both_classifiers_are_unavailable(self):
+        text = "news in India with pictures in 3 bullets"
+        req = build_search_request(text)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(AsyncMock())) as http:
+            crawler = WebCrawler(http, verify_dns=False)
+            crawler.read_photo = AsyncMock(return_value=jpeg("red"))
+            lookup = WebLookup(NS(crawler=crawler), req, None)
+            lookup.outcome = SearchOutcome("ok", (SearchResult(
+                "India museum opens", PAGE, "Opening day", crawled=True, coverage="full",
+                figures=(Figure(PAGE + "/hall.jpg", "Exhibition hall"),)),), req.query)
+            lookup.visible_sources = {"1"}
+            messages = [{"role": "system", "content": "Respond"}, {"role": "user", "content": text}]
+            self.assertFalse(await illustrate(lookup, Decision(), "news in India without pictures", messages, None))
+            photos = await illustrate(lookup, Decision(), text, messages, None)
+            self.assertEqual([p.caption for p in photos], ["Exhibition hall"])
+            crawler.read_photo.assert_awaited_once()
+
     def test_page_images_from_responsive_sources_and_structured_metadata(self):
         article = """<title>Ancient pottery collection</title>
         <meta property="og:image:secure_url" content="https://museum.example/lead.jpg">

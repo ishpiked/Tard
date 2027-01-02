@@ -51,6 +51,72 @@ def decision(subject, aspect, alternate, *, followup=False):
 
 
 class SemanticTests(unittest.IsolatedAsyncioTestCase):
+    def test_multiple_properties_keep_the_same_place_year_and_evidence(self):
+        question = "Louvre opening hours and wheelchair access in 2027 with 2 photos?"
+        web = dict(subject="Louvre", aspect="opening hours and wheelchair access",
+                   query="Louvre opening hours and wheelchair access 2027", alternate="",
+                   properties=["opening hours", "wheelchair access"])
+
+        def request():
+            choice = _parse(json.dumps(dict(intent="lookup", delivery="text", focus="", web=web)), question)
+            return plan_request(None, question, decision=choice).search_request
+
+        req = request()
+        self.assertTrue(req.requires_multiple)
+        queries = {a.query for a in plan_research_angles(req)}
+        self.assertTrue({"Louvre opening hours 2027", "Louvre wheelchair access 2027"} <= queries)
+        results = [SearchResult("Louvre", f"https://site{i}.org/", "Louvre " + detail, crawled=True)
+                   for i, detail in enumerate(("opening hours for visitors", "new opening hours",
+                                               "restaurant reviews", "wheelchair access via lift"))]
+        self.assertEqual([r.url for r in _final_evidence(results, req, 2)], [results[i].url for i in (0, 3)])
+        for untrusted in ("site:private.example", "other topic", "my account", "@username", "opening hours"):
+            web["properties"][1] = untrusted
+            self.assertFalse(request().understanding.plan.properties)
+
+    async def test_wrong_schema_retries_an_independent_classifier(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.url.host)
+            choice = ({"result": "chat"} if len(calls) == 1 else
+                      {"intent": "lookup", "delivery": "voice", "focus": "", "web": {
+                          "subject": "Louvre", "aspect": "access", "query": "Louvre access",
+                          "alternate": "Louvre accessible entrances"}})
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant",
+                                                                      "content": json.dumps(choice)}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            clients = ModelClients(*(openai.AsyncOpenAI(base_url="https://" + host, http_client=http,
+                                                        api_key="test", max_retries=0)
+                                     for host in ("first.example", "second.example")))
+            text = "Could you talk me through wheelchair access at the Louvre?"
+            choice = await decide(clients, text)
+            req = plan_request(None, text, decision=choice).search_request
+        self.assertEqual(calls, ["first.example", "second.example"])
+        self.assertEqual((choice.delivery, req.entity, req.query), ("voice", "Louvre", "Louvre access"))
+
+    def test_local_edits_and_public_subjects_survive_delivery_and_date_changes(self):
+        for text in ("news in India with photos", "news in India with 3 photos in 5 bullets",
+                     "news in India in 3 bullets with visuals"):
+            for decision in (None, Decision("headlines", "text", visual=True, layout="bullets")):
+                req = plan_request(None, text, decision=decision).search_request
+                self.assertEqual((req.intent, req.entity), ("news", "India"))
+        self.assertIsNone(plan_request(None, "write a summary of the news above",
+                                       decision=Decision("research")).search_request)
+        for question, place in (("will it rain in Pune this weekend?", "Pune"),
+                                ("weather in Friday Harbor today", "Friday Harbor"),
+                                ("forecast for New Delhi on Sunday", "New Delhi")):
+            req = plan_request(None, question).search_request
+            self.assertEqual((req.intent, req.entity), ("weather", place))
+        prior = [{"role": "user", "content": "weather in Lima tomorrow", "previous_search": True}]
+        req = plan_request(None, "and this weekend?", prior_messages=prior).search_request
+        self.assertEqual((req.intent, req.entity), ("weather", "Lima"))
+        self.assertIn("this weekend", req.query)
+        self.assertIsNone(plan_request(None, "and this weekend?", allow_optional=True).search_request)
+        req = plan_request(None, "Where can I find the official docs for Python asyncio?").search_request
+        self.assertEqual(req.intent, "technical")
+        self.assertNotIn("where", req.query.lower())
+
     async def test_failed_retrieval_allows_only_stable_concepts_without_specifics(self):
         from types import SimpleNamespace
 

@@ -91,6 +91,16 @@ queries. Use appropriate terminology, correct typos and expand shorthand. Includ
 aspect in query. For the alternate target a primary reference or different terminology.
 Preserve dates, locations, versions, units and constraints. Resolve
 relative dates using today. A past month without a year means its most recent occurrence.
+For timetables include both endpoints. For availability, prices and opening
+hours preserve the market, branch and day. For software preserve the version
+and exact feature. For comparisons search both subjects under the same conditions.
+An alternate must still ask for the same fact. Leave it empty if uncertain.
+When the same subject has two or three independent properties to check,
+add "properties" to web as an array of those short phrases copied from latest.
+Include them together in aspect and copy that aspect exactly into query.
+Keep shared dates, versions, units and place outside aspect. For example,
+"opening hours and wheelchair access" can split into two properties.
+Never split a single concept, a proper name or the conditions of a question.
 For followups replace the changed constraint and carry forward only what still applies.
 A new question starts fresh. Distinguish company metrics from personal wealth, lists
 of people from incident counts, a product from its maker. No guesses at the answer,
@@ -127,7 +137,8 @@ def _parse(raw, text):
     item = json.loads(raw)
     if not isinstance(item, dict) or set(item) - {"web", "visual", "layout"} != {"intent", "delivery", "focus"}:
         return Decision()
-    intent, delivery, focus = item["intent"], item["delivery"], item["focus"]
+    intent, delivery = item["intent"], item["delivery"]
+    focus = "" if item["focus"] is None else item["focus"]
     if (not all(isinstance(v, str) for v in (intent, delivery, focus)) or intent not in _INTENTS
             or delivery not in {"text", "voice", "perform"} or focus not in text
             or (delivery == "perform" and intent != "chat")):
@@ -136,8 +147,13 @@ def _parse(raw, text):
     web = None
     fields = {"subject", "aspect", "query", "alternate"}
     if (intent in {"lookup", "research", "followup"} and isinstance(plan, dict)
-            and set(plan) - {"conceptual"} == fields and all(isinstance(plan[k], str) for k in fields)):
-        web = WebPlan(**{k: plan[k].strip() for k in fields}, conceptual=plan.get("conceptual") is True)
+            and set(plan) - {"conceptual", "properties"} == fields and all(isinstance(plan[k], str) for k in fields)):
+        parts = plan.get("properties")
+        if not (isinstance(parts, list) and 2 <= len(parts) <= 3
+                and all(isinstance(p, str) and 2 <= len(p) <= 50 for p in parts)):
+            parts = []
+        web = WebPlan(**{k: plan[k].strip() for k in fields}, conceptual=plan.get("conceptual") is True,
+                      properties=tuple(p.strip() for p in parts))
     layout = item.get("layout")
     if layout not in ("plain", "bullets", "steps", "table", "sections"):
         layout = ""
@@ -240,8 +256,13 @@ async def classify_json(clients, prompt, data):
             # Some providers put an otherwise valid object inside a Markdown fence.
             fenced = re.fullmatch(r"\s*\x60{3}(?:json)?\s*(\{.*\})\s*\x60{3}\s*", raw, re.S | re.I)
             raw = fenced[1] if fenced else raw.strip()
-            if isinstance(json.loads(raw), dict):
-                return raw
+            if not isinstance(json.loads(raw), dict):
+                continue
+            # A provider can return valid JSON in the wrong schema. Give the next
+            # provider the same screened input while there is still time.
+            if prompt == _TASK and not _parse(raw, data["latest"]).intent:
+                continue
+            return raw
         except (asyncio.TimeoutError, openai.APIError, ProviderUnavailable, AttributeError,
                 IndexError, KeyError, ValueError, TypeError, RecursionError) as error:
             logger.info("Intent selection unavailable (%s).", type(error).__name__)

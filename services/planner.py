@@ -349,7 +349,8 @@ def _build_followup_plan(
     if not quote and research_context is None:
         return None
 
-    subject = quote or _research_subject(research_context) or question
+    public_subject = _research_subject(research_context)
+    subject = quote or public_subject or question
     subject = " ".join((subject or "").split())[:500]
     if not subject:
         return None
@@ -393,6 +394,10 @@ def _build_followup_plan(
         categories="news" if re.search(r"\b(news|killed|attack|strike|protest|election|war|government|court|police)\b", subject, re.I) else "general",
         intent="research_followup",
         entity=topics[0][:120] if topics else subject[:120],
+        # Only a previously screened topic may go to an additional public index.
+        fallback_query=(public_subject if public_subject == subject and not quote
+                        and subject.casefold() in (getattr(research_context, "query", "") or "").casefold()
+                        else None),
         optional=False,
         urls=known_urls,
         requires_multiple=len(topics) > 1 or len(known_urls) > 1,
@@ -491,8 +496,14 @@ def plan_request(
                 scoped = [{"role": "user", "content": subject}]
             request = build_search_request(question, scoped, decision=decision)
             if request:
-                return RequestPlan(operation="research", question=question, subject=request.subject,
-                                   search_request=request)
+                return RequestPlan(
+                    operation="research" if request.requires_multiple else "search",
+                    question=question,
+                    subject=request.subject,
+                    time_range=request.time_range,
+                    is_reply_target=bool(subject or purpose == "followup"),
+                    search_request=request,
+                )
         resolved = contextual_query(question, anchor)
         if resolved != question or football_stat(question):
             request = build_search_request(resolved)

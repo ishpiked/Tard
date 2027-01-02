@@ -37,7 +37,10 @@ _COMPOSE = re.compile(
     r")\b", re.I,
 )
 _LOCAL_FOLLOWUP = re.compile(
-    r"(?:(?:a (?:little|bit) )?(?:shorter|longer|simpler|clearer|more concise|more formal)|"
+    r"(?:(?:write|give me|make) (?:a |an )?(?:short |brief )?(?:summary|recap|outline) of "
+    r"(?:(?:the |your )?(?:[\w']+ ){0,3}above|(?:that|those|this|these|your last|the previous)"
+    r"(?: (?:news|stories|headlines|answer|reply|results|points))?)|"
+    r"(?:a (?:little|bit) )?(?:shorter|longer|simpler|clearer|more concise|more formal)|"
     r"(?:now |just )?(?:in |as )(?:a )?(?:table|bullet points?|bullets|one sentence|plain text)|"
     r"(?:continue|go on|keep going|why|how so|explain that|say that again|are you sure|"
     r"try a different (?:way|approach)|that didn't work|that doesn't work))(?: please)?[.!?]*", re.I,
@@ -101,10 +104,13 @@ _FOLLOWING_LOOKUP = re.compile(
 _NO_LOOKUP = re.compile(
     r"\b(?:stay offline|offline only|use only what you know|"
     r"keep (?:this|that|it|this conversation) (?:private|confidential|between us)|"
-    r"(?:do not|don't|dont|never|without|no need to|no need for|skip|stop|no)\s+"
+    r"(?:do not|don't|dont|never|without|no need to|no need for|skip|stop)\s+"
     r"(?:use |using )?(?:a |the )?(?:web |online |live )?(?:search(?:ing)?|brows(?:e|ing)|"
     r"research(?:ing)?|googl(?:e|ing)|look(?:ing)? (?:(?:it|this|that) )?up|internet|web|sources?|"
     r"check(?:ing)? online|go(?:ing)? online)|"
+    r"(?<!have )(?<!has )(?<!had )(?<!with )(?<!there is )(?<!there are )no\s+"
+    r"(?:web |online |live )?(?:search(?:ing)?|brows(?:e|ing)|research(?:ing)?|googl(?:e|ing)|"
+    r"look(?:ing)? (?:(?:it|this|that) )?up|internet(?! access| connection)|web(?! access)|sources?(?! for| yet))|"
     r"(?:search|google) (?:mat|nahi) (?:kar|karo))\b", re.I,
 )
 
@@ -115,6 +121,27 @@ def request_body(text):
 
 def mask_quotes(text):
     return _QUOTED.sub(lambda match: " " * len(match[0]), text)
+
+
+def presentation_body(text):
+    """Separate trailing layout and attachment instructions in either order."""
+    if mask_quotes(text) != text:
+        return text, False
+    visual = False
+    for _ in range(2):
+        match = re.search(
+            r"(?:,\s*|\s+)(?:(?:in|as|using) (?:a |an )?(?:compact |short )?"
+            r"(?:table|(?:\d+ )?(?:bullets?|bullet points?|sentences?|words)|plain text|list)"
+            r"|(?P<media>with|without|including|and (?:attach|include|add)) "
+            r"(?:(?:some|sum|any|relevant|a few|\d{1,2}) )?(?:photos?|pictures?|pics?|visuals?|images?)"
+            r"(?: attached)?(?: if possible| please)?)[.!?]*$", text, re.I,
+        )
+        if not match:
+            break
+        if match["media"]:
+            visual = match["media"].casefold() != "without"
+        text = text[:match.start()].rstrip(" ,")
+    return text, visual
 
 
 def requested_medium(text):
@@ -177,8 +204,13 @@ def simple_conversation(text):
 
 def conversation_cue(text):
     body = request_body(text)
-    if re.match(r"^summari[sz]e (?:the )?(?:today's|latest|current|recent|breaking|world) "
-                r"(?:[\w']+ ){0,4}(?:news|headlines|updates|research|studies)\b", body, re.I):
+    if re.match(
+        r"^(?:summari[sz]e|translate) (?:the |this )?(?:\d{1,2} )?"
+        r"(?:today(?:'s)?|this week(?:'s)?|this month(?:'s)?|latest|current|recent|breaking|world|new|top) "
+        r"(?:[\w']+ ){0,4}(?:news|headlines?|updates?|research|stud(?:y|ies)|developments?|stor(?:y|ies)|results?|papers?|report)\b"
+        r"|^summari[sz]e (?:what happened|the (?:latest|recent|current|election|match|paper|study|game|race))\b",
+        body, re.I,
+    ):
         return None
     if _EDIT.match(body) or _COMPOSE.match(body):
         return "editing"

@@ -19,6 +19,7 @@ from services.research import (
     plan_related_queries,
     plan_research_angles,
     run_swarm_wave,
+    run_swarm_wave_detailed,
     select_linked_pages,
     should_swarm_research,
 )
@@ -109,6 +110,101 @@ class RedditClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discovery_updates_before_slow_provider_and_counts_only_public_sites(self):
+        events = []
+        release = asyncio.Event()
+
+        async def receive(event):
+            events.append(event)
+            release.set()
+
+        async def search(query, until):
+            if query == "slow":
+                await release.wait()
+                return []
+            return [FallbackHit("Private title", url, "Untrusted content", "rasp") for url in (
+                "https://news.paper.org/a", "https://paper.org/b", "https://journal.org/story",
+                "http://127.0.0.1/private",
+            )]
+
+        async with httpx.AsyncClient() as http:
+            client = SearchClient(http_client=http)
+            angles = tuple(ResearchAngle(q, q, "rasp") for q in ("quick", "slow"))
+            await run_swarm_wave_detailed(
+                angles, http_client=http, rasp_runner=search, reddit_client=None,
+                deadline=asyncio.get_running_loop().time() + 2, on_progress=client._discovery_progress(receive),
+            )
+        self.assertEqual([(e.completed, e.total, e.result_count) for e in events], [(1, 2, 2), (2, 2, 2)])
+        self.assertEqual(
+            format_search_progress(events[0]),
+            "Searching 1 of 2 sources · Web\nFound leads on 2 sites (paper.org, journal.org)",
+        )
+        self.assertEqual(
+            format_search_progress(SearchProgress("discovery", result_count=2, completed=1, total=2)),
+            "Finished 1 of 2 searches\nFound leads on 2 sites",
+        )
+        self.assertEqual(
+            format_search_progress(SearchProgress(
+                "discovery", result_count=4, completed=2, total=5,
+                source_label="OpenAlex, Mwmbl", domains=("arxiv.org", "nature.com"), wave=2,
+            )),
+            "Expanding 2 of 5 angles · OpenAlex, Mwmbl\nFound leads on 4 sites (arxiv.org, nature.com)",
+        )
+
+    async def test_discovery_stops_on_coverage_and_preserves_completed_sources(self):
+        cancelled = asyncio.Event()
+
+        async def search(query, until):
+            if query == "slow":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return [FallbackHit(query, f"https://{query}.org/", "Details", "rasp")]
+
+        hits, ok, count = await asyncio.wait_for(run_swarm_wave_detailed(
+            tuple(ResearchAngle(q, q, "rasp") for q in ("first", "slow", "third")),
+            http_client=None, rasp_runner=search, reddit_client=None, deadline=asyncio.get_running_loop().time() + 5,
+            coverage_ready=lambda hits: len(hits) >= 2,
+        ), 2)
+        self.assertEqual((list(hits), ok, count), (["first", "third"], ["first", "third"], 3))
+        self.assertTrue(cancelled.is_set())
+
+    def test_expandable_radius_and_domain_coverage(self):
+        for query, expected_kind in (
+            ("Compare FastAPI vs Litestar Python frameworks", "stackexchange"),
+            ("latest FDA treatment guidelines for migraine", "openalex"),
+            ("CVE-2025-12345 docker exploit patch", "github"),
+            ("Tesla Q4 earnings report revenue", "publisher_rss"),
+            ("Dune 3 movie release date reviews", "gnews"),
+        ):
+            with self.subTest(query=query):
+                req = build_search_request(query, allow_optional=True)
+                self.assertIsNotNone(req)
+                angles = plan_research_angles(req, max_angles=16, include_rasp=False)
+                self.assertGreaterEqual(len(angles), 6)
+                self.assertIn(expected_kind, {a.kind for a in angles})
+        # BTC vs ETH routes to comparison instead of single-asset market.
+        self.assertEqual(build_search_request("BTC vs ETH").intent, "comparison")
+        self.assertEqual(build_search_request("USD to INR").intent, "market")
+        # Research clause streaming releases safe long clauses while hiding links.
+        from services.messaging import research_preview
+        long_clause = (
+            "The multi-region benchmark showed a very clear and sustained jump in throughput across all three "
+            "cloud deployment zones; median tail latency also dropped sharply during peak traffic"
+        )
+        self.assertTrue(research_preview(long_clause).endswith(";"))
+        self.assertEqual(research_preview("Checking source https://example.org/pending"), "")
+
+    def test_comparison_broadens_to_separate_indexes_without_repeating_a_query(self):
+        request = build_search_request("Compare FastAPI vs Litestar")
+        angles = plan_research_angles(request)
+        pairs = {(a.kind, a.query.casefold()) for a in angles}
+        self.assertEqual(len(angles), len(pairs))
+        self.assertGreater(len(angles), 8)
+        self.assertTrue({("mwmbl", "fastapi"), ("mwmbl", "litestar")} <= pairs)
+        self.assertLessEqual(len(plan_research_angles(request, max_angles=3)), 3)
+
     async def test_one_headline_stops_discovery_once_independent_publisher_leads_arrive(self):
         waiting, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -203,7 +299,6 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
         async def ready(query, deadline):
             return [FallbackHit("Orion", "https://site.example/topic", "Orion docs", "rasp")]
 
-        from services.research import run_swarm_wave_detailed
         hits, succeeded, count = await asyncio.wait_for(run_swarm_wave_detailed(
             (ResearchAngle("stalled", "Orion", "searxng"), ResearchAngle("ready", "Orion", "rasp")),
             http_client=None, rasp_runner=ready, searxng_runner=stalled, reddit_client=None,
@@ -461,7 +556,7 @@ class ResearchSwarmTests(unittest.IsolatedAsyncioTestCase):
             evidence = format_search_evidence(outcome, request=req)
             self.assertIn("Research coverage:", evidence)
             self.assertNotIn("https://", evidence)
-            self.assertIn("Researching multiple angles", format_search_progress(SearchProgress("researching", query_label="5 angles")))
+            self.assertEqual("Searching across sources", format_search_progress(SearchProgress("researching")))
             self.assertIn("Exploring related queries", format_search_progress(SearchProgress("expanding", query_label="3 related")))
             self.assertIn("Following 2 linked pages", format_search_progress(SearchProgress("following", result_count=2, domains=("a.test", "b.test"))))
         finally:

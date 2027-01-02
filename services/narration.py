@@ -58,7 +58,7 @@ _COMMAND = re.compile(
     r"\b(?:read|record|say|speak|talk|narrate|whisper|vn|voice (?:note|message|reply)|"
     r"(?:in|by|with) voice|out loud|aloud)\b", re.I,
 )
-_CUE = re.compile(r"\[[a-zA-Z][a-zA-Z-]{0,19}(?: [a-zA-Z][a-zA-Z-]{0,19})?\]")
+_CUE = re.compile(r"\[[a-zA-Z][a-zA-Z-]{0,19}(?: [a-zA-Z][a-zA-Z-]{0,19}){0,2}\]")
 
 
 def _voice(role):
