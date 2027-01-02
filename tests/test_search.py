@@ -1094,6 +1094,16 @@ class GuestEditStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Reply shortened", options["text"])
         self.assertIn("A & B.", options["text"])
 
+    async def test_guest_plain_fallback_stops_on_a_complete_sentence(self):
+        bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=[BadRequest("rich rejected"), True]))
+        stream = GuestEditStream(bot, "inline")
+        await stream.finish("Here is the result. " + "long sentence " * 350 + "end.")
+        await stream.run()
+        rich, plain = bot.edit_message_text.await_args_list
+        self.assertIn("end.", rich.kwargs["api_kwargs"]["rich_message"]["html"])
+        self.assertEqual(plain.kwargs["text"].split("\n\n")[0], "Here is the result.")
+        self.assertIn("Reply shortened", plain.kwargs["text"])
+
     async def test_guest_reset_clears_streamed_text(self):
         stream = GuestEditStream(
             SimpleNamespace(edit_message_text=AsyncMock()),

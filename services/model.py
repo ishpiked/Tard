@@ -13,14 +13,20 @@ import openai
 from openai import AsyncOpenAI
 
 from config.settings import (
+    ANSWER_GUIDANCE,
+    DEFAULT_MUNITO_MODELS,
     ENABLE_THINKING,
     GROQ_API_BASE_URL,
+    GROQ_IMAGE_LIMITS,
     MAX_TOKENS,
     MODEL_COOLDOWN_SECONDS,
     MODEL,
+    MUNITO_ALIASES,
     MUNITO_API_BASE_URL,
+    MUNITO_AUDIO_MODEL,
     MUNITO_IMAGE_MODELS,
     MUNITO_MODELS,
+    MUNITO_REPLACEMENT,
     MUNITO_TOOL_MODELS,
     NARRATION_PROMPT,
     NVIDIA_API_BASE_URL,
@@ -39,6 +45,7 @@ from config.settings import (
     VISION_MODELS,
     MAX_PROVIDER_ATTEMPTS_PER_REQUEST,
     MAX_OUTPUT_TOKENS_PER_REQUEST,
+    munito_aliases_active,
 )
 from services.budget import InputBudgetExceeded, check_input_budget
 from services.images import ImageUnavailable
@@ -54,7 +61,7 @@ _IMAGE_REJECTIONS = {400, 413, 415, 422}
 # Check verbatim prompt echoes before forwarding any matching span to Telegram.
 _ECHO_SIZE = 48
 _ECHO_STRIDE = 24
-_PROMPT_LOWER = (SYSTEM_PROMPT + "\n" + VOICE_PROMPT + "\n" + NARRATION_PROMPT).lower()
+_PROMPT_LOWER = "\n".join((SYSTEM_PROMPT, VOICE_PROMPT, NARRATION_PROMPT, *ANSWER_GUIDANCE.values())).lower()
 _PROMPT_ANCHORS = frozenset(
     _PROMPT_LOWER[i:i + _ECHO_STRIDE]
     for i in range(len(_PROMPT_LOWER) - _ECHO_STRIDE + 1)
@@ -154,6 +161,10 @@ class EmptyStreamError(Exception):
     pass
 
 
+class _IncompleteAnswer(Exception):
+    """The provider explicitly reported that generation ran out of space."""
+
+
 class GenerationBudgetExceeded(Exception):
     """Raised when per-request provider/output budget is exhausted."""
 
@@ -166,7 +177,7 @@ class GenerationBudget:
     billing may still differ; this is a safety guard, not billing truth.
     """
 
-    def __init__(self, max_attempts=None, max_output_tokens=None):
+    def __init__(self, max_attempts=None, max_output_tokens=None, *, effort="standard"):
         if max_attempts is None:
             max_attempts = MAX_PROVIDER_ATTEMPTS_PER_REQUEST
         if max_output_tokens is None:
@@ -175,6 +186,8 @@ class GenerationBudget:
         self.max_output_tokens = max(1, int(max_output_tokens))
         self.attempts_used = 0
         self.output_tokens_used = 0
+        self.retried_length = False
+        self.effort = effort
 
     def remaining_output_tokens(self):
         return max(0, self.max_output_tokens - self.output_tokens_used)
@@ -313,8 +326,10 @@ class ModelClients:
                 )
             except (openai.APIError, asyncio.TimeoutError) as error:
                 status = getattr(error, "status_code", None)
-                if status in (401, 402, 403, 429):
-                    scope = model if status == 429 else None
+                # A restricted Groq model must not disable Whisper, speech or other models.
+                restricted = provider == "groq" and status in (403, 404)
+                if restricted or status in (401, 402, 403, 429):
+                    scope = model if restricted or status == 429 else None
                     delay = min(_retry_after(error) or MODEL_COOLDOWN_SECONDS, 86400)
                     self.cooldowns[provider, index, scope] = time.monotonic() + delay
                 elif not (isinstance(error, (openai.APIConnectionError, asyncio.TimeoutError))
@@ -355,13 +370,16 @@ def _create_provider_client(base_url, api_key):
     http_client = httpx.AsyncClient(
         limits=httpx.Limits(keepalive_expiry=60),
     )
-    return AsyncOpenAI(
+    client = AsyncOpenAI(
         base_url=base_url,
         api_key=api_key,
         timeout=httpx.Timeout(120, connect=10),
         max_retries=0,
         http_client=http_client,
     )
+    # Resolve lazy SDK imports at startup, outside the first turn's deadline.
+    _ = client.chat.completions
+    return client
 
 
 def create_client():
@@ -439,6 +457,23 @@ async def _stream_completion(
                 budget,
                 mode,
             )
+        except _IncompleteAnswer:
+            if on_text_reset is not None:
+                await on_text_reset()
+            if attempt or budget.retried_length or not budget.can_attempt():
+                raise GenerationBudgetExceeded("Incomplete provider answer.") from None
+            # Reuse the original evidence and tool results. Never replay an
+            # unfinished answer, continue indefinitely or renew the budget.
+            retry = ("Rewrite from scratch in substantially less space. Give only the essential "
+                     "complete answer. Finish all required steps, code and formatting.")
+            if messages[0]["role"] == "system":
+                messages = [{**messages[0], "content": messages[0]["content"] + "\n\n" + retry}, *messages[1:]]
+            else:
+                messages = [{"role": "system", "content": retry}, *messages]
+            if not check_input_budget(messages)[0]:
+                raise GenerationBudgetExceeded("No room for a compact retry.") from None
+            budget.retried_length = True
+            continue
         except EmptyStreamError as error:
             last_error = error
             continue
@@ -496,6 +531,12 @@ async def _stream_once(
     }
     if mode == "narration":
         request["temperature"] = min(TEMPERATURE, 0.45)
+    if provider == "munito" and model in DEFAULT_MUNITO_MODELS:
+        # Reasoning is billed as output. A short answer can still need real work.
+        if mode == "narration" or budget.retried_length or (budget.effort == "routine" and mode is None):
+            request["reasoning_effort"] = "none"
+        elif budget.effort != "complex" and model != MUNITO_AUDIO_MODEL:
+            request["reasoning_effort"] = "low"
     if tools:
         request["tools"] = tools
         request["tool_choice"] = "auto"
@@ -621,6 +662,8 @@ async def _stream_once(
     answer = "".join(answer_parts)
     if mode == "narration" and finish_reasons.intersection({"length", "content_filter"}):
         return "", [], None
+    if "length" in finish_reasons:
+        raise _IncompleteAnswer()
     return (
         answer,
         [tool_calls[index] for index in sorted(tool_calls)],
@@ -691,12 +734,12 @@ def _legacy_attempt(client):
     return [(provider, MODEL, client)]
 
 
-def _attempts(client, capability=None):
+def _attempts(client, capability=None, image_count=0):
     if not isinstance(client, ModelClients):
         return _legacy_attempt(client)
 
     if capability == "video":
-        return [("munito", VIDEO_MODEL, client.munito)] if client.munito else []
+        return [("nvidia", VIDEO_MODEL, client.nvidia)] if client.nvidia else []
     if capability == "frames":
         munito_models = [name for name in MUNITO_IMAGE_MODELS if name in VISION_MODELS]
     elif capability == "tool":
@@ -706,6 +749,8 @@ def _attempts(client, capability=None):
     else:
         munito_models = MUNITO_MODELS
 
+    if munito_aliases_active() and MUNITO_REPLACEMENT in munito_models:
+        munito_models = [m for m in munito_models if m not in MUNITO_ALIASES]
     now = time.perf_counter()
     attempts = [
         ("munito", model, client.munito)
@@ -716,8 +761,12 @@ def _attempts(client, capability=None):
             0.0,
         ) <= now
     ]
-    if client.nvidia is not None and capability != "frames":
-        attempts.append(("nvidia", NVIDIA_MODEL, client.nvidia))
+    if capability in {"image", "frames"} and client.groq is not None:
+        for model, limit in GROQ_IMAGE_LIMITS.items():
+            if image_count <= limit:
+                attempts.append(("groq", model, client.groq))
+    if client.nvidia is not None:
+        attempts.append(("nvidia", VIDEO_MODEL if capability == "frames" else NVIDIA_MODEL, client.nvidia))
     return attempts
 
 
@@ -733,7 +782,12 @@ async def _run_attempts(
 ):
     if budget is None:
         budget = GenerationBudget()
-    attempts = _attempts(client, capability)
+    image_count = sum(
+        part.get("type") == "image_url"
+        for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+    attempts = _attempts(client, capability, image_count)
     if not attempts:
         if capability == "frames":
             raise ImageUnavailable("There is no compatible video or image model available right now.")
@@ -742,38 +796,33 @@ async def _run_attempts(
     overall_deadline = (
         pipeline_started + REQUEST_DEADLINE_SECONDS
     )
-    munito_deadline = (
-        overall_deadline - NVIDIA_RESERVE_SECONDS
-    )
     last_error = None
     fallback_reason = "primary"
-    munito_provider_wide = False
-    munito_budget_exhausted = False
-    attempted_nvidia = False
+    unavailable = set()
 
     for index, (provider, model, provider_client) in enumerate(attempts):
         if not budget.can_attempt():
             last_error = GenerationBudgetExceeded("Generation budget exhausted.")
             break
-        if provider == "nvidia":
-            attempted_nvidia = True
-            deadline = overall_deadline
-        else:
-            if munito_provider_wide or munito_budget_exhausted:
-                continue
-            if (index > 0 and isinstance(client, ModelClients) and client.nvidia is not None
-                    and capability not in {"video", "frames"} and budget.attempts_used >= budget.max_attempts - 1):
-                # Keep at least one attempt for NVIDIA after repeated caps.
-                continue
-            deadline = overall_deadline if capability == "frames" else munito_deadline
+        if provider in unavailable:
+            continue
+        if (provider == "munito" and index > 0 and attempts[-1][0] != "munito"
+                and budget.attempts_used >= budget.max_attempts - 1):
+            # Keep one attempt for an independent provider after repeated caps.
+            continue
+        deadline = overall_deadline
+        if provider == "munito" and (capability != "frames" or attempts[-1][0] != "munito"):
+            deadline -= NVIDIA_RESERVE_SECONDS
+        elif provider == "groq" and attempts[-1][0] == "nvidia":
+            deadline -= NVIDIA_RESERVE_SECONDS / 2
 
         now = time.perf_counter()
         remaining = deadline - now
         if remaining <= 0:
             if provider == "nvidia":
                 break
-            fallback_reason = "Munito attempt budget exhausted"
-            munito_budget_exhausted = True
+            fallback_reason = "Provider attempt budget exhausted"
+            unavailable.add(provider)
             continue
 
         try:
@@ -797,9 +846,13 @@ async def _run_attempts(
         except Exception as error:
             last_error = error
             kind, retry_after = _error_kind(error, capability)
-            if (getattr(error, "status_code", None) in (401, 402, 403)
-                    and provider == "munito" and getattr(client, "nvidia", None) is not None):
+            if provider == "groq" and getattr(error, "status_code", None) == 403:
+                kind = "model"
+            elif (getattr(error, "status_code", None) in (401, 402, 403)
+                    and attempts[-1][0] != provider):
                 kind = "provider"
+            elif isinstance(error, ProviderUnavailable) and provider == "groq":
+                kind = "model"
             if kind == "surface":
                 raise
             if kind == "budget":
@@ -830,20 +883,17 @@ async def _run_attempts(
                 raise
 
             if kind == "provider":
-                munito_provider_wide = True
-                fallback_reason = "Munito provider unavailable"
+                unavailable.add(provider)
+                fallback_reason = "Provider unavailable"
             elif kind == "cap":
-                fallback_reason = "Munito model capped"
-                cooldown = min(retry_after or MODEL_COOLDOWN_SECONDS, 86400)
-                _MODEL_COOLDOWN_UNTIL[
-                    ("munito", model)
-                ] = time.perf_counter() + cooldown
+                fallback_reason = "Model capped"
+                if provider == "munito":
+                    cooldown = min(retry_after or MODEL_COOLDOWN_SECONDS, 86400)
+                    _MODEL_COOLDOWN_UNTIL[provider, model] = time.perf_counter() + cooldown
             else:
-                fallback_reason = "Munito model unavailable"
+                fallback_reason = "Model unavailable"
 
             if not next_attempt:
-                if attempted_nvidia:
-                    raise
                 continue
 
             if not budget.can_attempt():
@@ -940,12 +990,13 @@ async def generate_answer(
     on_text_reset=None,
     public_video_question=None,
     frames_only=False,
+    effort="standard",
 ):
     allowed, _ = check_input_budget(messages)
     if not allowed:
         raise InputBudgetExceeded("Input budget exceeded.")
     pipeline_started = time.perf_counter()
-    budget = GenerationBudget()
+    budget = GenerationBudget(effort=effort)
     has_video = any(
         isinstance(message.get("content"), list)
         and any(part.get("type") == "video_url" for part in message["content"])
@@ -959,15 +1010,13 @@ async def generate_answer(
                                          pipeline_started + REQUEST_DEADLINE_SECONDS * 0.45)
             if answer:
                 return answer
-        # Munito replaces this ID with an image-only alias on 29 December.
-        if (not frames_only and isinstance(client, ModelClients) and client.munito is not None
-                and VIDEO_MODEL in MUNITO_MODELS
-                and datetime.now(timezone.utc) < datetime(2026, 12, 29, tzinfo=timezone.utc)):
+        if (not frames_only and isinstance(client, ModelClients) and client.nvidia is not None
+                and budget.can_attempt()):
             try:
                 result = await asyncio.wait_for(_run_attempts(
                     messages, client, "video", None, on_text_delta, on_text_reset,
                     pipeline_started, budget,
-                ), timeout=REQUEST_DEADLINE_SECONDS * 0.45)
+                ), timeout=max(0, pipeline_started + REQUEST_DEADLINE_SECONDS * 0.55 - time.perf_counter()))
                 answer = strip_leaked_tool_calls(result[0])
                 if answer:
                     return answer
@@ -1026,7 +1075,7 @@ async def generate_answer(
         cleaned = strip_leaked_tool_calls(answer)
         if not cleaned and has_leaked_search_tool_call(raw_answer):
             logger.warning("Model emitted only a pseudo search_web tag without an active tool.")
-            return "I couldn't check that live. What topic should I look up?"
+            return "I couldn't verify that live. Please try again in a moment."
         if sampled and cleaned and cleaned != BUDGET_LIMIT_MESSAGE:
             return "I could only check still frames from the video.\n\n" + cleaned
         return cleaned

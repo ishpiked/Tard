@@ -143,9 +143,10 @@ _RESEARCH = re.compile(
     r"citations?|sources|headlines|scores|prices|standings|versus|vs)\b", re.I,
 )
 _FACT_QUESTION = re.compile(
-    r"^(?:who|what|when|where|why|which|how|is|are|was|were|has|have|did|does|"
+    r"^(?:who|what|when|where|why|which|how|is|are|was|were|has|have|do|did|does|"
     r"can|will|tell me about|explain|kya|kaun|kab)\b|[?？]$", re.I,
 )
+_ISO_DATE = re.compile(r"\b(?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b")
 _PRIVATE = re.compile(
     r"(?:(?<=[\w.])@|@(?![a-z0-9][a-z0-9_-]*/[a-z0-9._-]+(?=$|[\s?!.,;:)]))|[\\\x60])|\b(?:https?://|www\.|t\.me/)|"
     r"\b(?<!CVE-)(?<!CVE-\d{4}-)"
@@ -396,9 +397,13 @@ def _latest_prior_request(prior_messages, depth=0):
         body = re.sub(r"^(?:no[, ]+)?i meant\s+", "", request_body(body), flags=re.I)
         body = re.sub(r"^(?:show|give|tell) me (?:about )?", "", body, flags=re.I)
         body = re.sub(r"^(?:get|send|fetch) me (?:some )?", "", body, flags=re.I)
+        # An executed plan may contain a resolved ISO date. Keep the extra
+        # digit-run guard for all other numbers and unsearched user text.
+        digits = _ISO_DATE.sub("", body) if message.get("previous_search") else body
         if (len(body) > (230 if message.get("previous_search") else 140)
                 or "\n" in body or skip_lookup(body) or _PRIVATE.search(body)
-                or re.search(r"[@:/\\]|(?:\d[ -]?){8}|\b(?:i|my|mine|we|our|me|password|token|secret)\b", body, re.I)):
+                or re.search(r"(?:\d[ -]?){8}", digits)
+                or re.search(r"[@:/\\]|\b(?:i|my|mine|we|our|me|password|token|secret)\b", body, re.I)):
             return None
         if depth < 2 and needs_context(body):
             return contextual_query(body, _latest_prior_request(messages[:index], depth + 1))
@@ -452,8 +457,25 @@ def prior_lookup(prior_messages):
         return None
     latest = next((item for item in reversed(prior_messages or ()) if item.get("role") == "user"
                    and not acknowledgement(item.get("content") if isinstance(item.get("content"), str) else "")), {})
+    saved = latest.get("lookup_plan")
+    if (latest.get("previous_search") and isinstance(saved, SearchRequest) and not saved.urls
+            and saved.query == prior and saved.understanding and saved.understanding.plan):
+        return saved
     request = _make_request(prior) if latest.get("previous_search") else build_search_request(prior)
     return request if request and not request.urls else None
+
+
+def planning_topic(prior_messages):
+    """A missed first lookup can still ground a new plan, never a blind retry."""
+    public = prior_lookup(prior_messages)
+    if public:
+        return public.query
+    candidate = _latest_prior_request(prior_messages)
+    if (not candidate or _RETRY.fullmatch(candidate) or mask_quotes(candidate) != candidate
+            or is_offline_request(candidate) or greeting_or_math(candidate)
+            or not _FACT_QUESTION.search(candidate)):
+        return ""
+    return candidate
 
 
 _LEAGUE_CODE_LABELS = {
@@ -654,7 +676,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
     if not masked.strip() or skip_lookup(body) or _PRIVATE.search(body):
         return None
     purpose = getattr(decision, "intent", "")
-    if purpose == "illustrate":
+    if purpose in {"illustrate", "offline", "dialogue", "song"}:
         return None
     if purpose not in {"recall", "analyze", "extract", "read"} and masked == body:
         if specific := specific_lookup(body, prior_messages):
@@ -806,7 +828,7 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
             or detect_market_overview_query(masked) is not None
             or ((_SPORTS_SUBJECT.search(masked) or detect_sports_team(masked) is not None or detect_sports_league(masked) is not None)
                 and (_SPORTS_SCORE_QUERY.search(masked) or wants_fixture(masked)))
-            or (re.search(r"\b(?:today|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
+            or (re.search(r"\b(?:today(?:['’]?s)?|tomorrow|yesterday|tonight|aaj|kal)\b", masked, re.I)
                 and _FACT_QUESTION.search(masked))):
         direct_req = _make_request(body, research=purpose == "research")
         if direct_req is not None:
@@ -934,10 +956,9 @@ def semantic_request(text, prior_messages, decision):
         return None
     prior = ""
     if decision.intent == "followup":
-        previous = prior_lookup(prior_messages)
-        if not previous:
+        prior = planning_topic(prior_messages)
+        if not prior:
             return None
-        prior = previous.query
     subject = plan.subject
     if (not 1 <= len(subject) <= 100 or not _query_terms(subject) or len(plan.aspect) > 100
             or not 2 <= len(plan.query) <= 230 or len(plan.alternate) > 230):
@@ -969,7 +990,11 @@ def semantic_request(text, prior_messages, decision):
 
     if not (grounded_in(subject, text) or (prior and grounded_in(subject, prior))):
         return None
-    if not mentions(subject, plan.query):
+    # A news query can place the event between the two parties. Keep every subject term.
+    def includes_subject(query):
+        return mentions(subject, query) or (plan.news_today and _query_terms(subject) <= _query_terms(query))
+
+    if not includes_subject(plan.query):
         return None
     aspect = _word_forms(plan.aspect)
     if plan.aspect and not mentions(plan.aspect, plan.query) and not (aspect and aspect <= _word_forms(plan.query)):
@@ -983,7 +1008,7 @@ def semantic_request(text, prior_messages, decision):
         return None
     if prior and not (_query_terms(prior) & _query_terms(plan.query)):
         return None
-    if plan.alternate and (plan.alternate.casefold() == plan.query.casefold() or not mentions(subject, plan.alternate)
+    if plan.alternate and (plan.alternate.casefold() == plan.query.casefold() or not includes_subject(plan.alternate)
                            or not numbers <= set(re.findall(r"\b\d+(?:\.\d+)*\b", plan.alternate))):
         plan = replace(plan, alternate="")
     if monthly := obituary_query(plan.query):
@@ -1007,6 +1032,8 @@ def semantic_request(text, prior_messages, decision):
     if (info.relation or info.metric or info.questions or request.intent in {"weather", "market", "sports", "comparison"}
             or (request.categories == "news" and not request.entity)):
         return request
+    if plan.news_today:
+        request = replace(request, categories="news", intent="news", time_range="day", requires_multiple=True)
     # Providers need the full fact, not a bag of keywords or the bare entity.
     # Keep the subject separately for ranking and for later turns.
     info = profile(plan.query, subject, request.intent, request.requires_multiple)
@@ -1314,10 +1341,16 @@ def _matches_aspect(info, content):
     if plan.properties:
         return any(_word_forms(p) <= tokens for p in plan.properties)
     subject = _word_forms(plan.subject)
-    aspect = _word_forms(plan.aspect) - subject
+    # Publication dates establish recency. Their year, month and day alone
+    # must never count as evidence for the event in either query.
+    aspect, alternate = plan.aspect, plan.alternate
+    if plan.news_today:
+        aspect = _ISO_DATE.sub("", aspect)
+        alternate = _ISO_DATE.sub("", alternate)
+    aspect = _word_forms(aspect) - subject
     if not aspect or _term_overlap(aspect, tokens) >= min(2, len(aspect)):
         return True
-    other = _word_forms(plan.alternate) - subject - {"official", "latest", "current", "today"}
+    other = _word_forms(alternate) - subject - {"official", "latest", "current", "today"}
     return bool(other and _term_overlap(other, tokens) >= min(2, len(other)))
 
 
@@ -4290,7 +4323,7 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
                          "and present examples as examples. Avoid speculation about anyone's death.")
     lines.append("Check each number against the same entity, units and time period. "
                  "Repeated site IDs do not corroborate a claim. Snippets are leads. Attribute disputed claims "
-                 "and distinguish reporting from analysis. For research, explain the evidence and limits in depth.")
+                 "and distinguish reporting from analysis. Explain only the evidence and limits that matter.")
     if is_direct and outcome.partial:
         if any(r.coverage == "preview" for r in outcome.results):
             lines.append("For preview records, only a public description was accessible. "
@@ -4303,8 +4336,7 @@ def format_search_evidence(outcome, *, request=None, max_chars: int = 14000, vis
         lines.append(
             "The evidence contains a supplied homepage and multiple opened articles. "
             "Organize the answer as a structured briefing with a separate section per distinct "
-            "story or topic. For each story explain what happened, who was involved, where and "
-            "when it happened, relevant background, consequences, and significant developments. "
+            "story or topic. Lead with what happened and add only essential context. "
             "Use the homepage record only for information established by the homepage itself."
         )
     summary = getattr(outcome, "research_summary", None)

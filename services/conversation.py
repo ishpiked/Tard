@@ -399,7 +399,10 @@ def lookup_history(history, update, context):
     """Never turn someone else's group conversation into an outbound query."""
     def request_for(turn):
         if turn.get("lookup_query"):
-            return {"role": "user", "content": turn["lookup_query"], "previous_search": True}
+            request = {"role": "user", "content": turn["lookup_query"], "previous_search": True}
+            if turn.get("lookup_plan"):
+                request["lookup_plan"] = turn["lookup_plan"]
+            return request
         return turn["user"]
 
     message = update.effective_message
@@ -447,14 +450,14 @@ def lookup_history(history, update, context):
 
 
 def speaker_key(update):
-    sender_chat = getattr(update.effective_message, "sender_chat", None)
+    sender_chat = getattr(getattr(update, "effective_message", None), "sender_chat", None)
     if sender_chat is not None:
         return ("chat", sender_chat.id)
-    return getattr(update.effective_user, "id", None)
+    return getattr(getattr(update, "effective_user", None), "id", None)
 
 
 def record_turn(history, user_message, answer, *, speaker=None, at=None,
-                message_id=None, answer_ids=(), lookup_query=""):
+                message_id=None, answer_ids=(), lookup_query="", lookup_plan=None):
     user_content = user_message["content"]
     if len(user_content) > MAX_TURN_CHARS:
         user_content = _truncate(
@@ -476,6 +479,7 @@ def record_turn(history, user_message, answer, *, speaker=None, at=None,
         "message_id": message_id,
         "answer_ids": answer_ids,
         "lookup_query": lookup_query,
+        "lookup_plan": lookup_plan,
         "answered_at": time.time(),
         "user": {"role": "user", "content": user_content},
         "assistant": {"role": "assistant", "content": answer},

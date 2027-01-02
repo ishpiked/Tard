@@ -7,6 +7,7 @@ from bot import MAX_CONCURRENT_UPDATES, build_application
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from handlers.start import start
+from services.messaging import RichMessageDraft, stop_message_generation
 from services.queue import UserRequestQueue
 
 
@@ -22,7 +23,7 @@ class UserRequestQueueTests(unittest.IsolatedAsyncioTestCase):
 
         async def job():
             started.append(now)
-            await advance(0.25 if len(started) == 1 else 2)
+            await advance(0.25 if len(started) == 1 else 35)
 
         with (patch("services.queue.time", SimpleNamespace(monotonic=lambda: now)),
               patch("services.queue.asyncio.sleep", advance)):
@@ -30,7 +31,44 @@ class UserRequestQueueTests(unittest.IsolatedAsyncioTestCase):
                 await queue.submit(11, job)
                 await queue.wait_idle()
             await queue.close()
-        self.assertEqual(started, [100, 101, 103])
+        self.assertEqual(started, [100, 130, 165])
+
+    async def test_default_queue_keeps_every_accepted_turn_past_sixty_seconds(self):
+        queue = UserRequestQueue()
+        now = 100.0
+        events = []
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        async def job(index):
+            events.append((index, now))
+            if index == 1:
+                await advance(72)
+
+        with (patch("services.queue.time", SimpleNamespace(monotonic=lambda: now)),
+              patch("services.queue.asyncio.sleep", advance)):
+            for index in range(3):
+                self.assertTrue(await queue.submit(7, lambda i=index: job(i)))
+            await queue.wait_idle()
+            await queue.close()
+        self.assertEqual(events, [(0, 100), (1, 130), (2, 202)])
+
+    async def test_waiting_head_counts_toward_capacity_and_releases_global_slot(self):
+        queue = UserRequestQueue(interval_seconds=30, max_concurrent=1, max_pending_per_user=1)
+        self.addAsyncCleanup(queue.close)
+        waiting, other, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        await queue.submit(1, AsyncMock())
+        await queue.wait_idle()
+        await queue.submit(1, AsyncMock(), on_wait=waiting.set, on_cancel=cancelled.set)
+        await asyncio.wait_for(waiting.wait(), 1)
+        self.assertEqual(queue.pending_count_for_user(1), 1)
+        self.assertFalse(await queue.submit(1, AsyncMock()))
+        self.assertTrue(await queue.submit(2, AsyncMock(side_effect=other.set)))
+        await asyncio.wait_for(other.wait(), 1)
+        await queue.close()
+        self.assertTrue(cancelled.is_set())
 
     async def test_group_event_pacing_rechecks_an_early_wakeup(self):
         queue = UserRequestQueue(interval_seconds=5)
@@ -459,6 +497,86 @@ class StartHandlerQueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatHandlerQueueTests(unittest.IsolatedAsyncioTestCase):
+    def conversation(self, seconds, kind="private"):
+        queue = UserRequestQueue(interval_seconds=seconds)
+        self.addAsyncCleanup(queue.close)
+        message = SimpleNamespace(text="Hello", caption=None, chat_id=15, message_id=2,
+                                  reply_to_message=None, message_thread_id=None, business_connection_id=None,
+                                  reply_text=AsyncMock())
+        update = SimpleNamespace(guest_message=None, effective_message=message, message=message,
+                                 effective_user=SimpleNamespace(id=15, full_name="Sam"),
+                                 effective_chat=SimpleNamespace(id=15, type=kind))
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={"user_request_queue": queue,
+                                                                       "model_client": object()}),
+                                  bot=SimpleNamespace(id=1, username="TardBot", do_api_request=AsyncMock(),
+                                                      send_chat_action=AsyncMock()), chat_data={})
+        return queue, update, context
+
+    async def test_wait_refreshes_thinking_and_keeps_one_draft_through_fallback(self):
+        queue, update, context = self.conversation(0.24)
+        frames = []
+
+        async def api(method, params):
+            frames.append((params["draft_id"], params["rich_message"]["html"]))
+
+        async def generate(*args, on_text_delta, on_text_reset, **kwargs):
+            self.assertGreaterEqual(len(frames), 2)
+            await on_text_delta("First try.")
+            await on_text_reset()
+            await on_text_delta("Complete fallback.")
+            while not any("Complete fallback." in html for _, html in frames):
+                await asyncio.sleep(0.01)
+            return "Complete fallback."
+
+        context.bot.do_api_request.side_effect = api
+        with (patch.object(RichMessageDraft, "THINKING_DELAY_SECONDS", 0.005),
+              patch.object(RichMessageDraft, "REFRESH_SECONDS", 0.055),
+              patch("handlers.chat.generate_answer", side_effect=generate) as answer,
+              patch("handlers.chat.send_answer", return_value=(3,)) as send):
+            await queue.submit(15, AsyncMock())
+            await queue.wait_idle()
+            await chat(update, context)
+            await asyncio.sleep(0.09)
+            self.assertTrue(frames)
+            self.assertTrue(all("tg-thinking" in html for _, html in frames))
+            answer.assert_not_awaited()
+            await asyncio.wait_for(queue.wait_idle(), 2)
+        self.assertEqual(len({identifier for identifier, _ in frames}), 1)
+        self.assertIn("Complete fallback.", frames[-1][1])
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[1], "Complete fallback.")
+        self.assertFalse(context.application.bot_data["rich_drafts"])
+
+    async def test_stop_during_wait_skips_only_that_turn(self):
+        queue, update, context = self.conversation(0.25)
+        frames = asyncio.Queue()
+        context.bot.do_api_request.side_effect = lambda method, params: frames.put_nowait(params)
+        with (patch("handlers.chat.generate_answer", return_value="Done.") as answer,
+              patch("handlers.chat.send_answer", return_value=(4,)) as send):
+            await queue.submit(15, AsyncMock())
+            await queue.wait_idle()
+            await chat(update, context)
+            await chat(update, context)
+            frame = await asyncio.wait_for(frames.get(), 1)
+            stopped = {"chat": {"id": 15}, "draft_id": frame["draft_id"]}
+            await stop_message_generation(SimpleNamespace(api_kwargs={"stopped_message_generation": stopped}), context)
+            await asyncio.wait_for(queue.wait_idle(), 2)
+        answer.assert_awaited_once()
+        send.assert_awaited_once()
+        self.assertFalse(context.application.bot_data["rich_drafts"])
+
+    async def test_waiting_group_uses_typing_without_a_draft(self):
+        queue, update, context = self.conversation(30, "supergroup")
+        typing = asyncio.Event()
+        context.bot.send_chat_action.side_effect = lambda **kwargs: typing.set()
+        await queue.submit(15, AsyncMock())
+        await queue.wait_idle()
+        with patch("handlers.chat.is_addressed", return_value=True):
+            await chat(update, context)
+            await asyncio.wait_for(typing.wait(), 1)
+        context.bot.do_api_request.assert_not_awaited()
+        await queue.close()
+
     async def test_chat_rejects_when_queue_is_saturated(self):
         class FakeQueue:
             async def submit(self, user_id, callback, **kwargs):

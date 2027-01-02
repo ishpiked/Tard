@@ -27,6 +27,7 @@ from services.conversation import (
     latest_request_text,
     message_text,
     reply_context,
+    speaker_key,
     strip_bot_triggers,
 )
 from services.greetings import GUEST_GREETING
@@ -50,6 +51,7 @@ from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, generation_fai
 from services.profile import execute_profile_photo_tool, profile_photo_requested
 from services.planner import plan_request
 from services.rich import presentation_guidance
+from services.routing import add_refinement, answer_guidance, answer_options
 from services.media import MediaError, attachment, media_slot, route_turn
 from services.search import WEB_SEARCH_TOOL, WebLookup, without_sources
 from services.swarm import run_media_swarm
@@ -63,7 +65,12 @@ logger = logging.getLogger(__name__)
 def _bounded_plain(text):
     if len(text) <= 4000:
         return text
-    return text[:3920].rstrip() + "\n\n[Reply shortened. Ask for a smaller section.]"
+    # Only used if Telegram cannot accept the full rich message. End at a
+    # complete sentence or line, never halfway through a word.
+    notice = "[Reply shortened. Ask for a smaller section.]"
+    room = 4000 - len(notice) - 2
+    end = max((m.start() for m in re.finditer(r"(?<=[.!?。！？])\s|\n", text[:room + 1])), default=0)
+    return (text[:end].rstrip() + "\n\n" if end else "") + notice
 
 
 async def _prepare_guest_answer(text, bot):
@@ -143,7 +150,7 @@ async def answer_guest_query(
         return
 
     if plain:
-        text = clean_user_text(text)[:4000] or "Thinking…"
+        text = _bounded_plain(clean_user_text(text)) or "Thinking…"
         safe_html = False
         plain_fallback = text
     else:
@@ -498,7 +505,7 @@ async def guest_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Once Telegram accepts the placeholder only edits to that message are safe.
         request_queue = context.application.bot_data.get("user_request_queue")
-        user_id = getattr(getattr(update, "effective_user", None), "id", None)
+        user_id = speaker_key(update)
         if request_queue is not None and user_id is not None:
             if edit_stream is not None:
                 queued = await request_queue.submit(
@@ -623,22 +630,22 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             await answer_guest_query(update, context, prepared.formatted)
         return
     if prepared and prepared.direct:
-        plain = _bounded_plain(prepared.direct)
         if edit_stream is not None:
-            await edit_stream.finish("<pre>" + html.escape(plain) + "</pre>")
+            await edit_stream.finish("<pre>" + html.escape(prepared.direct) + "</pre>")
             await edit_task
         else:
-            await answer_guest_query(update, context, plain, plain=True)
+            await answer_guest_query(update, context, prepared.direct, plain=True)
         return
     lookup = None
     try:
         if prepared:
             request_text = intent_text = prepared.request
             media = None
-        video = None if prepared else video_lookup(guest, intent_text, on_search_event, bot=context.bot)
+        offline = getattr(decision, "intent", "") == "offline"
+        video = None if prepared or offline else video_lookup(guest, intent_text, on_search_event, bot=context.bot)
         photo_needed = not prepared and not video and not media and profile_photo_requested(intent_text)
         media_swarm_needed = bool(
-            prepared and not prepared.spoken
+            prepared and not prepared.spoken and not offline
             and prepared.media_kind in {"image", "video", "audio", "voice"}
             and prepared.can_search()
             and search_client is not None
@@ -646,7 +653,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
             and not getattr(getattr(guest, "reply_to_message", None), "has_protected_content", False)
         )
         search_request = None
-        if ((not prepared or (search_client is not None and prepared.can_search()))
+        if ((not prepared or (search_client is not None and prepared.can_plan_lookup(decision)))
                 and not media_swarm_needed and not video and not photo_needed):
             plan = plan_request(
                 None if prepared and prepared.spoken else guest,
@@ -664,7 +671,7 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         messages = [
             {
                 "role": "system",
-                "content": SYSTEM_PROMPT + "\n\n" + presentation_guidance(
+                "content": SYSTEM_PROMPT + answer_guidance(decision) + "\n\n" + presentation_guidance(
                     intent_text,
                     "guest",
                     layout=getattr(decision, "layout", ""),
@@ -675,7 +682,8 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
         ]
         if prepared:
             prepared.attach(request, messages[0])
-        if not (prepared or search_request or video or media or photo_needed):
+        add_refinement(messages, decision)
+        if not (offline or prepared or search_request or video or media or photo_needed):
             add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
         answer = await lookup.prefetch(messages)
         if media_swarm_needed and not answer:
@@ -727,7 +735,9 @@ async def _generate_guest(update, context, request_text, edit_stream, edit_task)
                 return await execute_profile_photo_tool(call, update, context)
 
             tool_handler = profile_tool if photo_needed else None
-            options = prepared.video_options() if prepared else {}
+            options = answer_options(decision)
+            if prepared:
+                options.update(prepared.video_options())
             if lookup.optional:
                 tool_handler = lookup.tool
                 options["tool_schemas"] = [WEB_SEARCH_TOOL]

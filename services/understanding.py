@@ -42,6 +42,7 @@ class WebPlan:
     alternate: str
     conceptual: bool = False
     properties: tuple[str, ...] = ()
+    news_today: bool = False
 
 
 @dataclass(frozen=True)

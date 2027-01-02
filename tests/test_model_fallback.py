@@ -14,6 +14,7 @@ from telegram import Bot, Update
 from telegram.constants import ChatType
 
 from bot import build_application
+from config.settings import DEFAULT_MUNITO_MODELS
 from handlers.chat import chat
 from handlers.guest import guest_chat
 from services.conversation import reset_conversation
@@ -196,16 +197,7 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         with open(fixture_path, encoding="utf-8") as fixture_file:
             fixtures = json.load(fixture_file)
-        configured = [
-            "deepseek-ai/deepseek-v4.1-flash-1017",
-            "deepseek-ai/deepseek-v4-flash",
-            "munito/deepseek-v4.1-flash-1017-abliterated",
-            "zai-org/glm-5.3-flash",
-            "qwen/qwen4-35b-a3b",
-            "thinkingmachines/inkling-2-mini",
-            "google/gemma-4-12b",
-            "stepfun-ai/step-5-preview",
-        ]
+        configured = [*DEFAULT_MUNITO_MODELS, "stepfun-ai/step-5-preview"]
 
         for model in configured:
             for fixture in fixtures:
@@ -285,16 +277,7 @@ class ModelFallbackTests(unittest.IsolatedAsyncioTestCase):
             "Answer [1].\n\n**Sources**\n\n"
             "- [1] [Example](https://example.test)",
         )
-        configured = [
-            "deepseek-ai/deepseek-v4.1-flash-1017",
-            "deepseek-ai/deepseek-v4-flash",
-            "munito/deepseek-v4.1-flash-1017-abliterated",
-            "zai-org/glm-5.3-flash",
-            "qwen/qwen4-35b-a3b",
-            "thinkingmachines/inkling-2-mini",
-            "google/gemma-4-12b",
-            "stepfun-ai/step-5-preview",
-        ]
+        configured = [*DEFAULT_MUNITO_MODELS, "stepfun-ai/step-5-preview"]
 
         for model in configured:
             for fixture in fixtures:

@@ -1,7 +1,7 @@
 # Telegram AI Bot
 
-A modular Telegram bot that answers text messages with Munito's
-OpenAI-compatible chat-completions API and keeps NVIDIA as a final backup. It
+A modular Telegram bot that uses Groq to interpret requests, Munito to write
+answers and NVIDIA for native video and chat fallback. It
 supports private chats,
 addressed group messages, Telegram Guest Mode, conversation context, profile
 context when available, and Telegram rich messages.
@@ -15,9 +15,11 @@ context when available, and Telegram rich messages.
 - Keeps bounded conversation history separately for each chat and forum topic.
   `/reset` clears only the active chat or topic; in groups, only an admin can
   clear the shared history.
-- Processes up to 16 requests concurrently. Requests from one user run in
-  order, with at least one second between start times. A reply that takes
-  longer than a second adds no further pacing delay before the next request.
+- Processes up to 16 requests concurrently. A user's requests run in order
+  with at least 30 seconds between starts, shared across chats, Guest Mode
+  and `/start`. If a reply takes longer, the next turn can start as soon
+  as delivery finishes. Provider retries and fallback delivery stay in the
+  same turn. Other users can work while one user waits.
 - In groups, responds when mentioned (by bot username or the `@tard` alias) or when a user replies to one of the bot's
   text or rich messages.
 - Follows recent group discussion by topic and distinguishes members even when
@@ -42,8 +44,9 @@ context when available, and Telegram rich messages.
 - Python 3.10 or later
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A Munito API key with access to the configured models
-- An optional NVIDIA API key for final fallback
-- Optional Rasp credentials for search discovery, OpenRouter for public clips and Groq for speech
+- An optional NVIDIA API key for native video and chat fallback
+- A Groq key for intent planning, vision fallback, transcription and speech
+- Optional Rasp credentials for search discovery and OpenRouter for public clips
 - Guest Mode enabled in BotFather if you want to handle Guest Mode updates
 
 Dependencies are pinned in [`requirements.txt`](requirements.txt).
@@ -82,12 +85,12 @@ environment of the running service. Leave unused keys blank.
 
 | Provider | Primary | Backup | Used for |
 | --- | --- | --- | --- |
-| Munito | `MUNITO_API_KEY` | `MUNITO_API_KEY_2` | Chat, images, video and OCR |
-| NVIDIA | `NVIDIA_API_KEY` | `NVIDIA_API_KEY_2` | Backup chat completions |
-| Groq | `GROQ_API_KEY` | `GROQ_API_KEY_2` | Transcription and English speech |
+| Munito | `MUNITO_API_KEY` | `MUNITO_API_KEY_2` | Answers, images, OCR, fallback planning and temporary transcription backup |
+| NVIDIA | `NVIDIA_API_KEY` | `NVIDIA_API_KEY_2` | Native video, backup planning and chat completions |
+| Groq | `GROQ_API_KEY` | `GROQ_API_KEY_2` | Intent and prompt refinement, backup vision, transcription and English speech |
 | OpenRouter | `OPENROUTER_API_KEY` | | Native NVIDIA video for public clips |
 
-One Munito key is required at startup. Groq is required for transcription.
+One Munito key is required at startup. Groq is optional at startup.
 Outgoing voice notes can also use Microsoft Edge speech synthesis.
 Identical keys are used only once. A rejected credential, rate limit, connection
 failure or transient server error can switch the request to the second key.
@@ -100,18 +103,22 @@ The Munito model order is configurable. By default, Tard tries these models
 in this order:
 
 ```dotenv
-MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4-flash,munito/deepseek-v4.1-flash-1017-abliterated,zai-org/glm-5.3-flash,qwen/qwen4-35b-a3b,thinkingmachines/inkling-2-mini,google/gemma-4-12b
+MUNITO_MODELS=deepseek-ai/deepseek-v4.1-flash-1017,deepseek-ai/deepseek-v4.1-flash-1214,google/gemma-4-12b,munito/deepseek-v4.1-flash-1017-abliterated,thinkingmachines/inkling-2-mini
 ```
 
 `MUNITO_TOOL_MODELS` and `MUNITO_IMAGE_MODELS` restrict tool and image requests
 to the specified model lists. Tool calls default to the first Munito model.
 Image requests try known vision models from `MUNITO_MODELS` in order. With the
-default list these are DeepSeek V4.1 Flash, GLM 5.3 Flash and Inkling 2 Mini.
+default list these are all three DeepSeek variants and Inkling 2 Mini.
 If none are recognized, the first model is used. An explicit
 `MUNITO_IMAGE_MODELS` overrides this selection. Check
 [Munito's image support](https://docs.munito.ai/features/vision) when changing models.
-NVIDIA remains optional and
-is used after Munito fails over or its attempt budget is exhausted:
+From January 5, 2027 UTC, Tard skips duplicate aliases for Flash 1017, Gemma and
+Inkling when Flash 1214 is already in the same list. See
+[Munito's deprecation schedule](https://docs.munito.ai/deprecations).
+If Munito vision fails, [Groq vision](https://console.groq.com/docs/vision)
+can try Qwen for up to three images and Muse Spark for up to five.
+Configure the final NVIDIA backup with these settings.
 
 ```dotenv
 NVIDIA_API_KEY=your_nvidia_api_key
@@ -139,8 +146,8 @@ as another automatic retry.
 
 The default request deadline is 90 seconds, with 30 seconds reserved for the
 NVIDIA backup. Munito model caps honor `Retry-After` and move to the next
-compatible model while time remains. Provider-wide Munito failures skip the
-remaining Munito models and use NVIDIA directly.
+compatible model while time remains. Provider-wide failures skip the
+remaining models from that provider.
 
 A capped Munito model is cooled down for 60 seconds by default. Set
 `MODEL_COOLDOWN_SECONDS` to change that interval. Empty streams are retried
@@ -155,18 +162,55 @@ To enable Rasp for web discovery and article retrieval, set `RASP_BASE_URL`
 and `RASP_API_KEY` together. With both blank, public providers and the
 direct reader can still run. Tard sends the Rasp API key in
 the `X-API-Key` header, never in the URL, and does not follow redirects.
-For ambiguous turns Tard asks the configured chat provider to classify the
-request and choose text or audio independently. This step has a 3.5 second
-budget. It can see the current words, whether this is a group, the attachment
-type, whether the user replied or selected a quote, and a screened prior
-public question from the same conversation. It receives no file payload,
-profile, group transcript or
-assistant reply. A photo or recording being analyzed supplies evidence only.
-Simple greetings, arithmetic, clear personal announcements, straightforward
-rewrites, coding requests, literal readings and direct file extraction requests
-can skip the extra model call. Links and long messages also bypass
-classification. If classification fails, local
-routing and the optional search tool remain available. Regular chats show
+
+### Intent and prompt refinement
+
+For ambiguous turns, one Groq call proposes a task, delivery format, optional
+search plan, response depth, reasoning effort and a short paraphrase. The answering model gets the original
+request and the paraphrase as an untrusted hint. Only the original request
+and an eligible public topic can ground a search. The paraphrase stays out
+of conversation history, search arguments and literal narration.
+
+The planner chooses a short answer for a simple fact, a focused explanation
+for ordinary questions and more room for work such as proofs, complete code
+and multi-part analysis. Requests for repetition or padding get a useful
+example or a way to generate the data. Length alone does not trigger extra
+research. These are writing instructions. The bot keeps the existing output
+ceilings and never slices generated text to enforce a word count.
+
+Answer length and [Munito reasoning effort](https://docs.munito.ai/features/reasoning)
+are separate. Routine text replies can skip reasoning, ordinary DeepSeek
+requests use low effort, and complex tasks retain the provider default even
+for a short answer. If a provider reports a length stop, the bot can rewrite
+the answer more concisely once using the remaining budget and existing tool
+results. It reports an incomplete answer if the retry also runs out of room.
+
+Set `GROQ_API_KEY` or `GROQ_API_KEY_2` to enable this path. The optional
+`GROQ_INTENT_MODELS` setting controls the order. The default is
+
+```dotenv
+GROQ_INTENT_MODELS=openai/gpt-oss-20b,openai/gpt-oss-120b,qwen/qwen3.8-27b,meta-models/muse-spark-open,minimaxai/minimax-m2.7
+```
+
+The first usable plan wins. [Groq's model list](https://console.groq.com/docs/models)
+marks Muse Spark and MiniMax as enterprise models. Access depends on the account.
+The first four defaults use [strict structured outputs](https://console.groq.com/docs/structured-outputs).
+MiniMax uses JSON mode. Failover, including Munito and NVIDIA, shares a 3.5 second
+planning budget with Groq enabled. Without Groq the original providers share
+five seconds. These limits cover planning only. Search, generation, uploads
+and speech have separate deadlines. If planning fails, local routing and
+the optional search tool remain available.
+
+The planner sees the current words, bot time, attachment type, group and reply
+flags and a screened topic from the same speaker and conversation when available.
+For an original voice request it sees the transcript. It receives no file
+payload, profile, group transcript or assistant answer. Guest Mode has no
+prior topic. A retry can reuse a screened public plan after a failed search,
+including its date and alternate wording. A reported event is a claim to
+check, even if the question treats it as certain.
+Simple greetings, arithmetic, clear personal announcements, literal readings
+and direct file extraction can skip planning. Links, code blocks and quoted
+lines also bypass classification. Regular chats show
 typing while Tard decides how to respond and processes attachments.
 Questions about a group's own decisions or earlier messages stay local to
 the chat and topic. When saved memory is enabled, the bot can look up the
@@ -336,7 +380,20 @@ fails after retrieval, the bot can still return distinct recent headlines
 from dated articles it opened. When retrieval itself fails, the response
 explains what could not be checked and suggests a next step.
 
-In private chats, a rich draft shows search progress and streams the answer.
+### Waiting and streaming
+
+The in-memory queue admits up to three waiting turns per user and 128
+globally. An accepted turn has no queue expiry. A full queue gives a busy
+reply. Rolling usage limits and provider timeouts still apply. Waiting
+does not consume a generation slot or use the model deadline. Restarting
+the process clears the queue. Automatic group greetings retain their own
+one-second pacing.
+
+The next waiting turn displays Thinking in eligible private chats. The bot
+refreshes the same draft every 20 seconds before Telegram's 30-second expiry.
+Stopping that draft cancels only its turn. The next request can then wait
+its turn without overwriting an active reply. Groups show typing while
+waiting. In private chats, the draft shows search progress and streams the answer.
 Research previews wait for a complete sentence or line and filter references
 and unfinished links. Ordinary drafts flush the last word when generation
 pauses. Groups keep the typing indicator during generation and receive the
@@ -566,11 +623,15 @@ to 20 MB here. Images use the smaller limit described above.
   without a caption return text. Tard starts with `whisper-large-v3-turbo`.
   “Transcribe in full” tries `whisper-large-v3` first. On an empty
   transcript or temporary failure the bot can try the other model.
+  [Groq transcription](https://console.groq.com/docs/speech-to-text) uses
+  Whisper. Groq chat models interpret the transcript. For supported formats
+  [Munito Gemma](https://docs.munito.ai/speech-to-text) can transcribe as a
+  fallback until January 5, 2027 UTC. Its replacement cannot process audio.
 * Send a video, a video file, or one public HTTPS link ending in MP4, MOV,
   MKV, WebM or AVI. The reader checks content type, redirects, size and
   actual streams. Uploads and links are limited to 20 MB, ten minutes and
   4K pixel count. Native video is limited to two minutes. For dialogue,
-  ask about speech in an MP4 or WebM clip to include a Groq transcript.
+  ask about speech in an MP4 or WebM clip to include a transcript.
 * Caption a video or recording with “what's this song?” or reply with
   “name the track”. [ShazamIO](https://github.com/shazamio/ShazamIO)
   runs automatically after installing the requirements. No recognition
@@ -589,9 +650,9 @@ to 20 MB here. Images use the smaller limit described above.
   or [Nemotron Nano Omni](https://openrouter.ai/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free).
   The caption is an explicit declaration by the sender. Tard cannot verify
   that a clip is free of identifying information.
-* Ordinary uploads skip the free NVIDIA endpoints. Munito's
-  `zai-org/glm-5.3-flash` is eligible for native input until December 29,
-  2026 UTC per [Munito's retirement schedule](https://docs.munito.ai/deprecations).
+* Ordinary uploads skip the public OpenRouter route. With an NVIDIA key,
+  [Nemotron 3.5 Super VL](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b/apireference)
+  receives the clip directly as inline video with the request context.
   If native video is unavailable, the bot sends up to four timestamped
   frames to a configured, compatible image model and labels the result.
   Brief events and movement between frames may be missed.
@@ -645,9 +706,10 @@ to 20 MB here. Images use the smaller limit described above.
   Tard returns the remaining text. A Telegram upload failure never starts
   a second synthesis or a duplicate upload.
 
-Uploads go to the provider handling the requested feature. Groq receives
+Uploads go to the provider handling the requested feature. Groq can receive
 recordings for transcription, including video files for dialogue requests,
-and text for speech synthesis. For narration the editing model receives the
+and text for speech synthesis. Munito can receive recordings for fallback
+transcription while Gemma supports audio. For narration the editing model receives the
 spoken material and delivery settings, including selected replies or extracted
 text when requested. This pass has no chat history, profile data or tools.
 The chat model can receive extracted text or video frames for questions.
@@ -741,7 +803,7 @@ services/images.py     Image validation, resizing and Telegram file handling
 services/media.py      Telegram uploads, OCR and attachment handling
 services/narration.py  Voice selection, script editing and vocal directions
 services/footage.py    In memory video frame sampling
-services/speech.py     Groq transcription, Groq and Edge synthesis, Opus encoding
+services/speech.py     Whisper and Gemma transcription, Groq and Edge synthesis, Opus encoding
 services/messaging.py  Safe rich-message sending and fallback
 services/model.py      Munito-first chat-completions and NVIDIA fallback
 services/profile.py    On-demand profile-photo retrieval
@@ -750,7 +812,7 @@ services/scoring.py    Football statistics and completed match checks
 services/research.py   Multi source discovery and linked pages
 services/crawler.py    Public page reader and structured providers
 services/figures.py    Article photo selection and vision input
-services/routing.py    Conversation, research and media intent selection
+services/routing.py    Intent planning, prompt refinement and passage review
 services/facts.py      Passage checks for fact specific lookups
 services/search.py     Bounded search and evidence formatting
 services/user.py       Speaker, reply, quote, and time context
@@ -759,9 +821,10 @@ services/youtube.py    YouTube captions and subtitle uploads
 
 ## Privacy and troubleshooting
 
-- Messages and relevant conversation context are sent to Munito for model
-  generation. NVIDIA can serve as a chat backup or process public videos
-  through the separate OpenRouter route described above. A profile photo is
+- Messages and relevant context go to the answering provider. Groq can plan
+  turns and handle vision fallback. NVIDIA can serve as a chat backup or
+  process uploaded videos directly. Public clips have a separate opt-in
+  OpenRouter route described above. A profile photo is
   fetched and sent only if the model requests
   it as relevant context; routine text requests do not fetch photos.
 - Conversation history is held in Telegram application's in-memory

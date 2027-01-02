@@ -10,7 +10,7 @@ import av
 import edge_tts
 import openai
 
-from config.settings import SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE
+from config.settings import MUNITO_AUDIO_MODEL, SPEECH_MODEL, SPEECH_VOICE, VOICE_REPLY_MODE, munito_aliases_active
 from services.intent import acknowledgement, local_task, mask_quotes, requested_medium
 from services.model import BUDGET_LIMIT_MESSAGE, ProviderUnavailable, _retry_after
 from services.narration import Performance, narrate, performance_request, plain_script
@@ -152,6 +152,17 @@ def remember_recording(data, scope, speaker, message, sent, script):
     recent[key] = (sent, script, timer)
 
 
+def recent_script(previous, speaker, message):
+    """Only the same private speaker's immediate answer is eligible for a delivery correction."""
+    if (not speaker or not previous or previous.get("speaker") != speaker or previous.get("at") is None
+            or not 0 <= time.monotonic() - previous["at"] < 120
+            or any(getattr(message, key, None) for key in (
+                "reply_to_message", "external_reply", "quote", "forward_origin", "has_protected_content", "edit_date",
+            ))):
+        return ""
+    return previous["assistant"]["content"]
+
+
 def recording_turn(data, scope, speaker, message, text, *, has_media=False, previous=None,
                    style=Performance(), styled=False, selection=False):
     """A pending recording consumes only the next eligible turn from this speaker."""
@@ -183,12 +194,12 @@ def recording_turn(data, scope, speaker, message, text, *, has_media=False, prev
     if (not getattr(message, "reply_to_message", None) and not getattr(message, "external_reply", None)
             and not getattr(message, "quote", None)
             and (reading == "" or requested_medium(text) == "voice")):
-        if (previous and previous.get("speaker") == speaker and previous.get("at") is not None
-                and 0 <= now - previous["at"] < 120 and not _WAIT.fullmatch(text.strip())
+        script = recent_script(previous, speaker, message)
+        if (script and not _WAIT.fullmatch(text.strip())
                 and (requested_medium(text) == "voice" or re.search(
                     r"\b(?:that|it|your (?:last |previous )?(?:reply|answer|message)|"
                     r"i (?:already )?(?:told|asked))\b", text, re.I))):
-            return ("reading", previous["assistant"]["content"], style)
+            return ("reading", script, style)
         if reading is None:
             return None
         if len(pending) >= 128:
@@ -326,21 +337,32 @@ class SpeechError(Exception):
 
 
 async def transcribe(clients, data, extension, *, full=False):
-    if not getattr(clients, "groq", None):
-        raise SpeechError("Voice transcription needs a Groq API key on the bot.")
-    for model in (reversed(WHISPER) if full else WHISPER):
+    attempts = []
+    if getattr(clients, "groq", None):
+        attempts.extend(("groq", model) for model in (reversed(WHISPER) if full else WHISPER))
+    if (getattr(clients, "munito", None) and not munito_aliases_active()
+            and extension in {"wav", "mp3", "flac", "ogg", "webm", "mp4", "m4a"}):
+        attempts.append(("munito", MUNITO_AUDIO_MODEL))
+    if not attempts:
+        raise SpeechError("Voice transcription is unavailable for that recording right now.")
+    deadline = time.monotonic() + 60
+    unavailable = set()
+    for provider, model in attempts:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or provider in unavailable:
+            continue
         async def recognize(slot):
             return await slot.audio.transcriptions.create(
                 file=("recording." + extension, data), model=model, response_format="json",
             )
         try:
-            result = await clients.request("groq", model, recognize, 30)
+            result = await clients.request(provider, model, recognize, min(remaining, 30))
             text = getattr(result, "text", None)
             if isinstance(text, str) and text.strip():
                 return text.strip()
-        except (openai.APIError, asyncio.TimeoutError, ProviderUnavailable) as exc:
-            if getattr(exc, "status_code", None) in (400, 401, 402, 403, 413, 415, 422):
-                break
+        except (openai.APIError, asyncio.TimeoutError, ProviderUnavailable, ValueError) as exc:
+            if getattr(exc, "status_code", None) in (400, 401, 402, 413, 415, 422):
+                unavailable.add(provider)
     raise SpeechError("I couldn't transcribe that recording. Try a shorter, clearer clip.")
 
 

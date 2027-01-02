@@ -113,6 +113,35 @@ class GenerationBudgetTests(unittest.TestCase):
 
 
 class ModelBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_length_finish_rewrites_once_within_budget_without_replaying_tools(self):
+        partial = [{"choices": [{"delta": {"content": "A partial answer that stops mid"}, "finish_reason": "length"}]}]
+        response = "A complete, shorter answer."
+        munito = FakeClient([tool_call_events(), partial, text_events(response)])
+        tool = AsyncMock(return_value={"content": "Tool evidence."})
+        reset = AsyncMock()
+        messages = [{"role": "system", "content": "Answer directly."}, {"role": "user", "content": "Why?"}]
+        with patch("services.model.MAX_OUTPUT_TOKENS_PER_REQUEST", 250):
+            answer = await generate_answer(messages, ModelClients(munito=munito),
+                                           tool_handler=tool, on_text_reset=reset)
+        self.assertEqual(answer, response)
+        tool.assert_awaited_once()
+        self.assertEqual(reset.await_count, 2)
+        self.assertEqual(len(munito.payloads), 3)
+        retry = munito.payloads[-1]
+        self.assertLess(retry["max_tokens"], munito.payloads[-2]["max_tokens"])
+        self.assertIn("substantially less space", retry["messages"][0]["content"])
+        self.assertIn("Tool evidence.", str(retry))
+        self.assertNotIn("partial answer", str(retry))
+        self.assertNotIn("tools", retry)
+        self.assertEqual(messages[0]["content"], "Answer directly.")
+
+    async def test_repeated_length_finishes_never_return_fragments_or_start_another_round(self):
+        partial = [{"choices": [{"delta": {"content": "Cut off mid"}, "finish_reason": "length"}]}]
+        munito = FakeClient([partial, partial])
+        result = await generate_answer([{"role": "user", "content": "Tell me a story."}], ModelClients(munito=munito))
+        self.assertEqual(result, BUDGET_LIMIT_MESSAGE)
+        self.assertEqual(len(munito.payloads), 2)
+
     async def test_provider_attempt_ceiling_caps_fallback_storm(self):
         # 5 failing models would mean 10 stream attempts (2 per model) without a cap.
         munito = FakeClient([

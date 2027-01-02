@@ -252,9 +252,6 @@ def presentation_guidance(text: str, chat_type: str = "private", *, search_inten
         )
     elif _PROCEDURE.search(body):
         details.append("Number the moves in order: prereqs first, quick sanity check last.")
-    elif re.search(r"\b(?:guide|report|deep dive|in depth|detailed)\b", body, re.I):
-        details.append("Start with the bottom line. Break the rest into short headings. "
-                       "Tuck extra examples inside :::details.")
     if search_intent:
         web_guidance = {
             "market": "Give the live price, currency and timestamp straight up, no fluff.",

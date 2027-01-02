@@ -33,11 +33,12 @@ _BUSY = "Song recognition is busy right now. Please try again later."
 _NO_MATCH = "I couldn't match that song. Try a clip with 12 seconds of clear music."
 
 
-def song_request(text):
+def song_request(text, *, requested=False):
     if not text or is_offline_request(text) or local_task(text):
         return False
     clean = mask_quotes(text)
-    return bool((_QUERY.search(clean) or re.fullmatch(r"(?:song|track|music|bgm|shazam)\s*\?+", clean, re.I))
+    return bool(((requested and clean == text) or _QUERY.search(clean)
+                 or re.fullmatch(r"(?:song|track|music|bgm|shazam)\s*\?+", clean, re.I))
                 and not re.search(r"\b(?:don['’]?t|do not|without|no upload|recommend|suggest|lyrics|"
                                   r"should i|would fit|would suit|reminds|meaning|about|how (?:can|do) i|"
                                   r"did (?:he|she|they) (?:say|mention)|if i|example|quoted)\b",

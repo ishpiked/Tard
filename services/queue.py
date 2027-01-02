@@ -8,15 +8,16 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-USER_REQUEST_INTERVAL_SECONDS = 1.0
+USER_REQUEST_INTERVAL_SECONDS = 30.0
 
 
 @dataclass
 class _Request:
     callback: object
     queued_at: float
+    interval: float
     on_cancel: object = None
-    started: bool = False
+    on_wait: object = None
 
 
 @dataclass
@@ -33,7 +34,7 @@ class UserRequestQueue:
         max_concurrent=16,
         max_pending_per_user=3,
         max_pending_global=128,
-        max_queue_wait_seconds=60.0,
+        max_queue_wait_seconds=None,
     ):
         if interval_seconds < 0:
             raise ValueError("interval_seconds cannot be negative.")
@@ -43,7 +44,7 @@ class UserRequestQueue:
             raise ValueError("max_pending_per_user must be at least one.")
         if max_pending_global < 1:
             raise ValueError("max_pending_global must be at least one.")
-        if max_queue_wait_seconds <= 0:
+        if max_queue_wait_seconds is not None and max_queue_wait_seconds <= 0:
             raise ValueError("max_queue_wait_seconds must be positive.")
         self.interval_seconds = interval_seconds
         self.max_pending_per_user = max_pending_per_user
@@ -64,7 +65,7 @@ class UserRequestQueue:
             return 0
         return len(state.pending)
 
-    async def submit(self, user_id, callback, *, on_cancel=None):
+    async def submit(self, user_id, callback, *, on_cancel=None, on_wait=None, interval_seconds=None):
         """Queue one request and return without occupying an update worker."""
         if self._closed:
             return False
@@ -79,7 +80,8 @@ class UserRequestQueue:
         if state is None:
             state = _UserQueue(last_started=self._last_started.get(user_id))
             self._users[user_id] = state
-        state.pending.append(_Request(callback, now, on_cancel))
+        interval = self.interval_seconds if interval_seconds is None else interval_seconds
+        state.pending.append(_Request(callback, now, interval, on_cancel, on_wait))
         self._pending_count += 1
         if state.worker is None or state.worker.done():
             state.worker = asyncio.create_task(self._run_user(user_id, state))
@@ -96,10 +98,9 @@ class UserRequestQueue:
                 break
             self._last_started.pop(user_id, None)
 
-    def _is_expired(self, request, now=None):
-        if now is None:
-            now = time.monotonic()
-        return (now - request.queued_at) >= self.max_queue_wait_seconds
+    def _is_expired(self, request):
+        return (self.max_queue_wait_seconds is not None
+                and time.monotonic() - request.queued_at >= self.max_queue_wait_seconds)
 
     def _dequeue(self, state):
         request = state.pending.popleft()
@@ -111,6 +112,7 @@ class UserRequestQueue:
         on_cancel = request.on_cancel
         request.callback = None
         request.on_cancel = None
+        request.on_wait = None
         return callback, on_cancel
 
     async def _run_on_cancel(self, request):
@@ -131,35 +133,33 @@ class UserRequestQueue:
         request = None
         try:
             while state.pending and not self._closed:
-                request = self._dequeue(state)
+                # Count the head against the limits until it actually starts.
+                # Only the head may display a draft, after the previous reply.
+                request = state.pending[0]
+                ready_at = state.last_started + request.interval if state.last_started is not None else 0
+                if request.on_wait and (ready_at > time.monotonic() or self._active.locked()):
+                    try:
+                        request.on_wait()
+                    except Exception as error:
+                        logger.warning("Queue indicator unavailable (%s).", type(error).__name__)
+                wake_at = ready_at
+                if self.max_queue_wait_seconds is not None:
+                    wake_at = min(wake_at, request.queued_at + self.max_queue_wait_seconds)
+                while (delay := wake_at - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
                 if self._is_expired(request):
-                    logger.info("Request queue expired before start.")
-                    await self._run_on_cancel(request)
-                    request = None
-                    continue
-
-                # A timer can wake a clock tick early. Recheck both deadlines
-                # before starting the next request for this user or group.
-                while state.last_started is not None and not self._closed:
-                    now = time.monotonic()
-                    delay = state.last_started + self.interval_seconds - now
-                    remaining = self.max_queue_wait_seconds - (now - request.queued_at)
-                    if delay <= 0 or remaining <= 0:
-                        break
-                    await asyncio.sleep(min(delay, remaining))
-                if self._is_expired(request) or self._closed:
-                    await self._run_on_cancel(request)
+                    await self._run_on_cancel(self._dequeue(state))
                     request = None
                     continue
 
                 async with self._active:
-                    if self._is_expired(request) or self._closed:
+                    self._dequeue(state)
+                    if self._is_expired(request):
                         await self._run_on_cancel(request)
                         request = None
                         continue
                     started = time.monotonic()
                     state.last_started = started
-                    request.started = True
                     if self.interval_seconds > 0:
                         self._last_started[user_id] = started
                         self._last_started.move_to_end(user_id)
@@ -181,9 +181,9 @@ class UserRequestQueue:
                         )
                 request = None
         finally:
-            if request is not None and not request.started:
-                await self._run_on_cancel(request)
-                request = None
+            # close() takes ownership of all pending callbacks on shutdown.
+            if request is not None and state.pending and state.pending[0] is request:
+                await self._run_on_cancel(self._dequeue(state))
             if self._users.get(user_id) is state:
                 if self._closed or not state.pending:
                     self._users.pop(user_id, None)

@@ -68,6 +68,14 @@ class Prepared:
             return bool(explicit_lookup(self.request))
         return False
 
+    def can_plan_lookup(self, decision):
+        # A public question in a caption may stand on its own. This never
+        # authorizes a search based on the contents of the attachment.
+        return self.can_search() or bool(
+            not self.spoken and self.media_kind in {"image", "video", "audio", "voice"}
+            and getattr(decision, "web", None) and decision.intent in {"lookup", "research"}
+        )
+
     def video_options(self):
         if not self.video:
             return {}
@@ -199,7 +207,7 @@ def _video_link(text):
 
 
 async def route_turn(message, text, bot, clients, *, prior_messages=None, images=None, guest=False, group=False,
-                     crawler=None, songs=None):
+                     crawler=None, songs=None, previous_answer=""):
     """Only the speaker's own voice note can become a new request."""
     parent = getattr(message, "reply_to_message", None) or getattr(message, "external_reply", None)
     item = attachment(message) or attachment(parent)
@@ -211,7 +219,11 @@ async def route_turn(message, text, bot, clients, *, prior_messages=None, images
     elif media and _EXTRACT.fullmatch(text.strip()):
         decision = Decision("extract", "text")
     else:
-        decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group, reply=reply)
+        can_read_previous = bool(previous_answer and not (guest or group or reply or media))
+        decision = await decide(clients, text, media=media, prior_messages=prior_messages, group=group,
+                                reply=reply, recent_answer=can_read_previous)
+        if can_read_previous and decision.intent == "read" and reading_request(text, decision) == "":
+            return decision, Prepared(reading=previous_answer)
     prepared = await prepare(message, text, bot, clients, guest=guest, crawler=crawler, decision=decision,
                              images=images, songs=songs, group=group)
     if prepared and prepared.spoken:
@@ -255,9 +267,11 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
     target = message
     reading = reading_request(text, decision)
     link = _video_link(args) if not attachment(message) and not image_file(message) else ""
-    identify = song_request(args.replace(link, "").strip()) if link or attachment(message) or attachment(parent) else False
+    identify = bool((link or attachment(message) or attachment(parent))
+                    and song_request(args.replace(link, "").strip(), requested=intent == "song"))
     if not link and not attachment(message) and not image_file(message) and parent and (
-        identify or not args or _REFERENCE.search(args) or intent in {"analyze", "extract", "read"} or image_file(parent)
+        identify or not args or _REFERENCE.search(args) or intent in {"analyze", "extract", "read", "dialogue"}
+        or image_file(parent)
     ):
         target = parent
     item = ("video", None) if link else attachment(target)
@@ -361,16 +375,17 @@ async def _prepare(message, text, bot, clients, guest, crawler, decision, images
         if public:
             args = args[public.end():].strip()
         transcript = ""
-        wants_transcript = bool(_DIALOGUE.search(args) or explicit_lookup(args))
+        dialogue = intent == "dialogue" or bool(_DIALOGUE.search(args))
+        wants_transcript = dialogue or explicit_lookup(args)
         if wants_transcript:
             if ext not in {"", "mp4", "webm", "mov"}:
-                if _DIALOGUE.search(args):
+                if dialogue:
                     raise MediaError("For spoken dialogue, please send the clip as MP4 or WebM.")
             else:
                 try:
                     transcript = await transcribe(clients, data, "webm" if ext == "webm" else "mp4")
                 except SpeechError:
-                    if _DIALOGUE.search(args):
+                    if dialogue:
                         raise
         encoded = await asyncio.to_thread(_encode, data)
         question = args or "React naturally to what happens in this video."

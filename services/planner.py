@@ -446,11 +446,11 @@ def plan_request(
 
     purpose = getattr(decision, "intent", "")
     # Check explicit offline / do-not-open / code-only BEFORE URL extraction or routing.
-    if is_offline_request(question):
+    if purpose == "offline" or is_offline_request(question):
         # A clear reversal can authorize a new, self-contained lookup. Do not
         # reuse URLs, reply metadata or history from the declined part.
         start = lookup_start(mask_quotes(question))
-        if (start and purpose != "recall" and lookup_declined(question[:start])
+        if (start and purpose not in {"recall", "offline"} and lookup_declined(question[:start])
                 and not is_offline_request(question[start:]) and not _OFFLINE_DIRECT_REQUEST.search(question)
                 and not local_task(question) and not has_media and not getattr(message, "has_protected_content", False)):
             request = build_search_request(question[start:])
@@ -467,6 +467,14 @@ def plan_request(
     if (purpose == "recall" or local_task(question) or getattr(message, "has_protected_content", False)
             or re.search(r"(?m)^[ \t]*>|~~~|\x60", question)):
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
+    if has_media and purpose in {"lookup", "research"} and getattr(decision, "web", None):
+        # Only the typed caption can ground this branch. No parent, prior topic,
+        # attachment text or model-supplied link can supply a missing subject.
+        req = semantic_request(question, None, decision)
+        if not req:
+            return RequestPlan(operation="conversation", question=question, has_media=True)
+        return RequestPlan(operation="research" if req.requires_multiple else "search", question=question,
+                           subject=req.subject, time_range=req.time_range, has_media=True, search_request=req)
     urls, skipped = extract_message_links(message, raw, max_urls=max_urls)
     if not urls and purpose == "illustrate":
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
@@ -474,9 +482,9 @@ def plan_request(
         return RequestPlan(operation="conversation", question=question, has_media=has_media)
     is_reply_target = False
     subject = _research_subject(research_context)
-    local = purpose in {"chat", "analyze", "read", "extract"}
+    local = purpose in {"chat", "analyze", "read", "extract", "dialogue", "song"}
     if (question and not urls and not has_media and not getattr(message, "quote", None)
-            and purpose not in {"analyze", "read", "extract"}):
+            and purpose not in {"analyze", "read", "extract", "dialogue", "song"}):
         request = specific_lookup(question, prior_messages, subject)
         if request is None:
             request = semantic_request(question, prior_messages, decision)

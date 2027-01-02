@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from telegram import InputFile, InputMediaPhoto, MessageEntity, ReplyParameters, User
+from telegram.constants import ChatAction, ChatType
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from services.formatting import _balance_streaming_html, clean_user_text, format_answer
@@ -1200,6 +1201,7 @@ async def stop_message_generation(update, context):
 
 class RichMessageDraft:
     THINKING_DELAY_SECONDS = 0.05
+    REFRESH_SECONDS = 20.0
     UPDATE_INTERVAL_SECONDS = 0.28
     STATUS_DELAY_SECONDS = 0.28
 
@@ -1280,9 +1282,9 @@ class RichMessageDraft:
             "draft_id": self.draft_id,
             "rich_message": rich_message,
             "can_stop": True,
-            "keep_on_stop": True,
+            "keep_on_stop": answer_preview,
         }
-        if self.message.message_thread_id is not None:
+        if getattr(self.message, "message_thread_id", None) is not None:
             parameters["message_thread_id"] = self.message.message_thread_id
         started = time.monotonic()
         try:
@@ -1330,8 +1332,16 @@ class RichMessageDraft:
             if not self._text and not self._finished:
                 self._changed.clear()
                 if self._status_sent or self._thinking_sent:
-                    await self._changed.wait()
-                    continue
+                    # A Telegram draft expires after 30 seconds. Refresh only
+                    # an idle status, never replay old text over a new answer.
+                    remaining = self._last_status_at + self.REFRESH_SECONDS - time.perf_counter()
+                    if remaining > 0:
+                        try:
+                            await asyncio.wait_for(self._changed.wait(), remaining)
+                            continue
+                        except asyncio.TimeoutError:
+                            if self._changed.is_set():
+                                continue
                 delay = self.STATUS_DELAY_SECONDS if self._status else self.THINKING_DELAY_SECONDS
                 remaining = max(self._phase_started_at, self._last_status_at) + delay - time.perf_counter()
                 if remaining > 0:
@@ -1397,6 +1407,55 @@ class RichMessageDraft:
                 )
             if self._finished:
                 return
+
+
+class QueueIndicator:
+    """Show only the waiting head of a user's queue, without a permanent message."""
+
+    def __init__(self, update, context):
+        self.update = update
+        self.context = context
+        self.draft = None
+        self._key = None
+        self._task = None
+
+    def start(self):
+        message = self.update.effective_message
+        chat = self.update.effective_chat
+        thread = getattr(message, "message_thread_id", None)
+        if chat.type == ChatType.PRIVATE and not getattr(message, "business_connection_id", None):
+            self.draft = RichMessageDraft(message, self.context.bot, time.perf_counter())
+            # Stop targets this waiting job only. The queue advances to its
+            # next job on cancellation, without using a generation slot.
+            self._key = register_rich_draft(
+                self.context.application, chat.id, thread, self.draft,
+                {"stopped": False, "generation_task": asyncio.current_task()},
+            )
+        self._task = asyncio.create_task(self._show(chat.id, thread))
+
+    async def _show(self, chat_id, thread):
+        if self.draft:
+            await self.draft.run()
+        # Group chats and clients that reject drafts still support typing.
+        while True:
+            try:
+                await asyncio.wait_for(self.context.bot.send_chat_action(
+                    chat_id=chat_id, action=ChatAction.TYPING, message_thread_id=thread,
+                ), 3)
+            except RetryAfter as error:
+                await asyncio.sleep(retry_seconds(error))
+                continue
+            except (TelegramError, asyncio.TimeoutError):
+                pass
+            await asyncio.sleep(4)
+
+    async def close(self):
+        if self._task:
+            unregister_rich_draft(self.context.application, self._key)
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
 
 def format_search_progress(event):
     if event.state == "captions":

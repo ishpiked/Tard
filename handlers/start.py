@@ -9,12 +9,12 @@ from telegram.ext import ContextTypes
 
 from services.addressing import is_addressed
 from services.budget import BUDGET_EXCEEDED_MESSAGE, INPUT_TOO_LARGE_MESSAGE, InputBudgetExceeded
-from services.conversation import history_cutoff, scope_key
+from services.conversation import history_cutoff, scope_key, speaker_key
 from services.greetings import (
     GROUP_START, PRIVATE_START, greeting_messages, greeting_version,
     group_discussion, private_turns, remember_greeting,
 )
-from services.messaging import plain_text, send_answer
+from services.messaging import QueueIndicator, plain_text, send_answer
 from services.model import BUDGET_LIMIT_MESSAGE, generate_answer, log_generation_error
 from services.user import user_message
 
@@ -65,10 +65,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
                     claim.commit()
                 return
             request_queue = context.application.bot_data.get("user_request_queue")
-            user_id = getattr(getattr(update, "effective_user", None), "id", None)
+            user_id = speaker_key(update)
             if request_queue is not None and user_id is not None:
+                indicator = QueueIndicator(update, context)
+
                 async def _run_queued():
                     try:
+                        await indicator.close()
                         await start(update, context, _queued=True, _dedupe_claim=claim, _received=received)
                     except BaseException:
                         if claim is not None:
@@ -81,11 +84,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE, *, _queued=F
                 async def _cancel_queued():
                     if claim is not None:
                         claim.release()
+                    await indicator.close()
 
                 queued = await request_queue.submit(
                     user_id,
                     _run_queued,
                     on_cancel=_cancel_queued,
+                    on_wait=indicator.start,
                 )
                 if not queued:
                     if claim is not None:

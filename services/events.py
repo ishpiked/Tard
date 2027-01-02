@@ -169,6 +169,8 @@ class GroupEventQueue:
                 accepted = await self.request_queue.submit(
                     ("group-event", scope_key[0]),
                     deliver,
+                    # Automatic greetings have their own group pacing.
+                    interval_seconds=min(1.0, self.request_queue.interval_seconds),
                 )
                 if not accepted:
                     logger.warning("Group event skipped because the request queue was unavailable or saturated.")

@@ -23,7 +23,7 @@ from services.addressing import ContextMedia
 from services.budget import check_input_budget
 from services.media import MediaError, prepare
 from services.model import GenerationBudget, ModelClients, create_client, generate_answer
-from config.settings import NARRATION_PROMPT, OPENROUTER_VIDEO_MODELS
+from config.settings import NARRATION_PROMPT, OPENROUTER_VIDEO_MODELS, VIDEO_MODEL
 from services.narration import Performance, narrate, performance_request
 from services.crawler import WebCrawler
 from services.routing import Decision, decide
@@ -258,12 +258,13 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_natural_spoken_and_performed_answers(self):
         def handle(request):
-            if request.url.host == "groq.test":
+            if request.url.path.endswith("/speech"):
                 return httpx.Response(200, content=_wav())
             payload = json.loads(request.content)
             if payload.get("stream"):
                 return _stream("Worcester sounds like Wooster.")
-            self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertEqual(request.url.host, "groq.test")
+            self.assertTrue(payload["response_format"]["json_schema"]["strict"])
             return _choice("chat", "perform")
 
         clients = self.clients(handle, "munito", "groq")
@@ -278,7 +279,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(message.reply_voice.await_count, int(spoken))
                 context.application.bot_data["search_client"].search.assert_not_called()
             send.assert_awaited_once()
-        calls = [json.loads(r.content) for r in self.calls if r.url.host == "groq.test"]
+        calls = [json.loads(r.content) for r in self.calls if r.url.path.endswith("/speech")]
         self.assertEqual([body["voice"] for body in calls], ["daniel"])
 
     async def test_semantic_conversation_veto_in_regular_and_guest_replies(self):
@@ -304,8 +305,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_own_spoken_question_can_search_but_forwarded_voice_cannot(self):
         def handle(request):
-            if request.url.host == "groq.test":
+            if request.url.path.endswith("/transcriptions"):
                 return httpx.Response(200, json={"text": "Before leaving tell me what's trending across globe"})
+            self.assertEqual(request.url.host, "groq.test")
             return _choice("headlines")
         clients = self.clients(handle, "groq", "munito")
         for forwarded in (False, True):
@@ -773,7 +775,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generated_speech_and_pending_recording_keep_their_own_voices(self):
         def handle(request):
-            if request.url.host == "groq.test":
+            if request.url.path.endswith("/speech"):
                 return httpx.Response(200, content=_wav())
             body = json.loads(request.content)
             if body["messages"][0]["content"] == NARRATION_PROMPT:
@@ -787,7 +789,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                          "A story from long ago.", "Say this: Diana likes Troy."):
                 update.message = update.effective_message = _message(text=text)
                 await chat(update, context)
-        notes = [json.loads(r.content) for r in self.calls if r.url.host == "groq.test"]
+        notes = [json.loads(r.content) for r in self.calls if r.url.path.endswith("/speech")]
         self.assertEqual([(n["voice"], n["input"]) for n in notes], [
             ("diana", "[warm] Here comes the sun."), ("troy", "[warm] A story from long ago."),
             ("daniel", "[warm] Diana likes Troy."),
@@ -916,7 +918,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 ))
             return httpx.Response(404)
 
-        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()) if r.url.path.endswith("/speech")
+                               else _choice("headlines", "voice"), "groq", backup=False)
         message = _message(text="read out loud the top headline of today")
         update, context = self.conversation(message, clients)
         async with httpx.AsyncClient(transport=httpx.MockTransport(retrieve)) as http:
@@ -929,7 +932,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 await chat(update, context)
         self.assertIn(url, seen)
         self.assertFalse(any("out+loud" in target or "out%20loud" in target for target in seen))
-        self.assertEqual([json.loads(r.content)["input"] for r in self.calls], [headline])
+        self.assertEqual([json.loads(r.content)["input"] for r in self.calls if r.url.path.endswith("/speech")],
+                         [headline])
         message.reply_voice.assert_awaited_once()
         payload = message.reply_voice.await_args.kwargs
         self.assertIn(b"OpusHead", payload["voice"])
@@ -1001,7 +1005,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_spoken_lookup_keeps_sources_out_of_audio(self):
         def handle(request):
-            if request.url.host == "groq.test":
+            if request.url.path.endswith("/speech"):
                 self.assertEqual(json.loads(request.content)["input"], "It leaves at noon.")
                 return httpx.Response(200, content=_wav())
             if json.loads(request.content).get("stream"):
@@ -1088,7 +1092,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         message.reply_voice.assert_not_awaited()
 
     async def test_requested_answer_and_literal_fall_back_once(self):
-        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()) if r.url.path.endswith("/speech")
+                               else _choice("chat", "voice"), "groq", backup=False)
         for text in ("Reply in voice, tell me a joke", "Say this aloud: I like trains."):
             message = _message(text=text)
             message.reply_voice.side_effect = TimedOut()
@@ -1106,7 +1111,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     generate.assert_awaited_once()
                     self.assertEqual(send.await_args.args[1], "I like trains.")
-        self.assertEqual([json.loads(r.content)["voice"] for r in self.calls], ["daniel"] * 2)
+        self.assertEqual([json.loads(r.content)["voice"] for r in self.calls if r.url.path.endswith("/speech")],
+                         ["daniel"] * 2)
 
     async def test_edge_fallback_strips_three_word_cue_and_rejects_empty_audio(self):
         from services.narration import plain_script
@@ -1422,7 +1428,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_spoken_news_has_its_own_prompt_and_no_links_or_length_veto(self):
         story = "The ferry service is back, and the first crossing since the storm left at dawn."
         report = "\n".join(f"**Update {n}**\n{story} [1]" for n in range(18))
-        clients = self.clients(lambda r: httpx.Response(200, content=_wav()), "groq", backup=False)
+        clients = self.clients(lambda r: httpx.Response(200, content=_wav()) if r.url.path.endswith("/speech")
+                               else _choice("headlines", "voice"), "groq", backup=False)
         message = _message(text="read out loud news of today")
         update, context = self.conversation(message, clients)
         search = context.application.bot_data["search_client"].search
@@ -1443,8 +1450,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         message.reply_voice.assert_awaited_once()
         self.assertNotIn("caption", message.reply_voice.await_args.kwargs)
         send.assert_not_awaited()
-        self.assertGreater(len(self.calls), 8)
-        read = " ".join(json.loads(req.content)["input"] for req in self.calls)
+        clips = [r for r in self.calls if r.url.path.endswith("/speech")]
+        self.assertGreater(len(clips), 8)
+        read = " ".join(json.loads(req.content)["input"] for req in clips)
         self.assertEqual(read, " ".join(f"Update {n}. {story}" for n in range(18)))
 
     async def test_long_script_partial_delivery_only_returns_the_remaining_text(self):
@@ -1489,19 +1497,15 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             if request.url.host == "groq.test":
                 return httpx.Response(200, json={"text": "Wait for the bus"})
             return _stream("They say to wait for the bus.")
-        clients = self.clients(handle, "munito", "groq")
+        clients = self.clients(handle, "munito", "groq", "nvidia")
         result = await prepare(_message(video=self.file), "What are they saying?", _bot(_video()), clients)
         messages = [{"role": "system", "content": "chat"}, {"role": "user", "content": result.request}]
         result.attach(messages[-1], messages[0])
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return datetime(2026, 12, 27, tzinfo=timezone.utc)
-        with patch("services.model.datetime", Clock):
-            answer = await generate_answer(messages, clients)
+        answer = await generate_answer(messages, clients)
         self.assertEqual(answer, "They say to wait for the bus.")
         data = json.loads(self.calls[1].content)
-        self.assertEqual(data["model"], "zai-org/glm-5.3-flash")
+        self.assertEqual(self.calls[1].url.host, "nvidia.test")
+        self.assertEqual(data["model"], VIDEO_MODEL)
         parts = data["messages"][-1]["content"]
         self.assertIn("Wait for the bus", parts[0]["text"])
         self.assertTrue(parts[1]["video_url"]["url"].startswith("data:video/mp4;base64,"))
@@ -1510,22 +1514,19 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         def handle(request):
             data = json.loads(request.content)
             if any(part["type"] == "video_url" for part in data["messages"][-1]["content"]):
-                self.assertEqual(data["model"], "zai-org/glm-5.3-flash")
+                self.assertEqual(request.url.host, "nvidia.test")
+                self.assertEqual(data["model"], VIDEO_MODEL)
                 return httpx.Response(415, json={})
+            self.assertEqual(request.url.host, "munito.test")
             self.assertEqual(len([part for part in data["messages"][-1]["content"]
                                   if part["type"] == "image_url"]), 4)
             return _stream("It turns red.")
-        clients = self.clients(handle, "munito")
+        clients = self.clients(handle, "munito", "nvidia")
         result = await prepare(_message(video=self.file), "What changes?", _bot(_video()), clients)
         messages = [{"role": "system", "content": "chat"}, {"role": "user", "content": result.request}]
         result.attach(messages[-1], messages[0])
         self.assertTrue(check_input_budget(messages)[0])
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return datetime(2026, 12, 27, tzinfo=timezone.utc)
-        with patch("services.model.datetime", Clock):
-            answer = await generate_answer(messages, clients)
+        answer = await generate_answer(messages, clients)
         self.assertIn("still frames", answer)
         self.assertIn("It turns red.", answer)
         self.assertEqual(len(self.calls), 2)

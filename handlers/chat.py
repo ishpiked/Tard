@@ -45,6 +45,7 @@ from services.group_memory import (
     store_assistant_reply,
 )
 from services.messaging import (
+    QueueIndicator,
     RichMessageDraft,
     format_search_progress,
     register_rich_draft,
@@ -62,12 +63,14 @@ from services.profile import (
 )
 from services.planner import plan_request
 from services.rich import presentation_guidance
+from services.routing import add_refinement, answer_guidance, answer_options
 from services.search import WEB_SEARCH_TOOL, WebLookup, prior_lookup, without_sources
 from services.swarm import run_media_swarm
 from services.slang import add_slang_hint
 from services.narration import performance_request
 from services.speech import (
-    deliver_voice, direct_voice, reading_request, recording_turn, remember_recording, spoken_answer, voice_request,
+    deliver_voice, direct_voice, reading_request, recent_script, recording_turn, remember_recording, spoken_answer,
+    voice_request,
 )
 from services.user import add_group_discussion, group_history, history_request, user_message
 from services.youtube import subtitle_file, video_lookup
@@ -142,6 +145,7 @@ async def chat(
     _received_wall=None,
     _dedupe_claim=None,
     _group_version=None,
+    _waiting_draft=None,
 ):
     if _received_at is None:
         _received_at = time.perf_counter()
@@ -173,10 +177,13 @@ async def chat(
                     context.chat_data.get("discussion_epoch", 0), conversation_version(context, update),
                 )
             request_queue = context.application.bot_data.get("user_request_queue")
-            user_id = getattr(getattr(update, "effective_user", None), "id", None)
+            user_id = speaker_key(update)
             if request_queue is not None and user_id is not None:
+                indicator = QueueIndicator(update, context)
+
                 async def _run_queued():
                     try:
+                        await indicator.close()
                         await chat(
                             update,
                             context,
@@ -186,6 +193,7 @@ async def chat(
                             _received_wall=_received_wall,
                             _dedupe_claim=claim,
                             _group_version=_group_version,
+                            _waiting_draft=indicator.draft,
                         )
                     except BaseException:
                         if claim is not None:
@@ -198,11 +206,13 @@ async def chat(
                 async def _cancel_queued():
                     if claim is not None:
                         claim.release()
+                    await indicator.close()
 
                 queued = await request_queue.submit(
                     user_id,
                     _run_queued,
                     on_cancel=_cancel_queued,
+                    on_wait=indicator.start,
                 )
                 if not queued:
                     if claim is not None:
@@ -281,10 +291,11 @@ async def chat(
                             and last["message_id"] < message.message_id and (not prior or prior[-1] is not last)):
                         lookup_turns = [last]
                 scoped = lookup_history(lookup_turns, update, context)
+                previous_turn = prior[-1] if prior and not group else None
                 recording = recording_turn(
                     context.chat_data, scope, speaker_key(update), message,
                     intent_text, style=style, has_media=bool(media or attachment(message)),
-                    previous=prior[-1] if prior and not group else None, styled=styled, selection=selection,
+                    previous=previous_turn, styled=styled, selection=selection,
                 )
                 if recording:
                     decision, prepared = None, Prepared(**{recording[0]: recording[1]})
@@ -295,6 +306,7 @@ async def chat(
                     decision, prepared = await route_turn(
                         message, intent_text, context.bot, context.application.bot_data.get("model_client"),
                         images=media, prior_messages=scoped, group=group,
+                        previous_answer=recent_script(previous_turn, speaker_key(update), message),
                         songs=context.application.bot_data.get("songs"),
                         crawler=getattr(context.application.bot_data.get("search_client"), "crawler", None),
                     )
@@ -354,10 +366,11 @@ async def chat(
                     include_discussion=False,
                 )
                 prior_messages = history_messages(prior)
+                system = (VOICE_PROMPT if wants_voice else SYSTEM_PROMPT) + answer_guidance(decision)
                 messages = [
                     {
                         "role": "system",
-                        "content": VOICE_PROMPT if wants_voice else SYSTEM_PROMPT + "\n\n" + presentation_guidance(
+                        "content": system if wants_voice else system + "\n\n" + presentation_guidance(
                             intent_text,
                             update.effective_chat.type,
                             layout=getattr(decision, "layout", ""),
@@ -368,6 +381,7 @@ async def chat(
                 ]
                 if prepared:
                     prepared.attach(message_context, messages[0])
+                add_refinement(messages, decision)
                 while len(messages) >= 4 and not check_input_budget(messages)[0]:
                     del messages[1:3]
                 if not check_input_budget(messages)[0]:
@@ -387,7 +401,7 @@ async def chat(
                     and update.effective_chat.type == ChatType.PRIVATE
                     and message.business_connection_id is None
                 ):
-                    preview = RichMessageDraft(
+                    preview = _waiting_draft or RichMessageDraft(
                         message,
                         context.bot,
                         generation_started_at,
@@ -420,19 +434,24 @@ async def chat(
                         if status:
                             await preview.set_status(status)
 
-                video = None if prepared or recall else video_lookup(message, intent_text, on_search_event, bot=context.bot)
+                offline = getattr(decision, "intent", "") == "offline"
+                video = None if prepared or recall or offline else video_lookup(
+                    message, intent_text, on_search_event, bot=context.bot,
+                )
                 search_request = None
                 previous_photos = None
                 photo_reply = getattr(decision, "intent", "") == "illustrate"
                 media_swarm_needed = bool(
-                    prepared and not prepared.spoken
+                    prepared and not prepared.spoken and not offline
                     and prepared.media_kind in {"image", "video", "audio", "voice"}
                     and prepared.can_search()
                     and search_client is not None
                     and not getattr(message, "has_protected_content", False)
                     and not getattr(getattr(message, "reply_to_message", None), "has_protected_content", False)
                 )
-                searchable = (not prepared or (search_client is not None and prepared.can_search())) and not media_swarm_needed
+                searchable = not media_swarm_needed and (
+                    not prepared or (search_client is not None and prepared.can_plan_lookup(decision))
+                )
                 if not recall and searchable and not video and not photo_needed:
                     research_context = None
                     parent = getattr(message, "reply_to_message", None)
@@ -474,7 +493,7 @@ async def chat(
                 photos = ()
                 if search_request is not None and not wants_voice:
                     messages[0]["content"] = (
-                        SYSTEM_PROMPT
+                        system
                         + "\n\n"
                         + presentation_guidance(
                             intent_text,
@@ -518,7 +537,7 @@ async def chat(
                         )
 
                 try:
-                    if not (recall or prepared or search_request or video or media or photo_needed or photo_reply):
+                    if not (offline or recall or prepared or search_request or video or media or photo_needed or photo_reply):
                         add_slang_hint(messages, intent_text, context.application.bot_data.get("slang"))
                     answer = await lookup.prefetch(messages)
                     if media_swarm_needed and not draft_session["stopped"]:
@@ -647,9 +666,9 @@ async def chat(
                     if not answer:
                         if preview is not None and lookup.outcome is not None:
                             await preview.set_status("Writing the answer")
-                        generation_options = (
-                            {"tool_schemas": tool_schemas} if tool_schemas else {}
-                        )
+                        generation_options = answer_options(decision)
+                        if tool_schemas:
+                            generation_options["tool_schemas"] = tool_schemas
                         if prepared:
                             generation_options.update(prepared.video_options())
                         generation_task = asyncio.create_task(
@@ -675,6 +694,7 @@ async def chat(
                             answer = await generate_answer(
                                 messages, context.application.bot_data["model_client"],
                                 on_text_delta=on_text_delta, on_text_reset=on_text_reset, timings=model_timings,
+                                **answer_options(decision),
                             )
                         except asyncio.CancelledError:
                             if draft_session["stopped"]:
@@ -842,6 +862,8 @@ async def chat(
                     message_id=getattr(message, "message_id", None),
                     answer_ids=answer_ids,
                     lookup_query=public_query,
+                    lookup_plan=(search_request if public_query and
+                                 getattr(getattr(search_request, "understanding", None), "plan", None) else None),
                     at=_received_monotonic,
                 )
 
