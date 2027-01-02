@@ -127,6 +127,60 @@ class DirectUrlClassificationTests(unittest.TestCase):
         self.assertEqual(found[0].kind, "article")
         self.assertEqual(found[0].parent_url, "https://www.bbc.com/")
 
+    def test_classify_url_matrix_docs_wiki_arxiv_github_pagination(self):
+        cases = (
+            ("https://example.com/", "homepage"),
+            ("https://example.com/docs", "docs_index"),
+            ("https://example.com/docs/", "docs_index"),
+            ("https://example.com/docs/index.html", "docs_index"),
+            ("https://example.com/v2/documentation/overview", "docs_index"),
+            ("https://example.com/docs/tutorial/first-steps", "article"),
+            ("https://example.com/docs/api/auth.html", "article"),
+            ("https://en.wikipedia.org/wiki/Python", "article"),
+            ("https://example.com/wiki", "section"),
+            ("https://arxiv.org/list/cs.AI/recent", "listing"),
+            ("https://arxiv.org/abs/2501.12345", "article"),
+            ("https://github.com/owner/repo/issues", "section"),
+            ("https://github.com/owner/repo/issues/42", "article"),
+            ("https://example.com/news/page/2", "listing"),
+            ("https://example.com/news?PAGE=2", "listing"),
+            ("https://news.ycombinator.com/item?id=12345", "doc"),
+            ("https://example.com/blog", "section"),
+            ("https://example.com/sports", "section"),
+            ("https://example.com/entertainment", "section"),
+            ("https://xn--bcher-kva.example/artikel/test", "article"),
+            ("https://example.com:bad/path", "doc"),
+        )
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(classify_url(url), expected)
+
+    def test_discover_non_english_docs_canonical_base_and_pagination(self):
+        from services.direct_urls import rank_discovered_articles
+
+        fake = SimpleNamespace(links=(
+            ("https://EXAMPLE.org", "Duplicate base"),
+            ("https://example.org/docs/getting-started", "Getting Started Guide"),
+            ("https://example.org/ja/news/tokyo-update", "東京の最新ニュース"),
+            ("https://example.org/de/politik/wahl", "Élections München Analyse"),
+            ("https://old.reddit.com/r/python/comments/abc/thread", "Old Reddit thread"),
+            ("https://m.facebook.com/page/post", "Mobile Facebook post"),
+            ("https://example.org/blog/page/2", "Next page >"),
+        ))
+        found = discover_articles_from_page("https://example.org/", fake, deeper=True)
+        urls = [a.url for a in found]
+        self.assertIn("https://example.org/docs/getting-started", urls)
+        self.assertIn("https://example.org/ja/news/tokyo-update", urls)
+        self.assertIn("https://example.org/de/politik/wahl", urls)
+        self.assertIn("https://example.org/blog/page/2", urls)
+        self.assertNotIn("https://EXAMPLE.org", urls)
+        self.assertNotIn("https://old.reddit.com/r/python/comments/abc/thread", urls)
+        self.assertNotIn("https://m.facebook.com/page/post", urls)
+
+        ranked = rank_discovered_articles(found, request=SimpleNamespace(query="東京", entity="東京"))
+        self.assertEqual(ranked[0].url, "https://example.org/ja/news/tokyo-update")
+        self.assertEqual(len(rank_discovered_articles(found, request=None)), len(found))
+
 
 class DirectUrlExplorationTests(IsolatedAsyncioTestCase):
     async def test_bbc_homepage_explores_articles_within_budget(self):

@@ -47,12 +47,17 @@ _ALLOWED_CONTENT_TYPES = (
     "text/x-markdown",
     "text/rst",
     "text/csv",
+    "text/tab-separated-values",
     "text/plain",
+    "text/yaml",
+    "application/yaml",
     "application/json",
     "application/problem+json",
+    "application/vnd.api+json",
     "text/json",
     "application/ld+json",
     "application/xml",
+    "application/rdf+xml",
     "text/xml",
     "application/rss+xml",
     "application/atom+xml",
@@ -574,17 +579,44 @@ def detect_market_query(query: str) -> dict | None:
             return {"kind": "fx", "base": base, "quote": quote_ccy, "label": f"{base} {quote_ccy}"}
 
     has_market_cue = bool(_MARKET_PRICE_HINT.search(q))
+    has_equity_cue = bool(re.search(
+        r"\b(?:stocks?|shares?|ticker|market\s*cap(?:itali[sz]ation)?|nasdaq|nyse|earnings|dividend|etf|trading\s+at|pe\s+ratio)\b|\$[A-Z]{1,5}\b",
+        q, re.I,
+    ))
     has_index_live_cue = bool(re.search(r"\b(?:today|now|rn|live|right\s+now|close|closed|open|points?|up|down|chart|performance|levels?)\b", low))
 
+    # 1b. Crypto-to-fiat pair ("BTC to INR", "ETH in EUR", "SOL/USD")
+    if fx_match is None:
+        crypto_pair = re.search(
+            r"\b(btc|bitcoin|eth|ethereum|sol|solana|ton|toncoin|xrp|ripple|doge|dogecoin|bnb|usdt|usdc|ada|cardano|ltc|litecoin)\s*(?:to|in|/|-)\s*"
+            r"(usd|eur|inr|gbp|jpy|cad|aud|chf|cny|sgd|hkd|aed|sar|krw|brl|mxn|zar|rub|try|nzd|"
+            r"dollars?|euros?|rupees?|pounds?|yen)\b",
+            low,
+        )
+        if crypto_pair:
+            coin_tok = crypto_pair.group(1)
+            for alias, (cg_id, sym, label) in _CRYPTO_TOKENS.items():
+                if alias == coin_tok:
+                    return {"kind": "crypto", "coingecko_id": cg_id, "symbol": sym, "label": f"{label} ({sym})"}
+
     # 3. Known stock / index / commodity aliases (indices also trigger on live/today cues).
+    _product_consumer_cue = re.compile(
+        r"\b(?:iphone|ipad|macbook|airpods|quest|model\s+[3syx]|cybertruck|roadster|rtx|gtx|geforce|radeon|"
+        r"subscription|membership|plan|tier|monthly|annual|watch|ring|necklace|bracelet|chain|earring|jewelry|"
+        r"laptop|phone|tablet|headset|console|gpu|card|edition|paint|color|colour|tv|monitor|speaker|headphone\w*)\b",
+        re.I,
+    )
     if has_market_cue or has_index_live_cue:
         for alias, (ticker, label) in sorted(_STOCK_ALIASES.items(), key=lambda kv: -len(kv[0])):
             if alias in {"s&p 500", "s&p500", "sp500", "nasdaq", "dow jones", "nifty", "nifty 50", "sensex"} or has_market_cue:
                 if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", low):
-                    if alias in {"gold", "silver", "oil"} and re.search(r"\b(?:iphone|paint|watch|jewelry|edition|color|colour)\b", low):
+                    if alias in {"gold", "silver", "oil"} and not has_equity_cue and _product_consumer_cue.search(low):
                         continue
-                    if alias in {"apple", "google", "amazon", "meta", "microsoft", "tesla", "nvidia", "netflix", "intel", "amd"} and not has_market_cue:
-                        continue
+                    if alias in {"apple", "google", "amazon", "meta", "microsoft", "tesla", "nvidia", "netflix", "intel", "amd"}:
+                        if not has_market_cue:
+                            continue
+                        if not has_equity_cue and _product_consumer_cue.search(low):
+                            continue
                     return {"kind": "stock", "symbol": ticker, "label": f"{label} ({ticker})"}
 
     if not has_market_cue:
@@ -612,9 +644,17 @@ def detect_market_query(query: str) -> dict | None:
     if dollar_ticker:
         sym = dollar_ticker.group(1)
         return {"kind": "crypto_or_stock", "symbol": sym, "label": sym}
+    if not has_equity_cue and _product_consumer_cue.search(low):
+        return None
+    _ignore_upper = {
+        "USD", "EUR", "INR", "GBP", "JPY", "THE", "FOR", "AND", "ARE", "NOT", "NOW", "NEW", "TOP", "ALL",
+        "HOW", "WHAT", "PRICE", "COST", "TODAY", "MARKET", "STOCK", "CRYPTO", "COIN", "TOKEN", "ETF", "API", "AI",
+        "RTX", "GTX", "GPU", "CPU", "RAM", "SSD", "HDD", "USB", "OLED", "LCD", "LED", "HDMI", "TV", "PC", "PS",
+        "PRO", "MAX", "AIR", "MINI", "PLUS", "ULTRA", "ISO", "CVE", "WH", "WF", "XM", "HDR", "FPS",
+    }
     upper_candidates = [
-        tok for tok in re.findall(r"\b([A-Z]{2,6})\b", q)
-        if tok not in {"USD", "EUR", "INR", "GBP", "JPY", "THE", "FOR", "AND", "ARE", "NOT", "NOW", "NEW", "TOP", "ALL", "HOW", "WHAT", "PRICE", "COST", "TODAY", "MARKET", "STOCK", "CRYPTO", "COIN", "TOKEN", "ETF", "API", "AI"}
+        tok for tok in re.findall(r"(?<![A-Za-z0-9-])([A-Z]{2,6})(?![A-Za-z0-9-])", q)
+        if tok not in _ignore_upper
     ]
     if upper_candidates:
         sym = upper_candidates[0]
@@ -879,11 +919,46 @@ def is_safe_public_url(url: str, *, allow_pdf: bool = False) -> bool:
 def _photo_url(url):
     try:
         parts = urlsplit(url)
-        if (parts.scheme != "https" or parts.port not in (None, 443) or len(url) > 1400
+        scheme = parts.scheme.lower()
+        if scheme == "http" and parts.port is None:
+            scheme = "https"
+            parts = parts._replace(scheme="https")
+        if (scheme != "https" or parts.port not in (None, 443) or len(url) > 2000
                 or not is_safe_public_url("https://" + parts.netloc)
-                or re.search(r"[\s\\]|(?:[?&](?:key|token|sig|signature|auth|expires|x-amz-\w+)=)", url, re.I)
-                or re.search(r"(?:^|[/_.-])(?:logo|avatar|icon|sprite|pixel|tracking|placeholder|banner)(?:[/_.-]|$)",
+                or re.search(r"[\s\\]", url)
+                or re.search(r"(?:^|&)(?:(?:access_|api_)?token|(?:api_)?key|sig(?:nature)?|auth|expires|x-amz-\w+)=",
+                             parts.query, re.I)
+                or re.search(r"\.(?:svg|ico|gif|avif|bmp|tiff?|mp4|webm|mov|pdf|css|js|woff2?)(?:$)",
                              parts.path, re.I)):
+            return ""
+        segments = [seg.lower() for seg in parts.path.split("/") if seg]
+        asset_dirs = {
+            "logo", "logos", "avatar", "avatars", "icon", "icons",
+            "favicon", "favicons", "sprite", "sprites", "tracking",
+            "placeholder", "placeholders", "spacer",
+        }
+        if any(seg in asset_dirs for seg in segments[:-1]):
+            return ""
+        stem = segments[-1].rsplit(".", 1)[0] if segments else ""
+        if stem and (
+            re.fullmatch(r"(?:logos?|avatars?|icons?|favicons?|sprites?|tracking|placeholders?|spacer|blank|1x1|pixel)", stem)
+            or re.fullmatch(
+                r"(?:site|company|brand|header|footer|nav|app|user|author|profile|default)[-_.]?"
+                r"(?:logos?|avatars?|icons?|favicons?|placeholders?)",
+                stem,
+            )
+            or re.fullmatch(
+                r"(?:logos?|avatars?|icons?|favicons?|sprites?|placeholders?|spacer|blank|1x1)[-_.]?"
+                r"(?:\d+|sm|xs|mini|small|tiny|dark|light|white|black|default)",
+                stem,
+            )
+        ):
+            return ""
+        if re.search(
+            r"(?:^|[/_.-])(?:tracking[-_]?pixel|1x1)(?:[/_.-]|$)"
+            r"|(?:^|[/_.-])(?:ad|ads|advert|cookie|promo|newsletter|subscribe|sidebar)[-_]banner(?:[/_.-]|$)",
+            parts.path, re.I,
+        ):
             return ""
         return parts._replace(fragment="").geturl()
     except ValueError:
@@ -891,18 +966,33 @@ def _photo_url(url):
 
 
 def _responsive_image(attrs):
-    srcset = attrs.get("data-srcset") or attrs.get("data-lazy-srcset") or attrs.get("srcset") or ""
+    srcset = next((attrs.get(k) for k in ("data-srcset", "data-lazy-srcset", "data-original-srcset",
+                                          "imagesrcset", "srcset")
+                   if (attrs.get(k) or "").strip()), "")
     sizes = []
     # CDNs use commas inside transformation URLs. Split at candidate boundaries.
     for entry in re.split(r",\s+|(?<=\d[wx]),", srcset[:8000], maxsplit=23):
         fields = entry.split()
         if not fields or fields[0].lower().startswith("data:"):
             continue
-        size = re.fullmatch(r"(\d{1,5}(?:\.\d{1,2})?)(w|x)", fields[-1])
+        if re.search(r"\.(?:avif|svg|ico|gif)(?:[?#]|$)", fields[0], re.I):
+            continue
+        size = re.fullmatch(r"(\d{1,5}(?:\.\d{1,2})?)(w|x)", fields[-1]) if len(fields) > 1 else None
         width = float(size[1]) * (640 if size[2] == "x" else 1) if size else 800
         if width >= 120:
-            sizes.append((abs(width - 1024), fields[0]))
-    return min(sizes)[1] if sizes else ""
+            sizes.append((abs(width - 1024), -width, fields[0]))
+    return min(sizes)[2] if sizes else ""
+
+
+_GENERIC_IMAGE_CAPTIONS = frozenset({
+    "picture", "featured image", "article image", "image", "photo", "thumbnail",
+    "cover", "hero", "hero image", "lead image", "banner", "untitled", "download",
+    "img", "figure", "illustration",
+})
+_REJECT_IMAGE_CAPTIONS = frozenset({
+    "ad", "ads", "advertisement", "sponsored", "logo", "site logo", "icon",
+    "pixel", "avatar", "placeholder", "loading", "close", "share", "menu",
+})
 
 
 def _article_figure(base, src, caption, title):
@@ -912,16 +1002,18 @@ def _article_figure(base, src, caption, title):
         return None
     if not url:
         return None
+    title = _clean_ws(title)
     caption = _clean_ws(caption)
-    if caption.lower() in {"ad", "ads", "logo", "icon", "pixel", "avatar"}:
+    low = caption.lower()
+    if low in _REJECT_IMAGE_CAPTIONS or re.match(r"^(?:advertisement|sponsored(?:\s+content)?|click here)\b", low):
         return None
-    if len(caption) < 6 or caption.lower() in {"picture", "featured image", "article image"}:
-        if len(title) < 6:
+    if (len(caption) < 6 or low in _GENERIC_IMAGE_CAPTIONS
+            or re.search(r"(?i)https?://|www\.|@", caption)):
+        if len(title) < 2:
             return None
         caption = "From " + title[:210]
-    if (len(caption) > 350 or re.search(
-            r"(?i)https?://|www\.|@|(?:^|\s)(?:advertisement|sponsored|click here|logo|avatar)\b", caption)):
-        return None
+    elif len(caption) > 350:
+        caption = caption[:347].rsplit(" ", 1)[0].rstrip(",;:") + "..."
     return Figure(url, caption)
 
 
@@ -1027,9 +1119,24 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         "images": [],
     }
 
+    id_images: dict[str, tuple[str, str]] = {}
+    image_refs: list[str] = []
+
+    def _add_ld_image(value):
+        src, caption = value, ""
+        if isinstance(value, dict):
+            ref = value.get("@id")
+            src = value.get("contentUrl") or value.get("url")
+            caption = value.get("caption") or value.get("description") or ""
+            if not src and isinstance(ref, str):
+                image_refs.append(ref)
+                return
+        if isinstance(src, str) and len(info["images"]) < 8:
+            info["images"].append((src, caption if isinstance(caption, str) else ""))
+
     def visit(node):
         if isinstance(node, list):
-            for item in node[:20]:
+            for item in node[:40]:
                 visit(item)
             return
         if not isinstance(node, dict):
@@ -1040,15 +1147,20 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
         kind = node.get("@type")
         kinds = kind if isinstance(kind, list) else ([kind] if kind else [])
         kinds_lower = {str(k).lower() for k in kinds}
-        if any(k.endswith(("article", "posting", "webpage", "product", "recipe")) for k in kinds_lower):
-            values = node.get("primaryImageOfPage") or node.get("image")
-            for value in (values if isinstance(values, list) else [values])[:6]:
-                src, caption = value, ""
-                if isinstance(value, dict):
-                    src = value.get("contentUrl") or value.get("url")
-                    caption = value.get("caption") or value.get("description") or ""
-                if isinstance(src, str) and isinstance(caption, str) and len(info["images"]) < 8:
-                    info["images"].append((src, caption))
+        if any(k.endswith("imageobject") for k in kinds_lower) and isinstance(node.get("@id"), str):
+            src = node.get("contentUrl") or node.get("url")
+            caption = node.get("caption") or node.get("description") or ""
+            if isinstance(src, str):
+                id_images[node["@id"]] = (src, caption if isinstance(caption, str) else "")
+        if any(k.endswith(("article", "posting", "webpage", "collectionpage", "itempage",
+                           "product", "recipe", "videoobject", "event", "review", "dataset",
+                           "howto", "softwareapplication", "imagegallery")) for k in kinds_lower):
+            for field in ("primaryImageOfPage", "image", "thumbnailUrl"):
+                raw_val = node.get(field)
+                if not raw_val:
+                    continue
+                for value in (raw_val if isinstance(raw_val, list) else [raw_val])[:6]:
+                    _add_ld_image(value)
 
         if not info["title"] and isinstance(node.get("headline"), str):
             info["title"] = _clean_ws(node["headline"])[:240]
@@ -1154,6 +1266,12 @@ def _extract_json_ld(raw_blocks: list[str]) -> dict:
 
     for block in raw_blocks[:12]:
         _parse_ld_block(block)
+    for ref in image_refs:
+        if len(info["images"]) >= 8:
+            break
+        resolved = id_images.get(ref)
+        if resolved and resolved not in info["images"]:
+            info["images"].append(resolved)
     return info
 
 
@@ -1301,6 +1419,7 @@ class _StructuredHTMLParser(HTMLParser):
         self._state_script_buf: list[str] = []
         self._skip_depth = 0
         self._skip_stack: list[str] = []
+        self._skip_hard: list[bool] = []
         self._in_main_depth = 0
         self._seen_main = False
         self._heading_level = 0
@@ -1318,23 +1437,42 @@ class _StructuredHTMLParser(HTMLParser):
         self._current_link_buf: list[str] = []
         self._all_sections: list[tuple[bool, PageSection]] = []
         self._photos = []
+        self._meta_images: dict[str, list[list[str]]] = {}
         self._figure = None
+        self._caption_parts = []
         self._picture = None
         self._caption = False
+        self._preload_image = ""
 
     def figures(self, url, title, structured):
         images = {}
-        candidates = [(src, caption) for main, src, caption in self._photos
-                      if (main or not self._seen_main) and caption]
+        candidates = [(src, caption) for bucket, src, caption in self._photos
+                      if bucket == "main" and caption]
+        candidates.extend((src, caption) for bucket, src, caption in self._photos
+                          if bucket == "header_fig" and caption)
         candidates.extend(structured)
         for key in ("og:image:secure_url", "og:image", "og:image:url", "twitter:image",
                     "twitter:image:src", "image", "image_src"):
             alt_key = key.split(":")[0] + ":image:alt"
-            candidates.append((self.meta.get(key, ""), self.meta.get(alt_key, "")))
+            for src, alt in self._meta_images.get(key, ()):
+                candidates.append((src, alt or self.meta.get(alt_key, "")))
+        candidates.extend((src, caption) for bucket, src, caption in self._photos
+                          if bucket == "header_img" and caption)
+        if not self._seen_main:
+            candidates.extend((src, caption) for bucket, src, caption in self._photos
+                              if bucket == "other" and caption)
         # A lead photo inside the article can lack both alt text and a caption.
         # Label it by its source, never by a guessed description of the scene.
-        lead = next((src for main, src, caption in self._photos if main and not caption), "")
+        lead = ""
+        allowed_buckets = ("main", "header_fig", "header_img") if self._seen_main else ("main", "header_fig", "header_img", "other")
+        for target_bucket in allowed_buckets:
+            lead = next((src for bucket, src, caption in self._photos
+                         if bucket == target_bucket and not caption), "")
+            if lead:
+                break
         candidates.append((lead, ""))
+        if self._preload_image:
+            candidates.append((self._preload_image, ""))
         for src, caption in candidates:
             photo = _article_figure(url, src, caption, title)
             if photo:
@@ -1342,6 +1480,30 @@ class _StructuredHTMLParser(HTMLParser):
             if len(images) == 8:
                 break
         return tuple(images.values())
+
+    def _is_soft_header(self, tag: str, attrs_dict: dict[str, str]) -> bool:
+        if self.relaxed or tag != "header" or self._in_main_depth > 0:
+            return False
+        if attrs_dict.get("aria-hidden") == "true" or "hidden" in attrs_dict:
+            return False
+        role = (attrs_dict.get("role") or "").lower()
+        if role in {"navigation", "contentinfo", "complementary", "dialog", "search"}:
+            return False
+        marker = f"{attrs_dict.get('class', '')} {attrs_dict.get('id', '')}".strip()
+        if marker and _BOILERPLATE_CLASS_ID.search(marker):
+            if not re.search(r"\b(?:with|has|no|is)[-_](?:sidebar|banner|cookie|modal|nav|newsletter)\b", marker, re.I) and not re.search(r"\b(?:layout|page|main|content|article|post)[-_](?:wrapper|container|grid|body|shell|holder)\b", marker, re.I):
+                return False
+        return True
+
+    def _flush_figure(self):
+        if self._figure is None:
+            return
+        caption = _clean_ws("".join(self._caption_parts))
+        for bucket, src, alt in self._figure:
+            self._photos.append((bucket, src, caption or alt))
+        self._figure = None
+        self._caption_parts = []
+        self._caption = False
 
     def _is_boilerplate_attr(self, tag: str, attrs_dict: dict[str, str]) -> bool:
         if attrs_dict.get("aria-hidden") == "true" or "hidden" in attrs_dict:
@@ -1429,9 +1591,20 @@ class _StructuredHTMLParser(HTMLParser):
                 or attrs_dict.get("itemprop")
                 or ""
             ).lower()
-            val = attrs_dict.get("content") or ""
-            if key and val and key not in self.meta:
-                self.meta[key] = _clean_ws(val)[:600]
+            val = _clean_ws(attrs_dict.get("content") or "")[:600]
+            if key and val:
+                if key not in self.meta:
+                    self.meta[key] = val
+                if key in {"og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src", "image"}:
+                    items = self._meta_images.setdefault(key, [])
+                    if len(items) < 6:
+                        items.append([val, ""])
+                elif key in {"og:image:alt", "twitter:image:alt"}:
+                    prefix = key.split(":")[0]
+                    for img_key in (f"{prefix}:image:secure_url", f"{prefix}:image", f"{prefix}:image:url", f"{prefix}:image:src"):
+                        items = self._meta_images.get(img_key)
+                        if items and not items[-1][1]:
+                            items[-1][1] = val
             return
 
         if tag == "link":
@@ -1439,8 +1612,16 @@ class _StructuredHTMLParser(HTMLParser):
             href = (attrs_dict.get("href") or "").strip()
             if "canonical" in rel and href and not self.canonical_url:
                 self.canonical_url = href
-            if "image_src" in rel or attrs_dict.get("itemprop") == "image":
+            if ("image_src" in rel or attrs_dict.get("itemprop") == "image") and href:
                 self.meta.setdefault("image_src", href)
+                items = self._meta_images.setdefault("image_src", [])
+                if len(items) < 6:
+                    items.append([href, ""])
+            if ("preload" in rel and (attrs_dict.get("as") or "").lower() == "image"
+                    and not self._preload_image):
+                stype = (attrs_dict.get("type") or "").partition(";")[0].strip().lower()
+                if stype in {"", "image/jpeg", "image/jpg", "image/png", "image/webp"}:
+                    self._preload_image = _responsive_image(attrs_dict) or href
             return
 
         if tag == "script":
@@ -1460,22 +1641,27 @@ class _StructuredHTMLParser(HTMLParser):
                 return
             self._skip_depth += 1
             self._skip_stack.append(tag)
+            self._skip_hard.append(True)
             return
 
         if tag == "title" and not self.title:
             self._in_title = True
             return
 
+        in_soft_header = self._skip_depth > 0 and bool(self._skip_hard) and not self._skip_hard[-1]
         if self._skip_depth > 0:
+            hard = (self._skip_hard[-1] if self._skip_hard else True) or self._is_boilerplate_attr(tag, attrs_dict)
             if tag not in _VOID_TAGS:
                 self._skip_depth += 1
                 self._skip_stack.append(tag)
-            return
-
-        if self._is_boilerplate_attr(tag, attrs_dict):
+                self._skip_hard.append(hard)
+            if not in_soft_header or hard or tag not in {"picture", "source", "figure", "figcaption", "img"}:
+                return
+        elif self._is_boilerplate_attr(tag, attrs_dict):
             if tag not in _VOID_TAGS:
                 self._skip_depth += 1
                 self._skip_stack.append(tag)
+                self._skip_hard.append(not self._is_soft_header(tag, attrs_dict))
             return
 
         if tag in {"article", "main"} or attrs_dict.get("role", "").lower() == "main":
@@ -1484,26 +1670,55 @@ class _StructuredHTMLParser(HTMLParser):
 
         if tag == "picture":
             self._picture = ""
-        elif tag == "source" and self._picture == "" and attrs_dict.get("type") != "image/avif":
-            self._picture = _responsive_image(attrs_dict)
+        elif tag == "source" and self._picture == "":
+            stype = (attrs_dict.get("type") or "").partition(";")[0].strip().lower()
+            if stype in {"", "image/webp", "image/jpeg", "image/jpg", "image/png"}:
+                self._picture = _responsive_image(attrs_dict)
         elif tag == "figure":
+            self._flush_figure()
             self._figure = []
             self._caption_parts = []
+            self._caption = False
         elif tag == "figcaption" and self._figure is not None:
             self._caption = True
         elif tag == "img" and len(self._photos) < 40:
-            src = (_responsive_image(attrs_dict) or self._picture
-                   or attrs_dict.get("data-src") or attrs_dict.get("data-original")
-                   or attrs_dict.get("data-lazy-src") or attrs_dict.get("src") or "")
-            if not src or src.startswith("data:") or any(
-                    re.fullmatch(r"\d{1,2}", attrs_dict.get(dim, "")) for dim in ("width", "height")):
+            img_marker = f"{attrs_dict.get('class', '')} {attrs_dict.get('id', '')}"
+            if re.search(r"\b(?:placeholder|lqip|blur(?:red)?|lazy[-_]?placeholder)\b", img_marker, re.I):
+                return
+            raw_candidates = (
+                _responsive_image(attrs_dict),
+                self._picture or "",
+                attrs_dict.get("data-src", ""),
+                attrs_dict.get("data-original", ""),
+                attrs_dict.get("data-lazy-src", ""),
+                attrs_dict.get("data-hi-res-src", ""),
+                attrs_dict.get("data-full-url", ""),
+                attrs_dict.get("data-full-src", ""),
+                attrs_dict.get("data-large_image", ""),
+                attrs_dict.get("data-echo", ""),
+                attrs_dict.get("data-url", ""),
+                attrs_dict.get("data-image-src", ""),
+                attrs_dict.get("data-actualsrc", ""),
+                attrs_dict.get("src", ""),
+            )
+            src = next((c.strip() for c in raw_candidates
+                        if c and c.strip() and not c.strip().lower().startswith("data:")), "")
+            if not src or any(
+                    re.fullmatch(r"\d{1,2}(?:px)?", attrs_dict.get(dim, "").strip(), re.I)
+                    for dim in ("width", "height")):
                 return
             alt = attrs_dict.get("alt") or attrs_dict.get("title") or ""
-            image = (self._in_main_depth > 0, src, alt)
+            if self._in_main_depth > 0:
+                bucket = "main"
+            elif in_soft_header:
+                bucket = "header_fig" if self._figure is not None else "header_img"
+            else:
+                bucket = "other"
+            image = (bucket, src, alt)
             if self._figure is not None:
                 if len(self._figure) < 8:
                     self._figure.append(image)
-            elif self._in_main_depth:
+            else:
                 self._photos.append(image)
             return
 
@@ -1605,16 +1820,33 @@ class _StructuredHTMLParser(HTMLParser):
         if self._skip_depth > 0:
             if not self._skip_stack:
                 self._skip_depth = 0
+                self._skip_hard.clear()
                 return
             if tag == self._skip_stack[-1]:
+                was_soft = bool(self._skip_hard) and not self._skip_hard[-1]
                 self._skip_stack.pop()
+                if self._skip_hard:
+                    self._skip_hard.pop()
                 self._skip_depth = len(self._skip_stack)
+                if was_soft:
+                    if tag == "picture":
+                        self._picture = None
+                    elif tag == "figcaption":
+                        self._caption = False
+                    elif tag == "figure":
+                        self._flush_figure()
                 return
             # Unwind up to 3 unclosed child tags inside a skipped block.
             for back in range(1, min(4, len(self._skip_stack)) + 1):
                 if self._skip_stack[-back] == tag:
+                    unwound = self._skip_stack[-back:]
                     del self._skip_stack[-back:]
+                    del self._skip_hard[-back:]
                     self._skip_depth = len(self._skip_stack)
+                    if "figcaption" in unwound:
+                        self._caption = False
+                    if "figure" in unwound:
+                        self._flush_figure()
                     return
             # Ignore stray unmatched closing tags instead of corrupting skip depth.
             return
@@ -1624,11 +1856,7 @@ class _StructuredHTMLParser(HTMLParser):
         if tag == "figcaption":
             self._caption = False
         if tag == "figure" and self._figure is not None:
-            caption = "".join(self._caption_parts).strip() if len(self._figure) == 1 else ""
-            for main, src, alt in self._figure:
-                self._photos.append((main, src, caption or alt))
-            self._figure = None
-            self._caption = False
+            self._flush_figure()
 
         if tag == "a" and self._current_link_href:
             anchor = _clean_ws("".join(self._current_link_buf))[:140]
@@ -1705,6 +1933,8 @@ class _StructuredHTMLParser(HTMLParser):
         if not self.subscriber_gate and "script" not in self._skip_stack and _SUBSCRIBER_GATE.search(data):
             self.subscriber_gate = True
         if self._skip_depth > 0:
+            if self._caption and self._figure is not None and self._skip_hard and not self._skip_hard[-1]:
+                self._caption_parts.append(data)
             return
         if self._caption and self._figure is not None:
             self._caption_parts.append(data)
@@ -2008,7 +2238,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
     sample = raw_text[:4000]
     # Fast-path JSON/XML/Markdown before HTML parsing.
 
-    if "json" in ctype or raw_text.lstrip().startswith("{"):
+    if "json" in ctype or raw_text.lstrip().startswith(("{", "[")):
         try:
             data = json.loads(raw_text)
         except (ValueError, RecursionError):
@@ -2021,14 +2251,16 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 if isinstance(body, list):
                     body = "\n".join(_clean_ws(str(p)) for p in body[:40] if p)
                 elif not isinstance(body, str) or not body.strip():
-                    body = json.dumps(data, ensure_ascii=False, indent=2)[:4000]
+                    body = json.dumps(data, ensure_ascii=False, indent=2)
                 pub = _parse_date(
                     data.get("published_at") or data.get("datePublished") or data.get("date")
                 )
             else:
                 title, desc, pub = "", "", None
-                body = json.dumps(data[:20], ensure_ascii=False, indent=2)[:4000]
+                body = json.dumps(data[:40], ensure_ascii=False, indent=2)
             text, truncated = _document_text((f"{desc}\n{body}" if desc else str(body)).strip())
+            if isinstance(data, list) and len(data) > 40:
+                truncated = True
             sections = (PageSection(title, text),) if text else ()
             wc = len(re.findall(r"\S+", text))
             return CrawledPage(
@@ -2045,8 +2277,10 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                 quality_score=min(3.0, wc / 120.0),
             )
 
-    if ("xml" in ctype or "rss" in ctype or "atom" in ctype
-            or raw_text.lstrip().startswith(("<?xml", "<rss", "<feed"))):
+    if ("xhtml" not in ctype and "html" not in ctype
+            and ("xml" in ctype or "rss" in ctype or "atom" in ctype
+                 or raw_text.lstrip().startswith(("<?xml", "<rss", "<feed")))
+            and not re.search(r"<\s*html\b", sample, re.I)):
         try:
             root = ET.fromstring(raw_text)
         except ET.ParseError:
@@ -2101,7 +2335,8 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
                     return CrawledPage(url=url, text=text, word_count=len(text.split()),
                                        sections=(PageSection("", text),), source_adapter="xml")
 
-    if ("markdown" in ctype or url.lower().endswith((".md", ".rst"))) and not re.search(r"<\s*html\b", sample, re.I):
+    url_path = urlsplit(url).path.lower()
+    if ("markdown" in ctype or url_path.endswith((".md", ".rst"))) and not re.search(r"<\s*html\b", sample, re.I):
         text, truncated = _document_text(re.sub(r"\n{3,}", "\n\n", raw_text.strip()))
         sections = []
         cur_heading = ""
@@ -2134,9 +2369,25 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
             facts=_extract_facts_from_text(text),
             word_count=wc,
             quality_score=min(3.0, wc / 150.0),
+            source_adapter="markdown",
         )
 
-    if "html" not in ctype and not re.search(r"<\s*(?:html|head|body|article|div|p)\b", sample, re.I):
+    looks_html = bool(
+        re.search(
+            r"^\s*(?:<!doctype\s+html|<\s*(?:html|head|body|main|article|section|header|footer|div|table|ul|ol|figure|script)\b)",
+            sample,
+            re.I,
+        )
+        or (
+            "text/plain" not in ctype
+            and re.search(
+                r"<\s*(?:html|head|body|main|article|section|header|footer|div|p|h[1-6]|table|ul|ol|figure|script)\b",
+                sample,
+                re.I,
+            )
+        )
+    )
+    if "html" not in ctype and "xhtml" not in ctype and not looks_html:
         text, truncated = _document_text(re.sub(r"\n{3,}", "\n\n", raw_text.strip()))
         wc = len(text.split())
         return CrawledPage(
@@ -2147,6 +2398,7 @@ def extract_page_content(raw_text: str, url: str, content_type: str = "text/html
             facts=_extract_facts_from_text(text),
             word_count=wc,
             quality_score=min(2.5, wc / 180.0),
+            source_adapter="text",
         )
 
     page = _build_html_page(raw_text, url, relaxed=False)
@@ -2790,8 +3042,8 @@ class WebCrawler:
         else:
             timeout = min(4.5, self.timeout_seconds)
 
-        # 1. Wikipedia (any language edition)
-        wiki_match = re.fullmatch(r"([a-z]{2,3})\.wikipedia\.org", host)
+        # 1. Wikipedia (any language edition, mobile, and Simple English)
+        wiki_match = re.fullmatch(r"([a-z]{2,3}|simple)(?:\.m)?\.wikipedia\.org", host)
         if wiki_match and path.startswith("/wiki/"):
             lang = wiki_match.group(1)
             page_title = re.sub(r"_", " ", path[len("/wiki/"):].split("#", 1)[0])
@@ -2804,10 +3056,12 @@ class WebCrawler:
                     {
                         "action": "query",
                         "titles": decoded_title,
-                        "prop": "extracts|info|links",
+                        "prop": "extracts|info|links|pageimages",
                         "explaintext": "1",
                         "exchars": "5500",
                         "inprop": "url",
+                        "piprop": "thumbnail",
+                        "pithumbsize": "1200",
                         "pllimit": "20",
                         "plnamespace": "0",
                         "redirects": "1",
@@ -2823,6 +3077,8 @@ class WebCrawler:
                         extract = (page_obj.get("extract") or "").strip()
                         title = _clean_ws(str(page_obj.get("title") or decoded_title))
                         fullurl = str(page_obj.get("fullurl") or url)
+                        thumb = (page_obj.get("thumbnail") or {}).get("source") if isinstance(page_obj.get("thumbnail"), dict) else ""
+                        wiki_fig = _article_figure(fullurl, thumb, title, title) if isinstance(thumb, str) and thumb else None
                         links = tuple(
                             (f"https://{lang}.wikipedia.org/wiki/{quote(str(lk.get('title')).replace(' ', '_'), safe='()_-')}",
                              _clean_ws(str(lk.get("title"))))
@@ -2845,6 +3101,7 @@ class WebCrawler:
                                 links=links,
                                 canonical_url=fullurl,
                                 source_adapter="wikipedia_api",
+                                figures=(wiki_fig,) if wiki_fig else (),
                             )
 
         # 2. GitHub blob -> raw.githubusercontent.com
@@ -2918,15 +3175,21 @@ class WebCrawler:
                             source_adapter="github_api",
                         )
 
-        # 3. StackExchange Q&A sites
+        # 3. StackExchange Q&A sites (all network subdomains)
         se_sites = {
             "stackoverflow.com": "stackoverflow",
             "serverfault.com": "serverfault",
             "superuser.com": "superuser",
             "askubuntu.com": "askubuntu",
-            "unix.stackexchange.com": "unix",
+            "stackapps.com": "stackapps",
+            "mathoverflow.net": "mathoverflow",
         }
-        se_site = se_sites.get(host.removeprefix("www."))
+        bare_host = host.removeprefix("www.")
+        se_site = se_sites.get(bare_host)
+        if not se_site:
+            se_sub = re.fullmatch(r"([a-z0-9-]+)\.stackexchange\.com", bare_host)
+            if se_sub and se_sub.group(1) not in {"meta", "chat", "area51"}:
+                se_site = se_sub.group(1)
         if se_site:
             q_match = re.search(r"/questions/(\d+)", path)
             if q_match:
@@ -3081,32 +3344,56 @@ class WebCrawler:
 
     async def read_photo(self, url, limit=3_000_000):
         """Read only a selected public article photo. Recheck every redirect."""
+        supported_types = {"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/x-png", "image/webp"}
+        sniff_types = {"", "application/octet-stream", "binary/octet-stream"}
+
+        def has_image_magic(buf):
+            return (buf.startswith(b"\xff\xd8\xff")
+                    or buf.startswith(b"\x89PNG\r\n\x1a\n")
+                    or (len(buf) >= 12 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP"))
+
         async def fetch(current):
             async with self._semaphore:
-                for _ in range(3):
-                    if not _photo_url(current) or not await self.permitted(current, 2):
+                visited = set()
+                for _ in range(5):
+                    safe_url = _photo_url(current)
+                    if not safe_url or safe_url in visited or not await self.permitted(safe_url, 2.5):
                         return None
-                    async with self._host_semaphore(urlsplit(current).hostname):
+                    visited.add(safe_url)
+                    async with self._host_semaphore(urlsplit(safe_url).hostname):
                         async with self.http_client.stream(
-                            "GET", current, timeout=3, follow_redirects=False,
-                            headers={"Accept": "image/jpeg,image/png,image/webp", "Accept-Encoding": "identity"},
+                            "GET", safe_url, timeout=httpx.Timeout(4.5, connect=2.5), follow_redirects=False,
+                            headers={
+                                "User-Agent": _USER_AGENT,
+                                "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.5",
+                                "Accept-Encoding": "identity",
+                            },
                         ) as response:
                             if response.is_redirect and response.headers.get("location"):
-                                current = urljoin(current, response.headers["location"])
+                                current = urljoin(safe_url, response.headers["location"])
                                 continue
                             kind = response.headers.get("content-type", "").partition(";")[0].lower().strip()
-                            if (response.status_code != 200 or kind not in {"image/jpeg", "image/png", "image/webp"}
-                                    or response.headers.get("content-encoding", "identity") != "identity"
-                                    or int(response.headers.get("content-length", 0)) > limit):
+                            encoding = response.headers.get("content-encoding", "identity").lower().strip()
+                            raw_len = response.headers.get("content-length", "").strip()
+                            if (response.status_code != 200
+                                    or kind not in supported_types | sniff_types
+                                    or encoding not in {"", "identity", "gzip", "deflate", "br"}
+                                    or (raw_len.isdigit() and int(raw_len) > limit)):
                                 return None
                             data = bytearray()
                             async for part in response.aiter_bytes(32768):
                                 if len(data) + len(part) > limit:
                                     return None
                                 data.extend(part)
+                            if not data:
+                                return None
+                            if kind in sniff_types and not has_image_magic(bytes(data[:16])):
+                                return None
                             return bytes(data)
+                return None
+
         try:
-            return await asyncio.wait_for(fetch(url), 4)
+            return await asyncio.wait_for(fetch(url), 6.0)
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError, OSError):
             return None
 
@@ -3278,7 +3565,7 @@ class WebCrawler:
                                 if page.source_adapter == "preview":
                                     return page
                                 if (page.word_count < 40 and not page.tables and not page.faqs
-                                        and not (page.text and page.source_adapter in {"json", "xml", "jsonld"})):
+                                        and not (page.text and page.source_adapter in {"json", "xml", "jsonld", "markdown", "text"})):
                                     best_thin = page
                                     state["status"] = "extraction_failed"
                                     break
@@ -3359,7 +3646,7 @@ class WebCrawler:
         unique_urls = []
         seen = set()
         for url in urls:
-            if not url or not is_safe_public_url(url):
+            if not url or not is_safe_public_url(url, allow_pdf=True):
                 continue
             canon = canonicalize_url(url)
             if canon in seen:
@@ -3372,7 +3659,7 @@ class WebCrawler:
             return {}
         target_ready = min(max(1, min_ready), len(unique_urls))
         task_to_url = {
-            asyncio.create_task(self.read_page(u, deadline, cache=cache)): u
+            asyncio.create_task(self.read_page(u, deadline, allow_pdf=True, cache=cache)): u
             for u in unique_urls
         }
         pending = set(task_to_url)
@@ -3413,7 +3700,7 @@ class WebCrawler:
                             failures[url] = "restricted"
                         continue
                     if isinstance(res, CrawledPage) and (res.word_count >= 15 or res.tables or res.faqs
-                            or (res.text and res.source_adapter in {"json", "xml", "jsonld"})):
+                            or (res.text and res.source_adapter in {"json", "xml", "jsonld", "markdown", "text", "pdf"})):
                         pages[url] = res
                 if on_progress:
                     await on_progress(len(unique_urls) - len(pending), len(unique_urls), len(pages))
@@ -3652,11 +3939,13 @@ async def fetch_wikipedia_fallback(
             "generator": "search",
             "gsrsearch": query,
             "gsrlimit": limit,
-            "prop": "extracts|info",
+            "prop": "extracts|info|pageimages",
             "exintro": "1",
             "explaintext": "1",
             "exchars": "1800",
             "inprop": "url",
+            "piprop": "thumbnail",
+            "pithumbsize": "1200",
             "format": "json",
             "utf8": "1",
         },
@@ -3670,6 +3959,8 @@ async def fetch_wikipedia_fallback(
         title = _clean_ws(str(page.get("title") or ""))
         extract = _clean_ws(str(page.get("extract") or ""))
         url = str(page.get("fullurl") or "")
+        thumb = (page.get("thumbnail") or {}).get("source") if isinstance(page.get("thumbnail"), dict) else ""
+        wiki_fig = _article_figure(url, thumb, title, title) if isinstance(thumb, str) and thumb and url else None
         if title and extract and url:
             hits.append(FallbackHit(
                 title=title[:240],
@@ -3677,13 +3968,15 @@ async def fetch_wikipedia_fallback(
                 content=extract[:2000],
                 source="wikipedia",
                 published_at=_parse_date(page.get("touched")),
+                figures=(wiki_fig,) if wiki_fig else (),
             ))
     return hits
 
 
-def _feed_figures(item, title):
+def _feed_figures(item, title, base_url=""):
     """Use only images associated with this specific publisher feed entry."""
     media = "{http://search.yahoo.com/mrss/}"
+    content_ns = "{http://purl.org/rss/1.0/modules/content/}"
     images = {}
     for element in item.iter():
         if element.tag in {media + "content", media + "thumbnail"}:
@@ -3691,17 +3984,41 @@ def _feed_figures(item, title):
                 continue
         elif element.tag == "enclosure" or (element.tag == "{http://www.w3.org/2005/Atom}link"
                                              and element.get("rel") == "enclosure"):
-            if not element.get("type", "").startswith("image/"):
+            etype = element.get("type", "")
+            src_hint = element.get("url") or element.get("href", "")
+            if not (etype.startswith("image/") or (not etype and re.search(r"\.(?:jpe?g|png|webp)(?:[?#]|$)", src_hint, re.I))):
                 continue
         else:
             continue
         src = element.get("url") or element.get("href", "")
-        caption = element.findtext(media + "title", "") or element.get("alt", "")
-        photo = _article_figure("", src, _clean_ws(re.sub(r"<[^>]+>", " ", caption)), title)
+        caption = element.findtext(media + "title", "") or element.findtext(media + "description", "") or element.get("alt", "")
+        photo = _article_figure(base_url, src, _clean_ws(re.sub(r"<[^>]+>", " ", caption)), title)
         if photo:
             images.setdefault(photo.url, photo)
         if len(images) == 3:
             break
+    if not images:
+        for html_snippet in (
+            item.findtext(content_ns + "encoded", ""),
+            item.findtext("description", ""),
+            item.findtext("{http://www.w3.org/2005/Atom}content", ""),
+            item.findtext("{http://www.w3.org/2005/Atom}summary", ""),
+        ):
+            if not html_snippet or "<img" not in html_snippet.lower():
+                continue
+            for match in re.finditer(r"<img\b([^>]+)>", html_snippet, re.I):
+                attrs_raw = match.group(1)
+                src_m = re.search(r"\b(?:data-src|src)\s*=\s*['\"]([^'\"]+)['\"]", attrs_raw, re.I)
+                if not src_m or src_m.group(1).strip().lower().startswith("data:"):
+                    continue
+                alt_m = re.search(r"\balt\s*=\s*['\"]([^'\"]*)['\"]", attrs_raw, re.I)
+                photo = _article_figure(base_url, unescape(src_m.group(1)), unescape(alt_m.group(1)) if alt_m else "", title)
+                if photo:
+                    images.setdefault(photo.url, photo)
+                if len(images) == 2:
+                    break
+            if images:
+                break
     return tuple(images.values())
 
 
@@ -3737,7 +4054,7 @@ async def fetch_bbc_rss_fallback(
                 content=desc[:1200] or title,
                 source="bbc_rss",
                 published_at=pub,
-                figures=_feed_figures(item, title),
+                figures=_feed_figures(item, title, base_url=link or feed_url),
             ))
     if query and section in {"news", "world", "india", "asia", "technology", "business", "science", "sport", "football", "cricket"}:
         q_terms = set(_tokenize(query)) - {"news", "today", "latest", "tech", "technology", "india", "world", "sport", "sports"}
@@ -5001,7 +5318,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
-                        figures=_feed_figures(item, t),
+                        figures=_feed_figures(item, t, base_url=link or feed_url),
                     ))
         if items:
             for item in items[:10]:
@@ -5022,7 +5339,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
-                        figures=_feed_figures(item, t),
+                        figures=_feed_figures(item, t, base_url=link or feed_url),
                     ))
         elif not out:
             ns = {"atom": "http://www.w3.org/2005/Atom"}
@@ -5046,7 +5363,7 @@ async def fetch_publisher_rss_fallback(
                         source="publisher_rss",
                         published_at=pub,
                         author=name,
-                        figures=_feed_figures(entry, t),
+                        figures=_feed_figures(entry, t, base_url=link or feed_url),
                     ))
         return out
 
@@ -5227,7 +5544,12 @@ async def fetch_package_fallback(
         return []
     tokens = [
         t for t in re.findall(r"[A-Za-z0-9@._/-]{2,40}", query)
-        if t.lower() not in {"python", "pip", "pypi", "npm", "node", "nodejs", "js", "javascript", "package", "library", "module", "version", "latest", "install", "compare", "vs", "versus", "release", "update", "what", "is", "the", "of", "for"}
+        if t.lower() not in {
+            "python", "pip", "pypi", "npm", "node", "nodejs", "js", "javascript", "package", "library",
+            "module", "version", "latest", "install", "compare", "vs", "versus", "release", "update",
+            "what", "about", "tell", "me", "show", "get", "find", "check", "please", "docs",
+            "documentation", "info", "is", "the", "of", "for",
+        }
     ]
     if not tokens:
         return []
@@ -5235,10 +5557,12 @@ async def fetch_package_fallback(
     if not re.fullmatch(r"[@a-z0-9._/-]{2,40}", pkg):
         return []
     lower_q = query.lower()
+    explicit_pypi = bool(re.search(r"\b(?:python|pip|pypi|fastapi|litestar|django|flask|httpx|pydantic|pytest)\b", lower_q))
+    explicit_npm = bool(re.search(r"\b(?:npm|node|nodejs|javascript|typescript|js|react|vite|next\.?js)\b", lower_q))
     tasks = []
-    if any(w in lower_q for w in ("npm", "node", "javascript", "typescript", "js", "react", "vite", "next")):
+    if explicit_npm:
         tasks.append(("npm", f"https://registry.npmjs.org/{quote(pkg, safe='@')}/latest"))
-    if any(w in lower_q for w in ("python", "pip", "pypi", "fastapi", "litestar", "django", "flask", "httpx", "pydantic", "pytest")) or not tasks:
+    if explicit_pypi or not tasks:
         tasks.append(("pypi", f"https://pypi.org/pypi/{quote(pkg, safe='')}/json"))
 
     hits = []
@@ -5289,15 +5613,55 @@ async def fetch_package_fallback(
     return hits
 
 
+_SE_NETWORKS = (
+    ("security", r"\b(?:cve-\d{4}-\d+|exploit|vulnerability|xss|csrf|sql injection|cryptography|encryption|pentest|tls|oauth|jwt)\b"),
+    ("unix", r"\b(?:linux|bash|zsh|shell script|systemd|grep|awk|sed|chmod|cron|kernel|ssh|ubuntu|debian|arch linux)\b"),
+    ("dba", r"\b(?:postgres(?:ql)?|mysql|mariadb|sqlite|oracle db|query plan|sql index|database migration|deadlock)\b"),
+    ("serverfault", r"\b(?:nginx|apache|haproxy|dns|bgp|firewall|iptables|load balancer|reverse proxy|smtp|vpc|kubernetes)\b"),
+    ("electronics", r"\b(?:mosfet|resistor|capacitor|pcb|arduino|esp32|microcontroller|op-amp|voltage|ohm|circuit)\b"),
+    ("physics", r"\b(?:quantum|relativity|thermodynamics|photon|electromagnetic|gravity|momentum|entropy|plasma|physics)\b"),
+    ("chemistry", r"\b(?:molecule|reaction|molarity|stoichiometry|catalyst|acid|alkaline|organic chemistry|isotope|chemistry)\b"),
+    ("biology", r"\b(?:cell|dna|rna|protein|enzyme|evolution|species|mitosis|genetics|neuroscience|biology)\b"),
+    ("math", r"\b(?:theorem|integral|derivative|eigenvalue|topology|probability|matrix|prime number|differential equation)\b"),
+    ("economics", r"\b(?:inflation|gdp|monetary policy|fiscal|interest rate|elasticity|central bank|macroeconomics|tariff)\b"),
+    ("money", r"\b(?:mortgage|etf|roth ira|capital gains|dividend|credit score|tax bracket|personal finance|index fund)\b"),
+    ("law", r"\b(?:lawsuit|statute|copyright|trademark|gdpr|contract law|supreme court|liability|patent|tenant rights)\b"),
+    ("history", r"\b(?:century|empire|treaty|battle of|world war|ancient|medieval|dynasty|revolution|historical)\b"),
+    ("cooking", r"\b(?:recipe|bake|baking|sourdough|roast|simmer|marinade|ferment|spices|substitute for|cooking)\b"),
+    ("travel", r"\b(?:visa|passport|layover|customs|train pass|rail pass|airport transit|tourist|itinerary|travel)\b"),
+    ("gaming", r"\b(?:steam|ps5|xbox|nintendo|minecraft|elden ring|boss fight|patch notes|speedrun|fps|rpg|dlc)\b"),
+    ("movies", r"\b(?:movie|film|director|cinematography|box office|oscar|ending explained|screenplay)\b"),
+    ("anime", r"\b(?:anime|manga|light novel|ova|crunchyroll|shonen|seinen)\b"),
+    ("music", r"\b(?:chord|scale|tempo|key signature|guitar|piano|harmony|synth|bpm|music theory)\b"),
+    ("diy", r"\b(?:plumbing|drywall|wiring|woodworking|insulation|tile|grout|leak|breaker panel)\b"),
+    ("mechanics", r"\b(?:engine|transmission|brake pad|coolant|spark plug|torque|obd|car repair|alternator)\b"),
+    ("english", r"\b(?:etymology|grammar|idiom|punctuation|pronunciation|synonym|word origin)\b"),
+)
+
+
+def _stackexchange_site(query: str) -> str:
+    text = query or ""
+    # Explicit coding cues always stay on Stack Overflow.
+    if re.search(r"\b(?:python|javascript|typescript|rust|golang|java|c\+\+|c#|react|nextjs|django|fastapi|flask|node\.?js|pandas|numpy|traceback|exception|compile)\b", text, re.I):
+        return "stackoverflow"
+    for site, pattern in _SE_NETWORKS:
+        if re.search(pattern, text, re.I):
+            return site
+    return "stackoverflow"
+
+
 async def fetch_stackexchange_fallback(
     client: httpx.AsyncClient,
     query: str,
     deadline: float,
     limit: int = 4,
+    *,
+    site: str | None = None,
 ) -> list[FallbackHit]:
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0.4 or not query:
         return []
+    target_site = site or _stackexchange_site(query)
     data = await _safe_get_json(
         client,
         "https://api.stackexchange.com/2.3/search/advanced",
@@ -5305,7 +5669,7 @@ async def fetch_stackexchange_fallback(
             "order": "desc",
             "sort": "relevance",
             "q": query,
-            "site": "stackoverflow",
+            "site": target_site,
             "pagesize": limit,
             "filter": "default",
         },
@@ -5328,7 +5692,7 @@ async def fetch_stackexchange_fallback(
             {
                 "order": "desc",
                 "sort": "votes",
-                "site": "stackoverflow",
+                "site": target_site,
                 "pagesize": 4,
                 "filter": "withbody",
             },

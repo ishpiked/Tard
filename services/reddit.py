@@ -150,7 +150,15 @@ def _retry_after_seconds(headers) -> float | None:
     try:
         return max(0.0, float(val))
     except ValueError:
-        return None
+        from email.utils import parsedate_to_datetime
+        from datetime import datetime, timezone
+        try:
+            retry_at = parsedate_to_datetime(str(val))
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 class RedditClient:

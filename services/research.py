@@ -122,8 +122,23 @@ _SOCIAL_SKIP_HOSTS = frozenset({
     "reddit.com", "www.reddit.com", "old.reddit.com", "redd.it",
 })
 _TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.+#/-]{1,28}")
+_LINK_TOKEN_RE = re.compile(r"[^\W_][\w.+#/-]{0,28}", re.UNICODE)
 _PROPER_PHRASE_RE = re.compile(r"\b([A-Z][A-Za-z0-9+#.-]+(?:\s+[A-Z0-9][A-Za-z0-9+#.-]+){0,2})\b")
 _VERSION_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\s+\d+(?:\.\d+){1,2}|\bv?\d+\.\d+(?:\.\d+)?)\b")
+_AUTHORITATIVE_LINK_HOSTS = (
+    ".gov", ".edu", ".int", ".ac.uk", ".gov.uk", ".gov.in", ".ac.in", ".nic.in",
+    ".gouv.fr", ".gob.es", ".gov.au", ".edu.au", ".govt.nz",
+    "docs.python.org", "developer.mozilla.org", "arxiv.org", "github.com",
+    "wikipedia.org", "pubmed.ncbi.nlm.nih.gov", "who.int", "cdc.gov", "nih.gov",
+    "pypi.org", "npmjs.com", "crates.io", "pkg.go.dev",
+    "nature.com", "science.org", "ieee.org", "acm.org",
+)
+_HIGH_SIGNAL_LINK_SEGS = (
+    "/docs/", "/documentation/", "/release", "/spec", "/wiki/", "/abs/", "/pdf/",
+    "/blog/", "/article/", "/news/", "/benchmark", "/guide", "/paper", "/reference",
+    "/manual", "/entry", "/post/", "/report", "/study", "/statute", "/recipe",
+    "/tutorial", "/issues/", "/discussions/", "/forum", "/thread",
+)
 
 
 @dataclass(frozen=True)
@@ -259,10 +274,30 @@ def plan_related_queries(request) -> tuple[str, ...]:
             f"{core} financial results figures",
             f"{core} market reaction outlook",
         ])
-    elif re.search(r"\b(?:movie|film|series|season|episode|box office|anime|game|ps5|xbox|nintendo|steam|album)\b", query, re.I):
+    elif re.search(r"\b(?:movie|film|series|season|episode|box office|anime|manga|game|ps5|xbox|nintendo|steam|album)\b", query, re.I):
         candidates.extend([
             f"{core} release date reviews",
             f"{core} critical reception details",
+        ])
+    elif re.search(r"\b(?:recipes?|baking|sourdough|ingredients?|cooking)\b", query, re.I):
+        candidates.extend([
+            f"{core} ingredients steps temperature",
+            f"{core} tips substitutions",
+        ])
+    elif re.search(r"\b(?:diy|how to fix|repair|woodworking|soldering|plumbing|wiring|troubleshoot)\b", query, re.I):
+        candidates.extend([
+            f"{core} step by step tools",
+            f"{core} common mistakes safety",
+        ])
+    elif re.search(r"\b(?:travel|itinerary|tourism|flights?|hotels?|visa|opening hours|attractions?)\b", query, re.I):
+        candidates.extend([
+            f"{core} opening hours tickets tips",
+            f"{core} best time transport",
+        ])
+    elif re.search(r"\b(?:history|historical|biography|timeline|dynasty|empire|ancient)\b", query, re.I):
+        candidates.extend([
+            f"{core} timeline key events",
+            f"{core} significance context",
         ])
     else:
         candidates.extend([
@@ -414,25 +449,25 @@ def plan_research_angles(
             if include_rasp:
                 add("compare_direct", f"{left} vs {right}", "rasp")
             add("side_a", left, "wiki")
+            add("side_b", right, "wiki")
             add("community_compare", f"{left} {right}", "hn", recent=wants_recent)
             if include_reddit:
                 add("reddit_compare", f"{left} vs {right}", "reddit")
-            if info:
-                for idx, variant in enumerate(info.variants):
-                    add(f"source_{idx}", variant, "rasp" if include_rasp else "mwmbl")
-            add("side_b", right, "wiki")
             # Search both sides separately even if direct comparisons are scarce.
             for idx, side in enumerate(pair):
                 add(f"indexed_side_{idx}", side, "mwmbl")
+            if info and info.domain == "technical":
+                add("compare_qa", f"{left} {right}", "stackexchange")
+                add("compare_gh", f"{left} {right}", "github")
+                add("compare_pkg_a", left, "package")
+                add("compare_pkg_b", right, "package")
             add("bing_compare", f"{left} vs {right}", "bing_news")
+            if info:
+                for idx, variant in enumerate(info.variants):
+                    add(f"source_{idx}", variant, "rasp" if include_rasp else "mwmbl")
             add("ddg_compare", f"{left} vs {right}", "ddg")
             if include_rasp and related_queries:
                 add("compare_depth", related_queries[0], "rasp")
-            if info and info.domain == "technical":
-                add("compare_qa", f"{left} {right}", "stackexchange")
-                add("compare_pkg_a", left, "package")
-                add("compare_pkg_b", right, "package")
-                add("compare_gh", f"{left} {right}", "github")
             if len(related_queries) >= 2:
                 add("compare_news_depth", related_queries[1], "yahoo_news", recent=wants_recent)
             add("compare_gnews", f"{left} vs {right}", "gnews", recent=wants_recent, section=section)
@@ -513,6 +548,8 @@ def plan_research_angles(
         if include_rasp:
             add("web_core", core, "rasp")
         add("gnews_feed", feed_q, "gnews", recent=True, section=section)
+        if info and info.domain in {"health", "academic"}:
+            add("news_scholarly", search_q, "openalex")
         add("bing_feed", search_q, "bing_news", recent=True)
         add("yahoo_feed", search_q, "yahoo_news", recent=True)
         if include_rasp and requires_multiple and related_queries:
@@ -522,8 +559,6 @@ def plan_research_angles(
             add("live_discussion", entity if entity else "technology", "hn", recent=False)
         elif entity:
             add("entity_context", entity, "wiki")
-        if info and info.domain in {"health", "academic"}:
-            add("news_scholarly", search_q, "openalex")
         add("news_ddg", search_q, "ddg")
         add("news_mwmbl", search_q, "mwmbl")
         if section in {"business", "science", "technology"}:
@@ -535,6 +570,9 @@ def plan_research_angles(
         if include_rasp:
             add("web_core", tech_q, "rasp")
         add("qa_solutions", tech_q, "stackexchange")
+        if re.search(r"\b(?:physics|quantum|math|theorem|astronomy|cosmology|neuroscience|robotics|machine learning|llm|transformer)\b", query, re.I):
+            add("tech_preprint", tech_q, "arxiv")
+            add("tech_scholarly", tech_q, "openalex")
         if _WEB_TECH_HINT.search(query):
             add("mdn_docs", tech_q, "mdn")
         add("github_repos", tech_q, "github")
@@ -555,21 +593,25 @@ def plan_research_angles(
         if include_rasp:
             add("web_core", core, "rasp")
         add("background", topic, "wiki")
-        add("community_discussion", core, "hn", recent=wants_recent)
-        if include_reddit:
-            add("reddit_discussion", topic, "reddit")
-        add("bing_web", core, "bing_news", recent=wants_recent)
-        add("ddg_instant", core, "ddg")
-        add("yahoo_web", core, "yahoo_news", recent=wants_recent)
-        add("entity_facts", topic, "wikidata")
-        add("web_index", core, "mwmbl")
-        if domain in {"health", "academic"}:
+        if re.search(r"\b(?:physics|quantum|math|theorem|astronomy|cosmology|neuroscience|robotics|machine learning|llm|transformer)\b", query, re.I):
+            add("preprint_check", core, "arxiv")
+            add("scholarly_check", core, "openalex")
+        elif domain in {"health", "academic"} or re.search(r"\b(?:economics|psychology|nutrition|climate|environment|disease|medicine|biology|chemistry)\b", query, re.I):
             add("scholarly_health", core, "openalex")
         if domain in {"business", "legal", "government", "entertainment"}:
             pub_sec = "business" if domain == "business" else section
             add("publisher_domain", topic, "publisher_rss", recent=wants_recent, section=pub_sec)
         if wants_recent or requires_multiple or domain in {"health", "legal", "business", "entertainment", "product", "community"}:
             add("recent_coverage", topic, "gnews", recent=True, section=section)
+        add("expert_qa", core, "stackexchange")
+        add("community_discussion", core, "hn", recent=wants_recent)
+        if include_reddit:
+            add("reddit_discussion", topic, "reddit")
+        add("bing_web", core, "bing_news", recent=wants_recent)
+        add("web_index", core, "mwmbl")
+        add("ddg_instant", core, "ddg")
+        add("yahoo_web", core, "yahoo_news", recent=wants_recent)
+        add("entity_facts", topic, "wikidata")
         if related_queries:
             add("related_bing", related_queries[0], "bing_news", recent=wants_recent)
         if (wants_community or domain == "product") and include_rasp:
@@ -831,7 +873,7 @@ def plan_linked_angles(
     if related and topic:
         # 1. Linked query on Rasp (only when Rasp was healthy in Wave 1!), or direct-URL Bing/Yahoo News.
         for idx, term in enumerate(related[:2], 1):
-            linked_q = f"{topic} {term}"
+            linked_q = term if topic.lower() in term.lower() else f"{topic} {term}"
             if include_rasp:
                 add(ResearchAngle(f"linked_web_{idx}", linked_q, "rasp"))
             elif categories == "news" or intent in {"news", "sports", "market"}:
@@ -842,12 +884,13 @@ def plan_linked_angles(
                 add(ResearchAngle(f"linked_bing_{idx}", linked_q, "bing_news" if idx == 1 else "wiki"))
         # 2. Cross-source linked verification on a complementary open API.
         if len(related) >= 1 and include_rasp:
+            first_linked = related[0] if topic.lower() in related[0].lower() else f"{topic} {related[0]}"
             if intent == "technical":
-                add(ResearchAngle("linked_qa", f"{topic} {related[0]}", "stackexchange"))
+                add(ResearchAngle("linked_qa", first_linked, "stackexchange"))
             elif categories == "news" or intent == "news":
-                add(ResearchAngle("linked_news", f"{topic} {related[0]}", "gnews", recent=True, section=detect_news_section(query)))
+                add(ResearchAngle("linked_news", first_linked, "gnews", recent=True, section=detect_news_section(query)))
             elif re.search(r"\b(?:arxiv|preprints?|papers?|studies)\b", query, re.I):
-                add(ResearchAngle("linked_papers", f"{topic} {related[0]}", "openalex"))
+                add(ResearchAngle("linked_papers", first_linked, "openalex"))
             else:
                 add(ResearchAngle("linked_background", related[0], "wiki"))
 
@@ -871,28 +914,28 @@ def recovery_angles(request, seen, *, searxng=False):
             ResearchAngle(f"recovery_{i}", q, kind, recent=True, section=section)
             for i, (kind, q) in enumerate(pairs) if (kind, q.lower()) not in seen
         )[:4]
-    if (not info or request.urls or not subject or request.intent in {"market", "weather", "url", "research_followup"}
+    if (request.urls or not subject or request.intent in {"market", "weather", "url", "research_followup"}
             or re.search(r"@|https?://|www\.|[\r\n]", subject, re.I)):
         return ()
-    queries = list(info.variants)
-    if info.relation == "valuation":
+    queries = list(info.variants) if info else []
+    if info and info.relation == "valuation":
         surname = info.player.split()[-1]
         queries = [f"{surname} market value", f"{surname} valor mercado millones", *queries]
     if not queries:
-        suffix = "documentation" if info.domain == "technical" else "details"
+        suffix = "documentation" if (info and info.domain == "technical") else "details"
         queries.append(f"{subject} {suffix}")
     pairs = []
     if searxng:
         pairs.append(("searxng", queries[0]))
-    if info.domain == "academic":
+    if info and info.domain in {"academic", "health"}:
         pairs.extend(("openalex", query) for query in queries[:2])
-    if request.intent == "comparison" and len(info.entities) == 2:
+    if request.intent == "comparison" and info and len(info.entities) == 2:
         for side in info.entities:
             if side.casefold() in subject.casefold() and re.fullmatch(r"[\w .'+-]{2,100}", side):
                 pairs.append(("mwmbl", side))
-    if info.current or not info.plan:
+    if (info and info.current) or not (info and info.plan):
         pairs.append(("bing_news", queries[0]))
-    if info.plan:
+    if info and info.plan:
         # Longer searches sometimes return no pages. A compact lead still
         # has to pass the original subject and property checks after reading.
         if info.domain == "technical":
@@ -905,17 +948,19 @@ def recovery_angles(request, seen, *, searxng=False):
         pairs.append(("bing_news", queries[0]))
         if searxng:
             pairs.append(("searxng", request.query))
-    elif info.relation == "obituaries":
+    elif info and info.relation == "obituaries":
         pairs.extend(("yahoo_news", query) for query in queries[1:])
         pairs.extend(("mwmbl", query) for query in queries)
         pairs.append(("wiki", queries[-1]))
     else:
         pairs.append(("mwmbl", subject))
-        if info.current:
+        pairs.append(("ddg", subject))
+        pairs.append(("stackexchange", subject))
+        pairs.append(("wiki", subject))
+        if not info or info.current:
             pairs.append(("yahoo_news", queries[0]))
         pairs.extend(("bing_news", query) for query in queries[1:2])
         pairs.extend(("mwmbl", query) for query in queries[:2])
-        pairs.append(("wiki", subject))
     used = set(seen)
     angles = []
     for kind, query in pairs:
@@ -924,6 +969,13 @@ def recovery_angles(request, seen, *, searxng=False):
             angles.append(ResearchAngle(f"recovery_{len(angles)}", query, kind))
             used.add(key)
     return tuple(angles[:6])
+
+
+def _is_authoritative_host(host: str) -> bool:
+    return any(
+        host.endswith(entry) if entry.startswith(".") else (host == entry or host.endswith("." + entry))
+        for entry in _AUTHORITATIVE_LINK_HOSTS
+    )
 
 
 def select_linked_pages(
@@ -939,29 +991,33 @@ def select_linked_pages(
     """Select highest-signal hop-2 linked URLs extracted from Wave 1 crawled pages."""
     if not crawled_pages or limit <= 0:
         return []
-    q_terms = {
-        t.lower()
-        for t in _TOKEN_RE.findall(f"{query} {entity}")
-        if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
-    }
-    rel_terms = {
-        t.lower()
-        for term in related_terms
-        for t in _TOKEN_RE.findall(term)
-        if t.lower() not in _LINK_STOP_WORDS and len(t) >= 2
-    }
+    def link_tokens(text: str) -> set[str]:
+        return {
+            t.lower()
+            for t in _LINK_TOKEN_RE.findall(text)
+            if t.lower() not in _LINK_STOP_WORDS and (len(t) >= 2 or not t.isascii())
+        }
+
+    q_terms = link_tokens(f"{query} {entity}")
+    rel_terms = {t for term in related_terms for t in link_tokens(term)}
     existing_canon = {canonicalize_url(u) for u in existing_urls}
-    property_terms = set(_TOKEN_RE.findall(aspect.lower())) - _LINK_STOP_WORDS
+    property_terms = link_tokens(aspect.lower())
     q_terms.update(property_terms)
 
     candidates: list[tuple[float, str, str]] = []
     seen_canon = set(existing_canon)
     for source_url, page in crawled_pages.items():
-        source_host = (urlsplit(source_url).hostname or "").lower()
+        try:
+            source_host = (urlsplit(source_url).hostname or "").lower()
+        except ValueError:
+            source_host = ""
         for link_url, anchor in getattr(page, "links", ())[:80]:
-            if not is_safe_public_url(link_url):
+            if not is_safe_public_url(link_url, allow_pdf=True):
                 continue
-            parsed = urlsplit(link_url)
+            try:
+                parsed = urlsplit(link_url)
+            except ValueError:
+                continue
             host = (parsed.hostname or "").lower()
             if not host or host in _SOCIAL_SKIP_HOSTS:
                 continue
@@ -973,10 +1029,7 @@ def select_linked_pages(
                 continue
 
             hay = f"{anchor} {re.sub('[-_/]+', ' ', path)}".lower()
-            hay_tokens = {
-                t for t in _TOKEN_RE.findall(hay)
-                if t not in _LINK_STOP_WORDS and len(t) >= 2
-            }
+            hay_tokens = link_tokens(hay)
             q_overlap = len(q_terms & hay_tokens)
             rel_overlap = len(rel_terms & hay_tokens)
             if q_overlap == 0 and rel_overlap == 0:
@@ -988,9 +1041,10 @@ def select_linked_pages(
                 score += 3 * len(property_terms & hay_tokens)
             if host != source_host:
                 score += 1.2  # Prefer independent cross-domain citations/primary sources.
-            if any(seg in path.lower() for seg in ("/docs/", "/documentation/", "/release", "/spec", "/wiki/", "/abs/", "/blog/", "/article/", "/news/", "/benchmark")):
+            path_low = path.lower()
+            if any(seg in path_low for seg in _HIGH_SIGNAL_LINK_SEGS):
                 score += 0.9
-            if host.endswith(("docs.python.org", "developer.mozilla.org", "arxiv.org", "github.com", "en.wikipedia.org")):
+            if _is_authoritative_host(host):
                 score += 0.8
             if score >= 1.8:
                 seen_canon.add(canon)

@@ -194,8 +194,23 @@ async def latest_matches(crawler, request, deadline):
 
 
 def same_match(a, b):
+    aliases = {
+        "athletic bilbao": "athletic",
+        "athletic club": "athletic",
+        "atletico madrid": "atletico",
+        "atletico de madrid": "atletico",
+        "real betis balompie": "real betis",
+        "man utd": "manchester united",
+        "man city": "manchester city",
+        "psg": "paris saint germain",
+        "inter milan": "inter",
+        "internazionale": "inter",
+    }
+
     def club(value):
-        return re.sub(r"\b(?:fc|cf)\b", "", _norm(value)).strip()
+        cleaned = re.sub(r"\b(?:fc|cf|sc|ac|ud|cd|rcd|sd|afc)\b", "", _norm(value))
+        cleaned = " ".join(cleaned.replace("-", " ").split())
+        return aliases.get(cleaned, cleaned)
     try:
         day = datetime.strptime(a[1], "%d %B %Y")
         return (day.strftime("%a, %b %d").replace(" 0", " ") == b[1] and

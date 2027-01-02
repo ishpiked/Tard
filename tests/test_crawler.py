@@ -904,6 +904,48 @@ class ExtendedRichFormattingTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_matrix_auditor_crawler_and_market_regressions(self):
+        from services.crawler import detect_market_query
+        from services.scoring import same_match
+
+        for product in (
+            "Apple iPhone 16 price",
+            "Meta Quest 3 price",
+            "Tesla Model 3 price",
+            "NVIDIA RTX 5090 price",
+            "Netflix subscription price",
+            "price of silver ring",
+            "Sony WH-1000XM5 price",
+        ):
+            with self.subTest(product=product):
+                self.assertIsNone(detect_market_query(product))
+        self.assertEqual(detect_market_query("BTC to INR")["kind"], "crypto")
+        self.assertEqual(detect_market_query("NVIDIA stock price")["symbol"], "NVDA")
+
+        # text/plain prose containing HTML tags must stay plain text.
+        plain = extract_page_content("Use <p> and <div> tags for layout.", "https://example.org/note.txt", "text/plain")
+        self.assertEqual(plain.source_adapter, "text")
+        self.assertIn("<p>", plain.text)
+
+        # application/xhtml+xml starting with <?xml must parse as HTML, not raw XML.
+        xhtml = '<?xml version="1.0"?><html><head><title>X</title><style>.a{color:red}</style></head><body><main><p>Real XHTML article body with plenty of readable content.</p></main></body></html>'
+        xp = extract_page_content(xhtml, "https://example.org/page.xhtml", "application/xhtml+xml")
+        self.assertNotEqual(xp.source_adapter, "xml")
+        self.assertNotIn("color:red", xp.text)
+        self.assertIn("Real XHTML article body", xp.text)
+
+        # Large JSON array sets truncated=True.
+        big_arr = json.dumps([{"id": i, "text": "item"} for i in range(45)])
+        jp = extract_page_content(big_arr, "https://example.org/items.json", "application/json")
+        self.assertEqual(jp.source_adapter, "json")
+        self.assertTrue(jp.truncated)
+
+        # same_match handles club aliases beyond fc/cf.
+        self.assertTrue(same_match(
+            ("u", "12 December 2026", "Athletic Club", 2, "Barcelona", 1, "La Liga"),
+            ("u", "Sat, Dec 12", "Athletic Bilbao", 2, "Barcelona", 1, "La Liga"),
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

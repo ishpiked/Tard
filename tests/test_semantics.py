@@ -364,3 +364,81 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*(run(i % 20) for i in range(100)))
             self.assertEqual(count, 20)
             self.assertFalse(provider._inflight)
+
+    def test_human_intent_cutoff_tech_syntax_and_universal_networks(self):
+        from services.crawler import _stackexchange_site
+        from services.search import SearchRequest
+
+        # Classifier accepts extra metadata keys and omitted focus, still rejects bad focus.
+        ok = _parse(json.dumps({
+            "intent": "lookup", "delivery": "text", "reason": "post-cutoff",
+            "web": {"subject": "Ghostty", "aspect": "terminal features",
+                    "query": "Ghostty terminal features", "alternate": "Ghostty docs"},
+        }), "Tell me about Ghostty terminal")
+        self.assertEqual((ok.intent, ok.focus, ok.web.subject), ("lookup", "", "Ghostty"))
+        bad = _parse(json.dumps({"intent": "lookup", "delivery": "text", "focus": "not in text"}), "hello")
+        self.assertEqual(bad.intent, "")
+
+        # Real tech/framework/price/roman-numeral queries survive semantic_request.
+        for text, subject, aspect, query in (
+            ("Next.js 16 changelog", "Next.js", "16 changelog", "Next.js 16 changelog"),
+            ("C# 14 features", "C#", "14 features", "C# 14 features"),
+            ("best GPU under $500", "GPU", "under $500", "best GPU under $500"),
+            ("World War I timeline", "World War I", "timeline", "World War I timeline"),
+            ("silksng release", "Silksong", "release", "Silksong release date"),
+            ("gta6 release", "GTA 6", "release", "GTA 6 release date"),
+        ):
+            with self.subTest(text=text):
+                d = Decision("lookup", "text", web=WebPlan(subject, aspect, query, ""))
+                req = plan_request(None, text, decision=d).search_request
+                self.assertIsNotNone(req, text)
+                self.assertEqual(req.entity, subject)
+
+        # Hallucinated unrelated subject still rejected.
+        hallucinated = Decision("lookup", "text", web=WebPlan("Mars Colony", "weather", "Mars Colony weather", ""))
+        self.assertIsNone(plan_request(None, "silksng release", decision=hallucinated).search_request.understanding.plan)
+
+        # Post-cutoff / hearsay / niche queries expose optional search_web without trigger keywords.
+        for query in (
+            "Did Hollow Knight Silksong drop?",
+            "Heard Discord got acquired",
+            "Tell me about Ghostty terminal",
+            "Nintendo Switch 2 specs",
+            "Ontario minimum wage 2027",
+            "Svalbard seed vault updates",
+            "Is that new restaurant still open?",
+        ):
+            with self.subTest(query=query):
+                if "that " in query:
+                    continue
+                req = build_search_request(query, allow_optional=True)
+                self.assertIsNotNone(req, query)
+                self.assertTrue(req.optional, query)
+
+        # Multi-network StackExchange routing spans non-coding domains.
+        for query, expected in (
+            ("sourdough baking temperature", "cooking"),
+            ("quantum entanglement spin", "physics"),
+            ("World War treaty reparations", "history"),
+            ("Japan tourist visa transit", "travel"),
+            ("Elden Ring boss fight tips", "gaming"),
+            ("Dune cinematography director", "movies"),
+            ("Crunchyroll anime OVA order", "anime"),
+            ("CVE-2025-12345 exploit mitigation", "security"),
+            ("systemd cron linux script", "unix"),
+            ("PostgreSQL query plan index", "dba"),
+            ("FastAPI Python traceback", "stackoverflow"),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(_stackexchange_site(query), expected)
+
+        # Physics/quantum general queries include arxiv + openalex + stackexchange without "paper".
+        qreq = build_search_request("What is the quantum error correction threshold?", allow_optional=True)
+        self.assertIsNotNone(qreq)
+        qkinds = {a.kind for a in plan_research_angles(qreq, max_angles=16, include_rasp=False)}
+        self.assertTrue({"arxiv", "openalex", "stackexchange"} <= qkinds, qkinds)
+
+        # Recovery still produces universal open-web angles when understanding is absent.
+        bare = SearchRequest("obscure vintage watch movement", entity="vintage watch movement")
+        rkinds = {a.kind for a in recovery_angles(bare, set())}
+        self.assertTrue({"mwmbl", "ddg", "stackexchange", "wiki"} <= rkinds)

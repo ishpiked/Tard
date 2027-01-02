@@ -1287,6 +1287,74 @@ class SearchAndFormattingRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await http.aclose()
 
+    def test_tight_budget_preserves_specialist_angles_and_unicode_linked_pages(self):
+        from services.research import recovery_angles
+
+        cases = (
+            ("Compare FastAPI vs Litestar Python frameworks", 8, {"wiki", "stackexchange", "github"}),
+            ("latest FDA treatment guidelines for migraine", 6, {"openalex"}),
+            ("Tesla Q4 earnings report revenue", 7, {"publisher_rss"}),
+            ("What is the quantum error correction threshold?", 6, {"arxiv", "openalex"}),
+            ("Dune 3 movie release date reviews", 7, {"gnews"}),
+        )
+        for query, budget, expected in cases:
+            with self.subTest(query=query, budget=budget):
+                req = build_search_request(query, allow_optional=True)
+                self.assertIsNotNone(req)
+                angles = plan_research_angles(req, max_angles=budget, include_rasp=False)
+                kinds = {a.kind for a in angles}
+                self.assertTrue(expected <= kinds, f"{expected} not subset of {kinds} for {query}")
+
+        # Related query coverage across cooking, DIY, travel, and history.
+        for query, token in (
+            ("sourdough bread recipe baking", "ingredients"),
+            ("diy how to fix leaking faucet", "tools"),
+            ("Kyoto travel itinerary visa", "opening hours"),
+            ("Roman Empire history timeline", "key events"),
+        ):
+            with self.subTest(related_for=query):
+                req = SearchRequest(query, entity=query.split()[0])
+                rel = plan_related_queries(req)
+                self.assertTrue(any(token in q.lower() for q in rel), f"{token} missing from {rel}")
+
+        # plan_linked_angles does not duplicate topic when related term already contains it.
+        req = build_search_request("Python 3.15 features", allow_optional=True)
+        hits = [
+            FallbackHit("Python 3.15 JIT Compiler", "https://a.test/1", "Python 3.15 JIT Compiler speed.", "rasp"),
+            FallbackHit("Python 3.15 JIT Compiler benchmark", "https://b.test/2", "Python 3.15 JIT Compiler results.", "hn_algolia"),
+        ]
+        linked_angles, _ = plan_linked_angles(req, hits, include_rasp=True, max_angles=6)
+        self.assertTrue(all("python python" not in a.query.lower() for a in linked_angles))
+
+        # recovery_angles includes openalex for health queries.
+        health_req = build_search_request("what are migraine treatment guidelines?", allow_optional=True)
+        self.assertIsNotNone(health_req)
+        self.assertIn("openalex", {a.kind for a in recovery_angles(health_req, set())})
+
+        # select_linked_pages handles Unicode/non-English, PDFs, institutional hosts, and malformed URLs.
+        crawled = {
+            "https://example.org/overview": CrawledPage(
+                url="https://example.org/overview",
+                links=(
+                    ("https://bad.example:invalid/path", "Broken URL"),
+                    ("https://ja.wikipedia.org/wiki/東京タワー", "東京タワー ガイド"),
+                    ("https://www.who.int/publications/report.pdf", "WHO migraine treatment report"),
+                    ("https://www.gov.in/documents/policy-guide", "Policy guide India"),
+                ),
+            ),
+        }
+        uni_links = select_linked_pages(crawled, set(), "東京タワー 観光", "東京タワー", limit=2)
+        self.assertEqual(uni_links, ["https://ja.wikipedia.org/wiki/東京タワー"])
+        pdf_links = select_linked_pages(crawled, set(), "migraine treatment report", "migraine", limit=2)
+        self.assertIn("https://www.who.int/publications/report.pdf", pdf_links)
+
+        # Spoofed hosts like evil-github.com must not get the authoritative domain boost.
+        from services.research import _is_authoritative_host
+        self.assertTrue(_is_authoritative_host("github.com"))
+        self.assertTrue(_is_authoritative_host("raw.github.com"))
+        self.assertFalse(_is_authoritative_host("evil-github.com"))
+        self.assertFalse(_is_authoritative_host("fake-nature.com"))
+
 
 if __name__ == "__main__":
     unittest.main()

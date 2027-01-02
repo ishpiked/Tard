@@ -40,9 +40,21 @@ as fragments or replies. Use lookup for explicit research or current usage trend
 recall for messages, plans, disputes, jokes or decisions from this conversation. Never
 look these up publicly. For group recall focus may be a short exact topic to find locally.
 lookup whenever answering accurately would benefit from public evidence, in ANY field.
-Consider the fact needed to answer, not the presence of a search verb. A short fragment,
-a typo or a casual question can need verification. Distinguish a public question from
-a request to work on text, private chat or a hypothetical. Never search private details.
+No category limits: gaming, anime, cooking, travel, visas, local rules, medicine, law,
+finance, regional events, niche software, indie releases, history, science, obscure trivia
+are all eligible. Think like an honest human with a finite memory cutoff before today:
+1) Could this fall between your training cutoff and today, or after your cutoff (releases,
+versions, laws, rulings, awards, deaths, officeholders, rosters, schedules, prices, papers,
+outages, incidents, patches, CVEs), even with NO time words like "latest" or "today"?
+2) Could this have changed since training (who leads/owns/holds a title, whether something
+still exists/is open/is free/is supported/is alive, current pricing/limits/specs/rules)?
+3) Is this an obscure, niche, regional, or exact-detail fact you could easily guess wrong
+(model specs, benchmarks, records, credits, exact numbers/dates, niche libraries, bylaws)?
+4) Is the speaker checking hearsay or uncertainty ("heard X shut down", "thought Y died",
+"didn't they ban Z", "wait is X actually out", "pretty sure X costs...")?
+If yes to any of those, choose lookup (or research for comparisons/deep checks).
+Distinguish a public question from a request to work on text, private chat or a hypothetical.
+Never search private details.
 product for buying, retail pricing, stock or specifications of goods. Use lookup for
 financial assets. Use valuation for football player values. For product or valuation
 select the exact item or player's name as focus when present.
@@ -132,13 +144,14 @@ class Decision:
 
 
 def _parse(raw, text):
-    if not isinstance(raw, str) or len(raw) > 1800:
+    if not isinstance(raw, str) or len(raw) > 2200:
         return Decision()
     item = json.loads(raw)
-    if not isinstance(item, dict) or set(item) - {"web", "visual", "layout"} != {"intent", "delivery", "focus"}:
+    if not isinstance(item, dict) or not {"intent", "delivery"}.issubset(item):
         return Decision()
     intent, delivery = item["intent"], item["delivery"]
-    focus = "" if item["focus"] is None else item["focus"]
+    raw_focus = item.get("focus")
+    focus = "" if raw_focus is None else raw_focus
     if (not all(isinstance(v, str) for v in (intent, delivery, focus)) or intent not in _INTENTS
             or delivery not in {"text", "voice", "perform"} or focus not in text
             or (delivery == "perform" and intent != "chat")):
@@ -243,7 +256,7 @@ async def classify_json(clients, prompt, data):
     providers = [(name, model) for name, model in (("munito", MUNITO_TOOL_MODELS[0]), ("nvidia", NVIDIA_MODEL))
                  if isinstance(getattr(clients, name), openai.AsyncOpenAI)]
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 3.5
+    deadline = loop.time() + 5.0
     for index, (provider, model) in enumerate(providers):
         remaining = deadline - loop.time()
         if remaining < 0.15:

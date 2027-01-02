@@ -9,10 +9,27 @@ from urllib.parse import urlsplit
 from services.crawler import detect_market_query, detect_sports_league, detect_sports_team, wants_fixture
 
 
+_COUNTRY_SLDS = frozenset({
+    "co", "ac", "com", "net", "org", "gov", "edu",
+    "nic", "res", "mil", "gouv", "gob", "govt", "go", "or", "ne",
+    "sch", "nhs", "asn", "mod", "lg", "ad", "gv", "me",
+})
+
+
 def publisher(url):
     """Collapse sibling hosts, including common second level country domains."""
-    parts = (urlsplit(url).hostname or "").rstrip(".").lower().split(".")
-    if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in {"co", "ac", "com", "net", "org", "gov", "edu"}:
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    parts = host.split(".")
+    if len(parts) == 4 and all(part.isdigit() for part in parts):
+        return host
+    if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _COUNTRY_SLDS:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
 
@@ -58,22 +75,24 @@ _LEAGUES = {"esp.1": "La Liga", "eng.1": "Premier League", "ita.1": "Serie A",
             "ger.1": "Bundesliga", "fra.1": "Ligue 1", "usa.1": "MLS"}
 # Recognize the type of source a question needs. Unknown subjects use open web discovery.
 _SOURCE_TYPES = (
-    ("academic", r"peer.reviewed|meta.analysis|research papers?|scientific|clinical trials?|studies|arxiv|pubmed|preprints?"),
-    ("health", r"symptoms?|treatments?|medications?|vaccines?|dosage|side effects?|diagnosis|fda|who guidance|disease|syndrome"),
-    ("legal", r"lawsuits?|court rulings?|supreme court|statutes?|regulations?|gdpr|compliance|sec filings?|legislation|bill passed|acts?"),
-    ("technical", r"documentation|api|sdk|frameworks?|programming|release notes|changelog|cve-\d{4}-\d+|cve|software|library|package|compiler|database|docker|kubernetes|linux|git|sql|regex|traceback|exception|error|\w+ \d+\.\d+(?:\.\d+)?"),
-    ("product", r"specs?|specifications?|buy|retail|cheapest|in stock|prices? (?:of|for) .*\d\w*|buying guide|worth buying|under [$£€₹]\d+"),
-    ("entertainment", r"box office|trailer|episodes?|cast|anime|manga|film|movie|tv show|series|season|gameplay|video game|steam|ps5|xbox|nintendo|album"),
-    ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?|ipo|inflation|gdp|interest rate|fed|rbi|ecb|layoffs|funding|valuation"),
+    ("academic", r"peer.reviewed|meta.analysis|research papers?|scientific|clinical trials?|studies|arxiv|pubmed|preprints?|doi|scholarly|dissertations?|thesis|whitepapers?"),
+    ("health", r"symptoms?|treatments?|medications?|vaccines?|dosage|side effects?|diagnosis|fda|who guidance|disease|syndrome|medical guidelines?|surgery|antibiotics?|vitamins?"),
+    ("legal", r"lawsuits?|court rulings?|supreme court|statutes?|regulations?|gdpr|compliance|sec filings?|legislation|bill passed|legal act|act of (?:parliament|congress)"),
+    ("technical", r"documentation|api|sdk|frameworks?|programming|release notes|changelog|cve-\d{4}-\d+|cve|software|library|package|compiler|database|docker|kubernetes|linux|git|sql|regex|traceback|exception|error|\b(?!(?:magnitude|gdp|cpi|inflation|rate|price|cost|tax|interest|yield|margin|growth|drop|gain|rise|fall|percent|ratio|score|rating|grade|gpa|ph|bmi|dose|dosage|mg|ml|kg|km|mph|ghz|mhz|gb|tb|mb|earthquake|quake|deficit|surplus|unemployment|salary|wage|rent|fee|fine|penalty|weight|height|length|width|depth|radius|diameter|temperature|temp|voltage|current|frequency|latency|bandwidth|population|dividend|eps|roi|apr|apy|average|avg|mean|median|chapter|part|section|episode|season|act|scene|verse|figure|table|page|step|level|tier|rank|top|inch|inches|mm|cm|ft|sec|min|hour|day|year)\b)\w+ v?\d+\.\d+(?:\.\d+)?(?![\d.]*%)"),
+    ("product", r"specs?|specifications?|buy|retail|cheapest|in stock|prices? (?:of|for) .*\d\w*|[A-Za-z]*\d+[A-Za-z0-9-]*\s+prices?|buying guide|worth buying|under [$£€₹]\d+"),
+    ("entertainment", r"box office|trailer|episodes?|cast|anime|manga|ova|light novel|film|movie|tv show|(?<!taylor )(?<!fourier )(?<!power )(?<!laurent )(?<!maclaurin )(?<!harmonic )(?<!geometric )(?<!arithmetic )(?<!infinite )(?<!convergent )(?<!divergent )(?<!time )(?<!alternating )(?<!binomial )(?<!spectral )(?<!balmer )(?<!lyman )series(?! (?:circuit|resistor|capacitor|inductor|expansion|convergence|divergence|representation|solution))|(?<!hurricane )(?<!monsoon )(?<!flu )(?<!allergy )(?<!tax )(?<!holiday )(?<!festive )(?<!hunting )(?<!fishing )(?<!mating )(?<!breeding )(?<!cherry blossom )(?<!blossom )(?<!dry )(?<!wet )(?<!rainy )(?<!winter )(?<!summer )(?<!spring )(?<!fall )(?<!autumn )(?<!this )(?<!next )(?<!last )season|gameplay|video game|steam|ps5|xbox|nintendo|album|soundtrack|concert|tour dates?"),
+    ("cooking", r"recipe|recipes|baking|sourdough|ingredients?|cooking|bake|roast|simmer|ferment"),
+    ("diy", r"diy|how to fix|repair|woodworking|soldering|plumbing|wiring|troubleshoot|install"),
+    ("business", r"earnings|industry|acquisition|merger|quarterly report|revenue|annual reports?|ipo|inflation|gdp|interest rate|fed|rbi|ecb|layoffs|funding|valuation|dividend|bond yield|central bank|recession|tariffs?"),
     ("community", r"reviews?|reddit|forums?|community|public opinion|user experiences?"),
-    ("local", r"near|nearby|directions|flights?|hotels?|travel|opening hours|visa"),
-    ("historical", r"history|historical|biography|archives?"),
+    ("local", r"near|nearby|directions|flights?|hotels?|travel|itinerary|tourism|restaurants?|opening hours|visa|attractions?|things to do"),
+    ("historical", r"history|historical|biography|archives?|timeline|dynasty|empire|ancient"),
     ("government", r"legislation|government|election|parliament|treaty|diplomacy|policy"),
     ("education", r"university|curriculum|syllabus|admissions|scholarships?|course material"),
 )
 _CURRENT = re.compile(r"\b(?:current(?:ly)?|now|latest|recent\w*|new|today|this (?:week|year|season)|live|upcoming|right now|price)\b", re.I)
 _FEE = re.compile(r"\b(?:transfer (?:price|fee|value)|release clause|market (?:value|price)|transfermarkt valuation)\b", re.I)
-_OFFICE = re.compile(r"\b(prime minister|president|governor|chancellor|mayor) of (?:the )?([\w '’.-]{2,55})$", re.I)
+_OFFICE = re.compile(r"\b(prime minister|president|governor|chancellor|mayor) of (?:the )?([\w '’.-]{2,55}?)(?:\s+(?:right now|today|currently|now))?[?!. ]*$", re.I)
 _PERIOD = re.compile(r"\b(" + "|".join(month_name[1:]) + r")\s+((?:19|20)\d\d)\b", re.I)
 _DEATHS = re.compile(
     r"\b(celeb(?:s|rit(?:y|ies))?|famous (?:people|personalities)|public figures?|actors?|actress(?:es)?|"
@@ -256,8 +275,17 @@ def profile(query, entity, intent, multiple):
             else "explanation" if re.search(r"\b(?:explain|why|how does)\b", query, re.I) else "lookup")
     domain = intent if intent in {"sports", "weather", "market"} else source_type(query) or intent
     subjects = entities(query) if task == "comparison" and not re.search(r"\bcoverage\b", query, re.I) else ()
-    location = re.search(r"\b(?:near|in|around|to)\s+([\w .'-]{2,50})$", query, re.I) if domain in {"weather", "local", "product"} else None
-    place = entity if domain == "weather" else location[1] if location else ""
+    loc_matches = (
+        re.findall(
+            r"\b(?:near|in|around" + (r"|(?:flights?|travel|directions|trains?|bus(?:es)?)\s+to" if domain in {"weather", "local"} else "") + r")\s+([\w .'-]{2,50}?)(?=[?!.,;:\s]*$|\s+(?:for|on|with|under)\b)",
+            query, re.I,
+        )
+        if domain in {"weather", "local", "product"} else ()
+    )
+    loc_candidate = loc_matches[-1].strip() if loc_matches else ""
+    if re.fullmatch(r"\d+|stock|sale|general|mind|detail|fact|total|english|spanish|french", loc_candidate, re.I):
+        loc_candidate = ""
+    place = entity if domain == "weather" else loc_candidate
     answer = "table" if task == "comparison" or re.search(r"\b(?:table|standings|list|top \d+)\b", query, re.I) else "briefing" if multiple else "direct"
     topic = metric or ("schedule" if wants_fixture(query) else "standings" if league and re.search(
         r"\b(?:standings?|table|position)\b", query, re.I) else "results" if intent == "sports" and re.search(
@@ -278,7 +306,8 @@ def profile(query, entity, intent, multiple):
                     f"{subject} valor de mercado", f"{subject} Transfermarkt"]
     elif focus == "officeholder":
         domain, topic, current = "government", focus, True
-        role = _OFFICE.search(query)[1]
+        office_match = _OFFICE.search(query.strip(" .?!"))
+        role = office_match[1] if office_match else "leader"
         variants = [f"{role} of {subject}", f"{subject} current {role} official government", f"{subject} {role} sworn in"]
     elif focus == "obituaries":
         domain, topic = "biography", focus
@@ -300,13 +329,26 @@ def profile(query, entity, intent, multiple):
                           r"current|currently|last|what|are|is|player|stats?|so|far|total|make|get|record|la\s*liga|epl|ucl|\d+)\b|'s\b", " ", query, flags=re.I)
             name = re.sub(re.escape(league[0]), " ", name, flags=re.I)
             player = " ".join(name.strip(" ,./-?").split())[:75]
-        scope = f"{league[0]} {season}/{(season + 1) % 100:02d}"
+        scope = f"{league[0]} {season}" if league[2] == "usa.1" else f"{league[0]} {season}/{(season + 1) % 100:02d}"
         variants = [f"{scope} {player or 'player'} {metric} statistics",
                     f"{league[0]} official {metric} rankings {season}",
                     f"{scope} " + ("golden boot standings" if metric == "goals" else "assist leaders")]
     elif task == "comparison" and subjects:
-        detail = "specifications" if domain == "product" else "official documentation" if domain == "technical" else "performance"
-        variants = [f"{s} {detail}" for s in subjects] + [f"{' vs '.join(subjects)} independent benchmarks"]
+        detail = {
+            "product": "specifications",
+            "technical": "official documentation",
+            "health": "clinical evidence",
+            "legal": "key provisions",
+            "business": "financial results",
+            "academic": "research findings",
+            "entertainment": "reviews overview",
+            "local": "visitor guide",
+            "historical": "timeline overview",
+            "cooking": "recipe method",
+            "diy": "repair guide",
+        }.get(domain, "overview")
+        versus_tail = "independent benchmarks" if domain in {"product", "technical"} else "pros cons comparison"
+        variants = [f"{s} {detail}" for s in subjects] + [f"{' vs '.join(subjects)} {versus_tail}"]
     elif domain == "technical":
         variants = [f"{entity} official documentation", f"{entity} release notes" if current else f"{entity} examples"]
     elif domain == "academic":
@@ -317,10 +359,11 @@ def profile(query, entity, intent, multiple):
         variants = [f"{entity} official statute court ruling", f"{entity} legal analysis summary"]
     elif domain == "product":
         variants = [f"{entity} manufacturer specifications", f"{entity} retail price {place}".strip()]
-    elif domain in {"government", "business", "education", "entertainment", "historical", "local", "community"}:
+    elif domain in {"government", "business", "education", "entertainment", "historical", "local", "community", "cooking", "diy"}:
         source = {"government": "official publication", "business": "annual report",
                   "education": "official course catalog", "entertainment": "official announcement",
-                  "historical": "archive", "local": "official visitor information", "community": "discussion"}[domain]
+                  "historical": "archive", "local": "official visitor information", "community": "discussion",
+                  "cooking": "recipe instructions", "diy": "step by step guide"}[domain]
         variants = [f"{entity} {source}", f"{entity} independent coverage"]
     elif multiple:
         variants = [f"{entity} primary sources", f"{entity} independent analysis"]

@@ -18,22 +18,43 @@ INDEX_KINDS = frozenset({"homepage", "section", "listing", "docs_index"})
 ARTICLE_KINDS = frozenset({"article", "doc"})
 
 _SECTION_SEGMENTS = frozenset({
-    "news", "blog", "sport", "tech", "business", "world", "uk", "us", "asia",
-    "india", "science", "finance", "guide", "guides", "wiki", "category",
-    "topics", "events", "videos", "podcast", "about", "pricing", "features",
-    "releases", "changelog", "download",
+    "news", "blog", "sport", "sports", "tech", "technology", "business", "world",
+    "uk", "us", "asia", "india", "science", "finance", "economy", "markets",
+    "entertainment", "culture", "opinion", "health", "politics", "travel",
+    "lifestyle", "food", "gaming", "guide", "guides", "wiki", "category",
+    "categories", "topics", "topic", "tags", "tag", "events", "videos",
+    "podcast", "articles", "posts", "stories", "archive", "archives",
+    "author", "authors", "tutorials", "about", "pricing", "features",
+    "releases", "changelog", "download", "issues", "pulls", "discussions",
+    "forum", "forums",
 })
 _LISTING_SEGMENTS = frozenset({
     "search", "login", "privacy", "terms", "legal", "contact", "subscribe",
     "account", "settings", "menu", "home", "signin", "register",
 })
+_DOCS_SEGMENTS = frozenset({"docs", "documentation"})
+_DOCS_INDEX_LEAVES = frozenset({"index", "index.html", "index.htm", "readme", "overview"})
 _LISTING_QUERY_PARAMS = frozenset({"page", "sort", "category", "section", "q", "search"})
 _DATE_PATH_RE = re.compile(r"\d{4}/\d{1,2}/\d{1,2}")
+_PAGINATION_PATH_RE = re.compile(r"(?:^|/)page/\d+/?$", re.I)
+_ARXIV_LIST_RE = re.compile(r"^/list/[^/]+/(?:recent|new|current|pastweek|\d{4})/?$", re.I)
+_SOCIAL_HOSTS = frozenset({
+    "facebook.com", "www.facebook.com", "m.facebook.com",
+    "x.com", "twitter.com", "mobile.twitter.com",
+    "instagram.com", "www.instagram.com",
+    "tiktok.com", "www.tiktok.com",
+    "linkedin.com", "www.linkedin.com",
+    "pinterest.com",
+    "youtube.com", "www.youtube.com", "youtu.be",
+    "t.me", "telegram.me",
+    "reddit.com", "www.reddit.com", "old.reddit.com",
+})
 _GENERIC_ANCHORS = frozenset({
     "home", "menu", "login", "sign in", "sign up", "search", "subscribe",
     "contact", "privacy", "terms", "skip", "next", "previous", "here",
     "more", "read more", "view all", "see all", "share",
 })
+_UNICODE_TOKEN_RE = re.compile(r"[^\W\d_][\w'’\-]*", re.UNICODE)
 
 
 @dataclass
@@ -53,37 +74,37 @@ class DiscoveredArticle:
 def _tokens(text) -> set:
     return {
         token.lower()
-        for token in re.findall(r"[A-Za-z][A-Za-z0-9'’\-]*", str(text or ""))
-        if len(token) > 1
+        for token in _UNICODE_TOKEN_RE.findall(str(text or ""))
+        if len(token) > 1 or not token.isascii()
     }
 
 
 def classify_url(url: str) -> str:
     """Classify a URL shape without any site-specific knowledge."""
     try:
-        path = urlsplit(url).path
+        parsed = urlsplit(url)
+        path = parsed.path
+        query = parsed.query
     except ValueError:
         return "doc"
     if not path or not path.strip("/"):
         return "homepage"
     if _DATE_PATH_RE.search(path):
         return "article"
+    if _ARXIV_LIST_RE.search(path) or _PAGINATION_PATH_RE.search(path):
+        return "listing"
     segments = [s for s in path.lower().split("/") if s]
     if not segments:
         return "homepage"
-    if any(seg in {"docs", "documentation"} for seg in segments[:-1]) or segments[-1] in {"docs", "documentation"}:
-        return "docs_index"
     last = segments[-1]
-    if last in _SECTION_SEGMENTS:
-        return "section"
+    if last in _DOCS_SEGMENTS or (len(segments) >= 2 and segments[-2] in _DOCS_SEGMENTS and last in _DOCS_INDEX_LEAVES):
+        return "docs_index"
     if last in _LISTING_SEGMENTS:
         return "listing"
-    try:
-        query = urlsplit(url).query
-    except ValueError:
-        query = ""
-    if any(part.split("=")[0] in _LISTING_QUERY_PARAMS for part in query.split("&") if part):
+    if any(part.split("=")[0].lower() in _LISTING_QUERY_PARAMS for part in query.split("&") if part):
         return "listing"
+    if last in _SECTION_SEGMENTS:
+        return "section"
     if len(segments) >= 2:
         return "article"
     return "doc"
@@ -105,8 +126,14 @@ def classify_page(url: str, page=None) -> str:
 
 
 def _is_noise_anchor(anchor: str) -> bool:
-    return (not anchor or anchor.strip().lower() in _GENERIC_ANCHORS
-            or len(_tokens(anchor)) < 2)
+    stripped = (anchor or "").strip()
+    if not stripped or stripped.lower() in _GENERIC_ANCHORS:
+        return True
+    tokens = _tokens(stripped)
+    if len(tokens) >= 2:
+        return False
+    # Non-space scripts (e.g., CJK headlines) yield a single Unicode token.
+    return not (tokens and any(not ch.isascii() for ch in stripped) and len(stripped) >= 4)
 
 
 def _section_label(url: str) -> str:
@@ -130,6 +157,11 @@ def discover_articles_from_page(base_url: str, page, *, deeper=False) -> list[Di
     links = getattr(page, "links", ()) or ()
     seen: set[str] = set()
     out: list[DiscoveredArticle] = []
+    base_canon = canonicalize_url(base_url)
+    try:
+        base_host = (urlsplit(base_url).hostname or "").lower()
+    except ValueError:
+        base_host = ""
     for position, (link_url, anchor) in enumerate(links):
         if not link_url or not is_safe_public_url(link_url):
             continue
@@ -140,21 +172,17 @@ def discover_articles_from_page(base_url: str, page, *, deeper=False) -> list[Di
         except ValueError:
             continue
         host = (parsed.hostname or "").lower()
-        if not host or host in {
-            "facebook.com", "www.facebook.com", "x.com", "twitter.com",
-            "instagram.com", "tiktok.com", "linkedin.com", "youtube.com",
-            "youtu.be", "t.me", "telegram.me", "reddit.com", "www.reddit.com",
-        }:
+        if not host or host in _SOCIAL_HOSTS:
             continue
         if _SKIP_LINK_PATH.search(parsed.path or ""):
             continue
-        title = anchor.strip()
-        internal = deeper and host == urlsplit(base_url).hostname
-        pagination = internal and bool(re.fullmatch(r"next(?: page)?\s*[>›»]?|page \d+", title, re.I))
+        title = (anchor or "").strip()
+        internal = deeper and bool(base_host) and host == base_host
+        pagination = internal and bool(re.fullmatch(r"(?:next(?: page)?|older(?: posts)?|page \d+)\s*[>›»→]?", title, re.I))
         if not pagination and _is_noise_anchor(title):
             continue
         canon = canonicalize_url(link_url)
-        if not canon or canon in seen:
+        if not canon or canon == base_canon or canon in seen:
             continue
         kind = classify_url(link_url)
         if kind not in ARTICLE_KINDS and not (internal and (pagination or len(title.split()) >= 3)):
@@ -184,7 +212,12 @@ def rank_discovered_articles(candidates, request=None) -> list[DiscoveredArticle
 
     def score(article: DiscoveredArticle) -> float:
         haystack = f"{article.title} {article.description} {article.section} {article.url}"
-        relevance = len(_tokens(haystack) & query_terms)
+        hay_tokens = _tokens(haystack)
+        hay_low = haystack.lower()
+        relevance = sum(
+            1 for qt in query_terms
+            if qt in hay_tokens or (any(not ch.isascii() for ch in qt) and qt in hay_low)
+        )
         prominence = 1.0 if article.kind == "article" else 0.5
         # Earlier links are more likely to be the featured story.
         position_bonus = max(0, total - article.position) * 0.2

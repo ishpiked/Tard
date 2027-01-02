@@ -89,12 +89,12 @@ async def _load(crawler, candidate):
 async def _download(crawler, selected):
     photos = []
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 6
+    deadline = loop.time() + 8
     while selected and len(photos) < 2 and deadline > loop.time():
         batch = selected[:2 - len(photos)]
         selected = selected[len(batch):]
         # Leave time for a ranked backup even if a CDN stalls on the first batch.
-        timeout = min(3.0, deadline - loop.time()) if selected else deadline - loop.time()
+        timeout = min(4.5, deadline - loop.time()) if selected else deadline - loop.time()
         loaded = await asyncio.gather(*(asyncio.wait_for(_load(crawler, f), timeout)
                                         for _, f in batch), return_exceptions=True)
         for (source, _), item in zip(batch, loaded):
@@ -108,10 +108,17 @@ async def _download(crawler, selected):
     return photos
 
 
+def _canonical_refresh_key(url):
+    parts = urlsplit((url or "").strip())
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    path = parts.path.rstrip("/") or "/"
+    return (host, path, parts.query)
+
+
 async def _refresh(sources, crawler):
     """Reopen only readable pages used in the exact reply. Never search reply text."""
-    pages = [s for s in sources if s.can_refresh_photos][:3]
-    deadline = asyncio.get_running_loop().time() + 4
+    pages = [s for s in sources if s.can_refresh_photos][:4]
+    deadline = asyncio.get_running_loop().time() + 5.5
     reads = await asyncio.gather(*(crawler.read_page(s.url, deadline, cache=False) for s in pages),
                                  return_exceptions=True)
     refreshed = []
@@ -121,7 +128,7 @@ async def _refresh(sources, crawler):
         page, report = result
         if (not page or page.blocked or page.source_adapter == "preview"
                 or report.status not in {"full", "partial"} or not page.text.strip()
-                or page.url not in {source.url, source.url.rstrip("/") + "/"}):
+                or _canonical_refresh_key(page.url) != _canonical_refresh_key(source.url)):
             continue
         refreshed.append(replace(source, figures=page.figures))
     return refreshed
@@ -130,7 +137,7 @@ async def _refresh(sources, crawler):
 def _candidates(sources, exclude=()):
     candidates = {}
     # Take one photo per article before considering another from the same page.
-    for i in range(4):
+    for i in range(8):
         for source in sources:
             if i < len(source.figures):
                 figure = source.figures[i]

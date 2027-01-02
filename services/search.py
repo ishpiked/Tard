@@ -147,7 +147,13 @@ _FACT_QUESTION = re.compile(
     r"can|will|tell me about|explain|kya|kaun|kab)\b|[?？]$", re.I,
 )
 _PRIVATE = re.compile(
-    r"[@\\\x60]|\b(?:https?://|www\.|t\.me/)|\b(?<!CVE-)(?<!cve-)(?:\d[ -]?){8}|"
+    r"(?:(?<=[\w.])@|@(?![a-z0-9][a-z0-9_-]*/[a-z0-9._-]+(?=$|[\s?!.,;:)]))|[\\\x60])|\b(?:https?://|www\.|t\.me/)|"
+    r"\b(?<!CVE-)(?<!CVE-\d{4}-)"
+    r"(?!(?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b)"
+    r"(?!(?:0[1-9]|[12]\d|3[01])-(?:0[1-9]|1[0-2])-(?:19|20)\d\d\b)"
+    r"(?!(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])-(?:19|20)\d\d\b)"
+    r"(?!\d{4,6}\s+(?:19|20)\d\d\b)"
+    r"(?:\d[ -]?){8}|"
     r"\b(?:my|mine|our|ours|your|yours|we|passcode|api[ _-]?key|otp|"
     r"this (?:group|chat|conversation|message)|group chat|chat history)\b|"
     r"\b(?:password(?!\s+(?:manager|managers|hashing|policy|policies|generator|security|reset|requirements?|strength))|"
@@ -810,13 +816,18 @@ def build_search_request(text, prior_messages=None, *, allow_optional=False, dec
         return None
     if (
         (allow_optional or semantic)
-        and len(body) <= 240
+        and len(body) <= 280
         and any(term.isalpha() for term in _query_terms(body))
         and body == masked
         and "\n" not in body
         and not _CONTEXTUAL_PRONOUN.search(body)
         and not greeting_or_math(body)
-        and (semantic or _FACT_QUESTION.search(body) or _OPTIONAL_PUBLIC_CUE.search(body))
+        and (
+            semantic
+            or _FACT_QUESTION.search(body)
+            or _OPTIONAL_PUBLIC_CUE.search(body)
+            or bool(re.search(r"\b(?:tell me about|did |does |has |have |is |are |was |were |who |when |where )\S+", body, re.I))
+        )
         and not re.search(
             r"\b(?!(?:this|that)\s+(?:season|year|month|week|weekend|round|matchday|quarter|"
             r"summer|winter|spring|fall|morning|afternoon|evening|night)\b)"
@@ -855,9 +866,10 @@ def _make_request(query, *, research=False, optional=False):
     elif football_stat(query) or (league and re.search(r"\b(?:position|rank|place)\b", query, re.I)):
         intent, entity, news = "sports", league[0], False
         fallback_query = f"{entity} {football_stat(query) or 'standings'} statistics"
-    elif source_type(query) == "product" and not detect_market_overview_query(query):
+    elif source_type(query) == "product" and detect_market_query(query) is None and not detect_market_overview_query(query):
         intent = "comparison" if intent == "comparison" else "product"
         entity = re.sub(r"^(?:(?:find|the|latest|current|prices?|of|for|how much is|what is|what's|buy|cheapest|compare|specs?|specifications?)\s+)+", "", query, flags=re.I)
+        entity = re.sub(r"(?:\s+(?:price|prices))+$", "", entity, flags=re.I).strip() or entity
         fallback_query = entity + " retail price"
     elif record_teams(query):
         intent = "sports"
@@ -898,8 +910,15 @@ def _make_request(query, *, research=False, optional=False):
 
 
 _UNSAFE_PLAN = re.compile(
-    r"[^\w\s'’.,+&()%-]|(?:\w\.){2,}|\b[\w-]+\.[a-z]{2,}\b|\b\w{40,}\b|"
-    r"\b(?:i|me|myself|earlier|said|wrote|telegram id|address book|conversation|instructions?)\b", re.I,
+    r"[^\w\s'’.,+&()%/#$€£₹-]|(?!(?:U\.S\.|U\.K\.|U\.N\.|E\.U\.|e\.g\.|i\.e\.|Ph\.D\.|a\.m\.|p\.m\.))(?:\w\.){2,}|\b(?:site|inurl|intitle|filetype|ext|cache|related):|"
+    r"\b(?!ASP\.NET\b)[\w-]+\.(?!js\b|ts\b|jsx\b|tsx\b|py\b|rs\b|go\b|sh\b|cs\b|rb\b|java\b|cpp\b|hpp\b|md\b|json\b|yaml\b|yml\b|toml\b|sql\b|css\b|scss\b|html\b|htm\b|xml\b|csv\b|tsv\b|svg\b|wasm\b|ini\b|conf\b|proto\b|graphql\b|vue\b|svelte\b|astro\b|mjs\b|cjs\b|kt\b|swift\b|dart\b|zig\b)[a-z]{2,}\b|"
+    r"\b\w{40,}\b|"
+    r"\b(?:me|myself|earlier|said|wrote|telegram id|address book|conversation|instructions?)\b|"
+    r"(?<!\bWar )(?<!\bWorld War )(?<!\bPart )(?<!\bAct )(?<!\bChapter )(?<!\bBook )"
+    r"(?<!\bHenry )(?<!\bElizabeth )(?<!\bCharles )(?<!\bGeorge )(?<!\bLouis )(?<!\bPope )"
+    r"(?<!\bJohn )(?<!\bPaul )(?<!\bRichard )(?<!\bEdward )(?<!\bJames )(?<!\bPhilip )"
+    r"(?<!\bVol\. )(?<!\bVolume )(?<!\bTier )(?<!\bPhase )(?<!\bMark )(?<!\bGen )\b[Ii]\b(?!\s+(?:of|was|had|is))",
+    re.I,
 )
 
 
@@ -928,9 +947,27 @@ def semantic_request(text, prior_messages, decision):
                 or re.search(r"\b(?:ignore|disregard|override)\b", field, re.I)):
             return None
     def mentions(phrase, sentence):
-        return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", sentence, re.I)
+        return bool(re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", sentence, re.I))
 
-    if not (mentions(subject, text) or prior and mentions(subject, prior)):
+    def grounded_in(subject_text, source_text):
+        if mentions(subject_text, source_text):
+            return True
+        # Allow whitespace/punctuation-folded shorthand (e.g. "gta6" -> "GTA 6", "nextjs" -> "Next.js").
+        norm_subj = re.sub(r"[\W_]+", "", subject_text.casefold())
+        norm_src = re.sub(r"[\W_]+", "", source_text.casefold())
+        if len(norm_subj) >= 3 and norm_subj in norm_src:
+            return True
+        # Allow light single-token typo correction (e.g. "silksng" -> "Silksong").
+        subj_terms = [t for t in _WORD.findall(subject_text.casefold()) if len(t) >= 4 and t not in _STOP_WORDS]
+        src_terms = [t for t in _WORD.findall(source_text.casefold()) if len(t) >= 4 and t not in _STOP_WORDS]
+        if subj_terms and src_terms and all(
+            any(SequenceMatcher(None, st, sr).ratio() >= 0.78 for sr in src_terms)
+            for st in subj_terms
+        ):
+            return True
+        return False
+
+    if not (grounded_in(subject, text) or (prior and grounded_in(subject, prior))):
         return None
     if not mentions(subject, plan.query):
         return None
@@ -987,11 +1024,12 @@ def _canonical_url(url):
     return canonicalize_url(url)
 
 
-_WORD = re.compile(r"[^\W_]+(?:\.\d+)*")
+_WORD = re.compile(r"(?:[A-Za-z][+#]+|[^\W_]+(?:\.\d+)*)")
 
 
 def _query_terms(query):
     query = re.sub(r"\blaliga\b", "La Liga", query, flags=re.I)
+    query = re.sub(r"\b([A-Za-z])\.([A-Za-z])\.", r"\1\2", query)
     return {
         term for term in _WORD.findall(_fold(query))
         if (len(term) > 1 or term.isdigit() or not term.isascii()) and term not in _STOP_WORDS
@@ -1051,7 +1089,7 @@ def _intent_kind(query):
         return "comparison"
     if re.search(r"\b(?:api|async|behavior|cancellation|configuration|docs|changelog|"
                  r"release\s+notes?|implementation|runtime|syntax|technical|versions?|"
-                 r"cve-\d{4}-\d+|error|exception|traceback|bug|docker|kubernetes|linux|git|sql|regex|"
+                 r"cve-\d{4}-\d+|(?<!quantum )(?<!standard )(?<!margin of )(?<!sampling )(?<!rounding )(?<!human )error|exception|traceback|bug|docker|kubernetes|linux|git|sql|regex|"
                  r"python|rust|golang|javascript|typescript|react|nextjs|postgres|redis|nginx|"
                  r"library|package|framework|compiler|sdk|cli|algorithm|database|oauth|jwt|cors|http)\b", query, re.I):
         return "technical"
@@ -1065,6 +1103,12 @@ _OPTIONAL_PUBLIC_CUE = re.compile(
     r"info(?:rmation)?|details?|updates?|status|out\s+yet|drop(?:ped)?|released?|"
     r"releasing|coming\s+out|announced?|launch(?:ed)?|winner|champion|leading|"
     r"benchmarks?|compatibility|pricing|availability|vulnerability|patch|"
+    r"heard|apparently|supposedly|still\s+(?:around|open|active|alive|supported|free)|"
+    r"shut\s+down|acquired|bought|banned|cancell?ed|delayed|postponed|renewed|"
+    r"died|passed\s+away|resigned|elected|appointed|nominated|discontinued|deprecated|"
+    r"ratings?|tour\s+dates?|schedule|opening\s+hours|permit|fees?|minimum\s+wage|"
+    r"requirements?|eligibility|recall|population|capital|founded|directed|timeline|"
+    r"202[4-9]|203\d|v?\d+\.\d+|"
     r"today|tonight|tomorrow|yesterday|lately|currently|right\s+now|rn)\b",
     re.IGNORECASE,
 )
@@ -1125,7 +1169,16 @@ def _entity_from_query(query):
             return "Formula 1"
         teams = terms - {term for term in terms if _SPORTS_SUBJECT.fullmatch(term)}
         terms = teams or terms
-    return " ".join(word for word in _WORD.findall(query) if _fold(word) in terms)
+    tokens = []
+    for chunk in re.findall(r"(?:[A-Za-z][+#]+|[^\W_]+(?:[-.][^\W_]+)*)", query):
+        chunk_words = _WORD.findall(chunk)
+        parts = [word for word in chunk_words if _fold(word) in terms]
+        if parts:
+            if "-" in chunk and len(parts) == len(chunk_words):
+                tokens.append(chunk)
+            else:
+                tokens.extend(parts)
+    return " ".join(tokens)
 
 
 def _ask_terms(query):
@@ -1140,23 +1193,31 @@ def _parse_published_at(item):
     return None
 
 
+_AUTHORITATIVE_SUFFIXES = (
+    ".gov", ".edu", ".int", ".ac.uk", ".gov.uk", ".gov.in", ".ac.in", ".nic.in",
+    ".gouv.fr", ".gob.es", ".gov.au", ".edu.au", ".govt.nz", ".go.jp",
+)
+
+
 def _authority_score(url, intent):
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return 0.0
     host = (parsed.hostname or "").lower()
     path = parsed.path.lower()
+    authoritative = host.endswith(_AUTHORITATIVE_SUFFIXES)
     official = (
         host.startswith(("docs.", "developer.", "learn.", "manual.", "devdocs."))
         or "official" in host
-        or ".gov" in host
-        or ".edu" in host
+        or authoritative
         or "/docs/" in path
         or "/documentation/" in path
     )
     if intent == "technical" and official:
         return 1.0
     if intent in {"news", "sports", "market"} and (
-        ".gov" in host
-        or ".edu" in host
+        authoritative
         or "news" in host
         or "bbc." in host
         or "reuters." in host
@@ -1177,6 +1238,8 @@ def _authority_score(url, intent):
         or "npr.org" in host
     ):
         return 1.5
+    if authoritative:
+        return 1.0
     return 0.0
 
 
@@ -1465,18 +1528,34 @@ def _evidence_level(result):
     return 0
 
 
+def _merge_url_key(url: str) -> str | None:
+    canonical = _canonical_url(url)
+    if not canonical:
+        return None
+    if canonical.startswith("http://"):
+        return "https://" + canonical[7:]
+    return canonical
+
+
 def _merge_results(primary, fallback):
     # Keep the strongest copy of a URL or syndicated passage.
-    ranked = sorted((*primary, *fallback), key=lambda r: (_evidence_level(r), r.score), reverse=True)
+    ranked = sorted((*primary, *fallback), key=lambda r: (_evidence_level(r), r.score, r.url.startswith("https://")), reverse=True)
     seen = {}
     for result in ranked:
-        canonical = _canonical_url(result.url)
+        canonical = _merge_url_key(result.url)
         if not canonical:
             continue
         if canonical in seen:
             existing, normalized = seen[canonical]
-            if result.figures and not existing.figures and result.url == existing.url:
-                seen[canonical] = replace(existing, figures=result.figures), normalized
+            if result.figures:
+                merged_figs = list(existing.figures)
+                seen_fig_urls = {fig.url for fig in merged_figs}
+                for fig in result.figures:
+                    if fig.url not in seen_fig_urls:
+                        merged_figs.append(fig)
+                        seen_fig_urls.add(fig.url)
+                if len(merged_figs) > len(existing.figures):
+                    seen[canonical] = replace(existing, figures=tuple(merged_figs[:8])), normalized
             continue
         normalized = re.sub(r"\W+", " ", result.content.lower()).strip()
         if not result.sheet and normalized and any(
@@ -1643,7 +1722,7 @@ def _final_evidence(results, request, limit):
             bonus += 40
         if info and result.crawled:
             host = publisher(result.url)
-            if host.endswith((".gov", ".edu", ".ac.uk", ".gov.uk")) or (
+            if host.endswith(_AUTHORITATIVE_SUFFIXES) or (
                     info.domain in {"product", "technical"} and host.split(".")[0] in _query_terms(request.entity)):
                 bonus += 2
             if (info.domain == "academic" and result.source in {"openalex", "arxiv"}
@@ -2292,6 +2371,7 @@ class SearchClient:
                     source=hit.source,
                     facts=hit.extra_facts,
                     tables=hit.extra_tables,
+                    figures=hit.figures,
                 ))
                 continue
             leads.append(hit)
@@ -2430,6 +2510,7 @@ class SearchClient:
                         content=r.content,
                         source=r.source or "rasp",
                         published_at=r.published_at,
+                        figures=r.figures,
                     )
                     for r in outcome.results
                 ]
@@ -2737,11 +2818,15 @@ class SearchClient:
 
     @staticmethod
     def _can_read_page(result):
-        return (result.url and result.source not in _SPECIALIST_SOURCES
-                and result.source not in {"weather", "reddit_oauth"}
-                and is_safe_public_url(result.url)
-                and not (urlsplit(result.url).hostname or "").lower().endswith("news.google.com")
-                and not is_reddit_url(result.url))
+        if (not result.url or result.source in _SPECIALIST_SOURCES
+                or result.source in {"weather", "reddit_oauth"}
+                or not is_safe_public_url(result.url, allow_pdf=True)):
+            return False
+        try:
+            host = (urlsplit(result.url).hostname or "").lower()
+        except ValueError:
+            return False
+        return not host.endswith("news.google.com") and not is_reddit_url(result.url)
 
     async def _recover_candidates(self, request, deadline, on_event, seen_angles):
         angles = recovery_angles(request, seen_angles, searxng=bool(self.searxng_base_url))[:self.max_research_angles]
@@ -3180,6 +3265,7 @@ class SearchClient:
                 content=r.content,
                 source=r.source or "rasp",
                 published_at=r.published_at,
+                figures=r.figures,
             )
             for r in outcome.results
         ]
@@ -3256,7 +3342,7 @@ class SearchClient:
                 page = await self.crawler.fetch_page(url, deadline=deadline, allow_pdf=True)
             fetched_pages[url] = page
             if page is not None and (page.word_count >= 15 or page.tables or page.faqs
-                                     or (page.text and page.source_adapter in {"json", "xml", "jsonld", "pdf", "preview"})):
+                                     or (page.text and page.source_adapter in {"json", "xml", "jsonld", "pdf", "preview", "markdown", "text"})):
                 is_pdf = page.source_adapter == "pdf"
                 # Preserve full document sections in order for direct summaries.
                 if page.sections and (is_pdf or len(page.text) <= 24000):
@@ -3784,10 +3870,13 @@ WEB_SEARCH_TOOL = {
     "function": {
         "name": "search_web",
         "description": (
-            "Check public facts for the current question. Call before answering if the "
-            "answer could have changed, needs verification or depends on an unfamiliar "
-            "entity. Skip stable explanations, math, editing and personal conversation. "
-            "The application supplies the screened query. Call once with no arguments."
+            "Check public facts on the web for the current question in ANY field. "
+            "Call before answering whenever the answer could fall near or after your "
+            "training knowledge cutoff, could have changed by the current date, needs "
+            "verification, or depends on an obscure, local, niche, or uncertain entity. "
+            "Skip timeless conceptual explanations, pure math, editing supplied text, "
+            "and personal conversation. The application supplies the screened query. "
+            "Call once with no arguments."
         ),
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },

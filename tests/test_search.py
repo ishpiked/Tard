@@ -1707,3 +1707,216 @@ class SearchClientTests(unittest.IsolatedAsyncioTestCase):
         source = (Path(__file__).resolve().parents[1] / "services" / "search.py").read_text(encoding="utf-8")
         self.assertNotIn("serper.dev", source)
         self.assertNotIn("SERPER_API_KEY", source)
+
+
+class SearchLogisticsMatrixTests(unittest.IsolatedAsyncioTestCase):
+    def test_publisher_second_level_country_domains_and_edge_cases(self):
+        from services.understanding import publisher
+
+        cases = (
+            ("https://news.bbc.co.uk/story", "bbc.co.uk"),
+            ("https://sub.site.com.au/page", "site.com.au"),
+            ("https://www.times.co.in/article", "times.co.in"),
+            ("https://data.org.uk/report", "data.org.uk"),
+            ("https://pib.gov.in/PressRelease", "pib.gov.in"),
+            ("https://www.example.nic.in/portal", "example.nic.in"),
+            ("https://www.ox.ac.uk/research", "ox.ac.uk"),
+            ("https://www.service-public.gouv.fr/doc", "service-public.gouv.fr"),
+            ("https://www.boe.es/diario", "boe.es"),
+            ("https://www.mhlw.go.jp/info", "mhlw.go.jp"),
+            ("https://www.beehive.govt.nz/release", "beehive.govt.nz"),
+            ("https://www.example.nhs.uk/conditions", "example.nhs.uk"),
+            ("https://sub.example.me.uk/post", "example.me.uk"),
+            ("http://198.51.100.42/path", "198.51.100.42"),
+            ("https://bad.example:notaport/x", ""),
+        )
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(publisher(url), expected)
+
+    def test_source_type_profile_and_routing_matrix_across_categories(self):
+        from services.understanding import profile, source_type
+
+        for query, expected_type in (
+            ("peer reviewed clinical trial results", "academic"),
+            ("migraine symptoms and treatment guidelines", "health"),
+            ("GDPR compliance court ruling", "legal"),
+            ("how nginx acts as a reverse proxy", ""),
+            ("Rust 1.85 release notes", "technical"),
+            ("laptop specs under $900", "product"),
+            ("Attack on Titan anime OVA watch order", "entertainment"),
+            ("sourdough baking recipe ingredients", "cooking"),
+            ("DIY woodworking repair guide", "diy"),
+            ("Fed interest rate inflation report", "business"),
+            ("best Kyoto travel itinerary opening hours", "local"),
+            ("Roman Empire biography timeline", "historical"),
+            ("parliament election policy treaty", "government"),
+            ("university scholarship admissions syllabus", "education"),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(source_type(query), expected_type)
+
+        # Profile variants cover cooking/diy, MLS single-year season, and non-tech comparisons.
+        cook_prof = profile("sourdough recipe", "sourdough", "general", False)
+        self.assertEqual(cook_prof.domain, "cooking")
+        self.assertTrue(any("recipe instructions" in v for v in cook_prof.variants))
+
+        diy_prof = profile("woodworking diy repair", "woodworking", "general", False)
+        self.assertEqual(diy_prof.domain, "diy")
+        self.assertTrue(any("step by step guide" in v for v in diy_prof.variants))
+
+        cmp_prof = profile("compare Dune vs Blade Runner movie", "Dune vs Blade Runner", "comparison", False)
+        self.assertTrue(all("benchmarks" not in v for v in cmp_prof.variants))
+
+        mls_prof = profile("MLS top scorers this season", "MLS", "sports", False)
+        if mls_prof.season is not None:
+            self.assertIn(f"MLS {mls_prof.season}", mls_prof.variants[0])
+            self.assertNotIn("/", mls_prof.variants[0])
+
+        # Auditor regression checks (#1, #4, #8, and WH-1000XM5).
+        pm_req = build_search_request("who is the prime minister of the UK right now?")
+        self.assertIsNotNone(pm_req)
+        self.assertEqual(pm_req.entity, "UK")
+        self.assertEqual(pm_req.understanding.topic, "officeholder")
+
+        self.assertNotEqual(source_type("Taylor series convergence"), "entertainment")
+        self.assertNotEqual(source_type("magnitude 6.5 earthquake"), "technical")
+        self.assertNotEqual(source_type("GDP 3.2 percent"), "technical")
+        self.assertNotEqual(source_type("price 19.99 deal"), "technical")
+
+        laptop_prof = profile("best laptop to buy in 2026", "laptop", "product", False)
+        self.assertEqual(laptop_prof.location, "")
+        kyoto_prof = profile("things to do in Kyoto", "Kyoto", "general", False)
+        self.assertEqual(kyoto_prof.location, "Kyoto")
+
+        sony_req = build_search_request("Sony WH-1000XM5 price")
+        self.assertIsNotNone(sony_req)
+        self.assertEqual(sony_req.intent, "product")
+        self.assertIn("WH-1000XM5", sony_req.entity)
+
+        for allowed_q in (
+            "Search for 2026-05-01 release notes",
+            "Look up 01-05-2026 schedule",
+            "Look up CVE-2024-12345678",
+            "Look up ISO 27001 2022",
+            "Look up @types/node",
+        ):
+            with self.subTest(allowed_q=allowed_q):
+                self.assertIsNotNone(build_search_request(allowed_q))
+
+        for subject, aspect, query in (
+            ("ASP.NET", "middleware", "ASP.NET Core middleware"),
+            ("U.S.", "inflation", "U.S. inflation"),
+            ("style.css", "grid", "style.css grid"),
+            ("config.yml", "schema", "config.yml schema"),
+            ("index.html", "meta tags", "index.html meta tags"),
+        ):
+            with self.subTest(semantic_query=query):
+                from services.routing import Decision
+                from services.understanding import WebPlan
+                from services.search import semantic_request
+                req = semantic_request(query, None, Decision("lookup", web=WebPlan(subject, aspect, query, "")))
+                self.assertIsNotNone(req)
+
+        # Phone/secret numbers and handles/emails remain blocked.
+        for blocked_q in ("Look up 12345678", "Look up 555-123-4567", "Look up test@example.org", "Look up test@types/node", "Look up @alex"):
+            with self.subTest(blocked_q=blocked_q):
+                self.assertIsNone(build_search_request(blocked_q))
+
+    def test_authority_score_and_figure_preservation_across_merge_and_crawl(self):
+        from services.crawler import CrawledPage, FallbackHit, Figure
+        from services.search import _authority_score, _final_evidence, _merge_results
+
+        self.assertGreater(_authority_score("https://pib.gov.in/release", "general"), 0.0)
+        self.assertGreater(_authority_score("https://www.gouv.fr/doc", "general"), 0.0)
+        self.assertGreater(_authority_score("https://www.who.int/report", "health"), 0.0)
+        self.assertEqual(_authority_score("https://bad.example:bad/x", "general"), 0.0)
+
+        f1 = Figure("https://img.example/1.jpg", "Caption 1")
+        f2 = Figure("https://img.example/2.jpg", "Caption 2")
+        f3 = Figure("https://img.example/3.jpg", "Caption 3")
+        f_extra = tuple(Figure(f"https://img.example/{i}.jpg", f"Cap {i}") for i in range(1, 11))
+
+        # _merge_results merges unique figures even when BOTH copies already have figures
+        # and even when URLs differ only by canonicalization (trailing slash / tracking params).
+        primary = [SearchResult(
+            "Widget Report", "https://example.org/report", "Widget report full text.",
+            score=10.0, crawled=True, figures=(f1,),
+        )]
+        fallback = [SearchResult(
+            "Widget Report", "https://example.org/report/?utm_source=feed", "Widget report snippet.",
+            score=5.0, figures=(f1, f2, f3),
+        )]
+        merged = _merge_results(primary, fallback)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].figures, (f1, f2, f3))
+
+        # http:// lead figures merge cleanly into crawled https:// result.
+        http_lead = [SearchResult("Widget", "http://example.org/widget", "Lead snippet", score=4.0, figures=(f1, f2))]
+        https_crawled = [SearchResult("Widget", "https://example.org/widget", "Crawled body", score=8.0, crawled=True, figures=(f1,))]
+        scheme_merged = _merge_results(https_crawled, http_lead)
+        self.assertEqual(len(scheme_merged), 1)
+        self.assertEqual(scheme_merged[0].url, "https://example.org/widget")
+        self.assertEqual(scheme_merged[0].figures, (f1, f2))
+
+        # _merge_crawled_page preserves lead figures alongside crawled page figures, capped at 8.
+        client = SearchClient(http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))))
+        try:
+            req = SearchRequest("Widget report", entity="Widget")
+            lead = SearchResult("Widget", "https://example.org/widget", "Lead text", figures=(f_extra[9], f1))
+            page = CrawledPage("https://example.org/widget", title="Widget", text="Widget details in full article text.", figures=f_extra[:8])
+            updated = client._merge_crawled_page(lead, page, req)
+            self.assertIsNotNone(updated)
+            self.assertEqual(len(updated.figures), 8)
+            self.assertEqual(updated.figures[0], f_extra[0])
+
+            # Specialist hit figures are preserved by _hits_to_results.
+            spec_hits = [FallbackHit("BTC spot", "https://api.coingecko.com/btc", "Bitcoin $90000", "coingecko_api", figures=(f1,))]
+            spec_results = client._hits_to_results(spec_hits, SearchRequest("BTC price", intent="market", entity="Bitcoin (BTC)"))
+            self.assertEqual(spec_results[0].figures, (f1,))
+
+            # _select_results and _final_evidence preserve figures.
+            selected = _select_results(merged, req, limit=3)
+            self.assertEqual(selected[0].figures, (f1, f2, f3))
+            final = _final_evidence(merged, req, 3)
+            self.assertEqual(final[0].figures, (f1, f2, f3))
+        finally:
+            asyncio.run(client.close())
+
+    async def test_can_read_page_allows_pdfs_and_direct_urls_accept_short_markdown_text_json_array(self):
+        from services.crawler import WebCrawler
+
+        self.assertTrue(SearchClient._can_read_page(SearchResult("Paper", "https://arxiv.org/pdf/2501.12345.pdf", "x")))
+        self.assertFalse(SearchClient._can_read_page(SearchResult("Bad", "https://example.org:bad/doc", "x")))
+        self.assertFalse(SearchClient._can_read_page(SearchResult("GNews", "https://news.google.com/rss/articles/abc", "x")))
+
+        def handler(request):
+            path = request.url.path
+            if path == "/robots.txt":
+                return httpx.Response(404)
+            if path == "/README.md":
+                return httpx.Response(200, headers={"content-type": "text/markdown"},
+                                      text="# Hi\nShort markdown note that describes this utility project clearly and concisely for all readers.")
+            if path == "/note.txt":
+                return httpx.Response(200, headers={"content-type": "text/plain"},
+                                      text="Brief plain text status document confirming all public web services are currently healthy and operational.")
+            if path == "/items":
+                return httpx.Response(200, headers={"content-type": "application/json"}, text='[{"id": 1, "name": "Alpha"}]')
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            crawler = WebCrawler(http_client=http, verify_dns=False)
+            client = SearchClient(http_client=http, crawler=crawler, enable_direct_crawl=True, enable_fallbacks=False)
+            try:
+                for url in (
+                    "https://example.org/README.md?raw=1",
+                    "https://example.org/note.txt",
+                    "https://example.org/items",
+                ):
+                    with self.subTest(url=url):
+                        outcome = await client.search(SearchRequest(url, intent="url", urls=(url,)))
+                        self.assertEqual(outcome.status, "ok")
+                        self.assertEqual(len(outcome.results), 1)
+                        self.assertTrue(outcome.results[0].content)
+            finally:
+                await client.close()

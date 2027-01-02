@@ -409,3 +409,238 @@ class ArticlePhotoTests(unittest.IsolatedAsyncioTestCase):
                                                        for path in ("bad", "redirect", "restricted", "large")))))
         self.assertNotIn(("127.0.0.1", "/private"), seen)
         self.assertNotIn(("museum.example", "/restricted"), seen)
+
+    def test_photo_url_slug_and_format_filtering(self):
+        from services.crawler import _photo_url, _article_figure, _responsive_image
+        # Legitimate slugs containing "pixel" or "banner" and HTTP upgrades are preserved.
+        self.assertEqual(
+            _photo_url("https://tech.example/2026/google-pixel-10-review.jpg"),
+            "https://tech.example/2026/google-pixel-10-review.jpg",
+        )
+        self.assertEqual(
+            _photo_url("https://news.example/uploads/summit-hero-banner.webp"),
+            "https://news.example/uploads/summit-hero-banner.webp",
+        )
+        self.assertEqual(
+            _photo_url("http://cdn.example/photos/harbour.jpg"),
+            "https://cdn.example/photos/harbour.jpg",
+        )
+        self.assertEqual(
+            _photo_url("https://i.guim.co.uk/img/media/abc.jpg?width=1200&quality=85&s=deadbeef"),
+            "https://i.guim.co.uk/img/media/abc.jpg?width=1200&quality=85&s=deadbeef",
+        )
+        # Private tokens, tracking/ad/logo paths, unsupported formats, and private IPs remain rejected.
+        for bad in (
+            "https://cdn.example/file.jpg?token=private",
+            "https://cdn.example/file.jpg?signature=hidden",
+            "https://cdn.example/file.jpg?api_key=secret",
+            "https://cdn.example/file.jpg?X-Amz-Signature=abc",
+            "https://cdn.example/ad-banner.jpg",
+            "https://cdn.example/pixel.gif",
+            "https://cdn.example/pixel.png",
+            "https://cdn.example/images/site-logo.png",
+            "https://cdn.example/avatars/user.jpg",
+            "https://cdn.example/vector.svg",
+            "https://cdn.example/animated.gif",
+            "https://cdn.example/photo.avif",
+            "http://127.0.0.1/private.jpg",
+            "http://cdn.example:8080/photo.jpg",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(_photo_url(bad), "")
+        # Long captions truncate instead of dropping; short titles & @-attributed captions fall back cleanly.
+        long_cap = "Researchers inspect solar panels " + "across the desert array " * 20
+        fig_long = _article_figure(PAGE, "/solar.jpg", long_cap, "Solar")
+        self.assertIsNotNone(fig_long)
+        self.assertLessEqual(len(fig_long.caption), 350)
+        self.assertTrue(fig_long.caption.endswith("..."))
+        fig_short = _article_figure(PAGE, "/nasa.jpg", "img", "NASA")
+        self.assertEqual(fig_short.caption, "From NASA")
+        fig_at = _article_figure(PAGE, "/launch.jpg", "Photo by @nasa", "Rocket launch")
+        self.assertEqual(fig_at.caption, "From Rocket launch")
+        self.assertIsNone(_article_figure(PAGE, "/ad.jpg", "Advertisement", "Story title"))
+        # Responsive srcset skips AVIF/SVG and handles CDN transform commas.
+        picked = _responsive_image({
+            "data-srcset": (
+                "https://res.cloudinary.com/demo/image/upload/w_800,c_fill/a.avif 800w, "
+                "https://res.cloudinary.com/demo/image/upload/w_1000,c_fill/a.jpg 1000w, "
+                "https://res.cloudinary.com/demo/image/upload/w_400,c_fill/a.jpg 400w"
+            ),
+        })
+        self.assertEqual(picked, "https://res.cloudinary.com/demo/image/upload/w_1000,c_fill/a.jpg")
+
+    def test_html_images_without_main_tag_yoast_jsonld_preload_and_lazy_attrs(self):
+        html = """<html><head>
+        <title>Harbour Report</title>
+        <link rel="preload" as="image" href="/preload-hero.jpg">
+        <script type="application/ld+json">{"@graph":[
+            {"@type":"Article","image":{"@id":"https://museum.example/#primaryimage"}},
+            {"@type":"https://schema.org/ImageObject","@id":"https://museum.example/#primaryimage",
+             "url":"https://museum.example/yoast-hero.jpg","caption":"Yoast primary image"},
+            {"@type":"VideoObject","thumbnailUrl":"https://museum.example/video-thumb.jpg"}
+        ]}</script></head><body>
+        <img src="data:image/gif;base64,R0lGODlh" data-hi-res-src="/lazy-hero.jpg" alt="Harbour cranes at dawn">
+        <img src="/icon.png" width="24px" height="24px" alt="Small icon">
+        <img src="/spacer.jpg" width="1" height="1" alt="Spacer">
+        <picture>
+            <source type="image/avif" srcset="/pic.avif 1024w">
+            <source type="image/webp" srcset="/pic.webp 1024w">
+            <img src="/fallback.jpg" alt="Picture webp fallback">
+        </picture>
+        </body></html>"""
+        photos = extract_page_content(html, PAGE).figures
+        names = [f.url.rsplit("/", 1)[1] for f in photos]
+        self.assertIn("yoast-hero.jpg", names)
+        self.assertIn("video-thumb.jpg", names)
+        self.assertIn("lazy-hero.jpg", names)
+        self.assertIn("pic.webp", names)
+        self.assertIn("preload-hero.jpg", names)
+        self.assertNotIn("icon.png", names)
+        self.assertNotIn("spacer.jpg", names)
+        self.assertNotIn("pic.avif", names)
+
+    async def test_feed_relative_urls_inline_img_and_wikipedia_pageimages(self):
+        rss = """<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+        <item><title>Dock expansion begins</title><link>https://port.example/news/dock</link>
+        <enclosure url="/images/dock-hero.jpg" type="image/jpeg"/></item>
+        <item><title>Bridge repainting</title><link>https://port.example/news/bridge</link>
+        <content:encoded><![CDATA[<p>Fresh coat.</p><img src="//cdn.port.example/bridge.webp?w=800&amp;q=80" alt="Steel bridge">]]></content:encoded></item>
+        </channel></rss>"""
+
+        def handler(request):
+            if request.url.host == "paper.example":
+                return httpx.Response(200, text=rss)
+            if request.url.host == "en.wikipedia.org" and request.url.path == "/w/api.php":
+                return httpx.Response(200, json={"query": {"pages": {"1": {
+                    "index": 1, "title": "Terracotta Army",
+                    "extract": "The Terracotta Army is a collection of terracotta sculptures depicting the armies of Qin Shi Huang.",
+                    "fullurl": "https://en.wikipedia.org/wiki/Terracotta_Army",
+                    "thumbnail": {"source": "https://upload.wikimedia.org/wikipedia/commons/thumb/terracotta.jpg"},
+                }}}})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            with patch("services.crawler._PUBLISHER_RSS_FEEDS", {"world": (("Paper", "https://paper.example/feed"),)}):
+                hits = await fetch_publisher_rss_fallback(http, "", asyncio.get_running_loop().time() + 5)
+            self.assertEqual(hits[0].figures[0].url, "https://port.example/images/dock-hero.jpg")
+            self.assertEqual(hits[1].figures[0].url, "https://cdn.port.example/bridge.webp?w=800&q=80")
+            self.assertEqual(hits[1].figures[0].caption, "Steel bridge")
+            from services.crawler import fetch_wikipedia_fallback
+            wiki = await fetch_wikipedia_fallback(http, "Terracotta Army", asyncio.get_running_loop().time() + 5)
+            self.assertEqual(wiki[0].figures[0].url, "https://upload.wikimedia.org/wikipedia/commons/thumb/terracotta.jpg")
+            crawler = WebCrawler(http, verify_dns=False)
+            wiki_page = await crawler._fetch_via_official_api("https://en.wikipedia.org/wiki/Terracotta_Army",
+                                                              asyncio.get_running_loop().time() + 5)
+            self.assertEqual(wiki_page.figures[0].url, "https://upload.wikimedia.org/wikipedia/commons/thumb/terracotta.jpg")
+
+    async def test_read_photo_handles_gzip_octet_stream_magic_bytes_and_malformed_length(self):
+        import gzip
+        raw_jpg = jpeg("green")
+        gz_jpg = gzip.compress(raw_jpg)
+
+        def handler(request):
+            if request.url.path == "/robots.txt":
+                return httpx.Response(404)
+            if request.url.path == "/gzip.jpg":
+                return httpx.Response(200, content=gz_jpg, headers={
+                    "Content-Type": "image/jpg",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": "invalid",
+                })
+            if request.url.path == "/octet-valid":
+                return httpx.Response(200, content=raw_jpg, headers={"Content-Type": "application/octet-stream"})
+            if request.url.path == "/octet-fake":
+                return httpx.Response(200, content=b"<html>not an image</html>", headers={"Content-Type": "application/octet-stream"})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            crawler = WebCrawler(http, verify_dns=False)
+            self.assertEqual(await crawler.read_photo("https://cdn.example/gzip.jpg"), raw_jpg)
+            self.assertEqual(await crawler.read_photo("https://cdn.example/octet-valid"), raw_jpg)
+            self.assertIsNone(await crawler.read_photo("https://cdn.example/octet-fake"))
+
+    def test_prepare_image_opaque_rgba_uses_jpeg_and_high_res_article_allowed(self):
+        from services.images import _prepare_image
+        buf = io.BytesIO()
+        Image.new("RGBA", (320, 240), (10, 120, 200, 255)).save(buf, format="PNG")
+        part = _prepare_image(buf.getvalue(), article=True)
+        self.assertTrue(part["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        # Truly transparent PNG stays PNG.
+        tbuf = io.BytesIO()
+        img = Image.new("RGBA", (320, 240), (10, 120, 200, 0))
+        img.putpixel((10, 10), (255, 0, 0, 255))
+        img.save(tbuf, format="PNG")
+        tpart = _prepare_image(tbuf.getvalue(), article=True)
+        self.assertTrue(tpart["image_url"]["url"].startswith("data:image/png;base64,"))
+        # Modern 12.2 MP smartphone editorial photo (>12M, <=24M) is accepted and downscaled.
+        hbuf = io.BytesIO()
+        Image.new("RGB", (4032, 3024), (80, 90, 100)).save(hbuf, format="JPEG")
+        hpart = _prepare_image(hbuf.getvalue(), article=True)
+        self.assertTrue(hpart["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    async def test_refresh_matches_canonical_trailing_slash_and_www(self):
+        from services.figures import _refresh
+        from services.research_memory import StoredSource
+        source = StoredSource(
+            source_id="1", url="https://www.museum.example/gallery/", title="Museum",
+            content="Red clay", can_refresh_photos=True, figures=(),
+        )
+        page_mock = extract_page_content(ARTICLE, "https://museum.example/gallery")
+        crawler = NS(read_page=AsyncMock(return_value=(page_mock, NS(status="full"))))
+        refreshed = await _refresh([source], crawler)
+        self.assertEqual(len(refreshed), 1)
+        self.assertTrue(refreshed[0].figures)
+
+    def test_header_hero_multi_img_figure_multi_og_image_and_slug_keywords(self):
+        from services.crawler import _photo_url
+        # Slugs containing avatar/icon/logo as title words survive; genuine asset dirs/files drop.
+        self.assertEqual(
+            _photo_url("https://film.example/reviews/the-avatar-sequel/still.jpg"),
+            "https://film.example/reviews/the-avatar-sequel/still.jpg",
+        )
+        self.assertEqual(
+            _photo_url("https://tech.example/news/apple-icon-designer/portrait.jpg"),
+            "https://tech.example/news/apple-icon-designer/portrait.jpg",
+        )
+        self.assertEqual(
+            _photo_url("https://design.example/stories/new-logo-redesign.jpg"),
+            "https://design.example/stories/new-logo-redesign.jpg",
+        )
+        self.assertEqual(_photo_url("https://cdn.example/avatar/123.jpg"), "")
+        self.assertEqual(_photo_url("https://cdn.example/icons/menu.png"), "")
+        self.assertEqual(_photo_url("https://cdn.example/images/logo-dark.png"), "")
+
+        html = """<html><head><title>Cinema Premiere</title>
+        <meta property="og:image" content="https://film.example/site-logo.png">
+        <meta property="og:image:alt" content="Brand mark">
+        <meta property="og:image" content="https://film.example/og-premiere.jpg">
+        <meta property="og:image:alt" content="Red carpet premiere">
+        </head><body>
+        <header>
+            <nav><img src="/nav-brand.png" alt="Navigation"></nav>
+            <div class="hero-media">
+                <figure>
+                    <img src="/hero-premiere.jpg" alt="">
+                    <figcaption>Cast arrives at the premiere</figcaption>
+                </figure>
+            </div>
+        </header>
+        <article>
+            <p>The premiere opened to a packed house with live orchestral music.</p>
+            <figure>
+                <img src="/blur-preview.jpg" class="blur-placeholder" alt="">
+                <img src="/stage-real.jpg" alt="">
+                <figcaption>Director speaks on stage</figcaption>
+            </figure>
+        </article>
+        </body></html>"""
+        page = extract_page_content(html, "https://film.example/premiere")
+        self.assertNotIn("Navigation", page.text)
+        self.assertEqual(
+            [(f.url, f.caption) for f in page.figures],
+            [
+                ("https://film.example/stage-real.jpg", "Director speaks on stage"),
+                ("https://film.example/hero-premiere.jpg", "Cast arrives at the premiere"),
+                ("https://film.example/og-premiere.jpg", "Red carpet premiere"),
+            ],
+        )

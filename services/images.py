@@ -99,18 +99,25 @@ def _prepare_image(data, *, article=False):
     try:
         with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as source:
             if article and (min(source.size) < 120 or max(source.size) > min(source.size) * 8
-                            or source.width * source.height > 12_000_000 or getattr(source, "is_animated", False)):
+                            or source.width * source.height > _MAX_PIXELS or getattr(source, "is_animated", False)):
                 raise ImageUnavailable("Unsuitable article image.")
             if source.width * source.height > _MAX_PIXELS:
                 raise ImageUnavailable("That image is too large. Please send a smaller copy.")
             source.thumbnail((_MAX_SIDE, _MAX_SIDE), Image.Resampling.LANCZOS)
             image = ImageOps.exif_transpose(source)
             alpha = image.has_transparency_data
-            image = image.convert("RGBA" if alpha else "RGB")
+            if alpha:
+                image = image.convert("RGBA")
+                alpha = image.getchannel("A").getextrema()[0] < 255
+                if not alpha:
+                    image = image.convert("RGB")
+            else:
+                image = image.convert("RGB")
             image.info.clear()
             output = io.BytesIO()
             kind = "JPEG" if source.format == "JPEG" or (article and not alpha) else "PNG"
-            image.save(output, format=kind, quality=92)
+            save_kwargs = {"quality": 92} if kind == "JPEG" else {}
+            image.save(output, format=kind, **save_kwargs)
             if output.tell() > MAX_IMAGE_BYTES:
                 if alpha:
                     background = Image.new("RGB", image.size, "white")
